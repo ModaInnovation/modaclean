@@ -1,0 +1,241 @@
+import CleanCore
+import ModaAppCore
+import ModaDesign
+import SwiftUI
+
+/// 颜色只表达「该怎么处理」，类型用图标区分。两种含义都用颜色时，色盲用户分不开，看着也乱。
+/// 三种实心色在深浅色背景上都通过了色觉和对比度校验，白字不低于 4.5:1。
+extension Verdict {
+    var fill: Color {
+        switch self {
+        case .safe: Color(red: 0x12 / 255, green: 0x83 / 255, blue: 0x5C / 255)
+        case .review: Color(red: 0xB0 / 255, green: 0x5C / 255, blue: 0x0C / 255)
+        case .keep: Color(red: 0x5A / 255, green: 0x63 / 255, blue: 0xE0 / 255)
+        case .inUse: Color(red: 0x5F / 255, green: 0x66 / 255, blue: 0x75 / 255)
+        }
+    }
+
+    /// 浅色块的底色取更亮的同一色相，直接把深色调淡会发灰发脏。
+    var glow: Color {
+        switch self {
+        case .safe: Color(red: 0x22 / 255, green: 0xC0 / 255, blue: 0x84 / 255)
+        case .review: Color(red: 0xFF / 255, green: 0xA6 / 255, blue: 0x1F / 255)
+        case .keep: Color(red: 0x6E / 255, green: 0x78 / 255, blue: 0xFF / 255)
+        case .inUse: Color(red: 0x8B / 255, green: 0x95 / 255, blue: 0xAA / 255)
+        }
+    }
+}
+
+/// 图标加浅色底，用在页头和列表里。
+struct SymbolTile: View {
+    let symbol: String
+    let color: Color
+    var glow: Color?
+    var size: CGFloat = 28
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: size * 0.46, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background((glow ?? color).opacity(0.18), in: RoundedRectangle(cornerRadius: size * 0.27, style: .continuous))
+            .accessibilityHidden(true)
+    }
+
+    init(symbol: String, color: Color, size: CGFloat = 28) {
+        (self.symbol, self.color, self.size) = (symbol, color, size)
+    }
+
+    init(symbol: String, verdict: Verdict, size: CGFloat = 28) {
+        (self.symbol, color, glow, self.size) = (symbol, verdict.color, verdict.glow, size)
+    }
+}
+
+// MARK: - 面积图
+
+/// 实心表示会被清理，浅色表示留着。勾选时图上立刻看得到变化。
+struct SpaceMap: View {
+    let blocks: [MapBlock]
+    let model: CleanModel
+    /// 总览里每个区域带标题；单页里只有一种颜色，不需要。
+    var titled = false
+    @Binding var hovered: MapTile?
+    let open: (MapTile) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private struct Placed: Identifiable {
+        let tile: MapTile
+        let frame: CGRect
+        var id: String { tile.id }
+    }
+
+    var body: some View {
+        GeometryReader { space in
+            let (areas, tiles) = place(space.size)
+            ZStack(alignment: .topLeading) {
+                if titled {
+                    ForEach(areas, id: \.block.id) { area in
+                        if area.frame.width > 90, area.header > 0 {
+                            Label(area.block.verdict.title, systemImage: area.block.verdict.symbol)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(area.block.verdict.color)
+                                .lineLimit(1)
+                                .frame(width: area.frame.width - 4, height: area.header, alignment: .leading)
+                                .offset(x: area.frame.minX + 2, y: area.frame.minY)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                ForEach(tiles) { placed in
+                    TileView(tile: placed.tile, on: model.isSelected(placed.tile), focused: placed.tile.item != nil && placed.tile.id == model.focused,
+                             hovered: hovered?.id == placed.tile.id, size: placed.frame.size) { open(placed.tile) }
+                        .frame(width: placed.frame.width, height: placed.frame.height)
+                        .offset(x: placed.frame.minX, y: placed.frame.minY)
+                        .onHover { inside in if inside { hovered = placed.tile } else if hovered?.id == placed.tile.id { hovered = nil } }
+                        .transition(.opacity)
+                }
+            }
+            .animation(reducedMotion ? nil : .smooth(duration: 0.35), value: tiles.map(\.frame))
+        }
+    }
+
+    private func place(_ size: CGSize) -> ([(block: MapBlock, frame: CGRect, header: CGFloat)], [Placed]) {
+        let regions = Treemap.layout(blocks.map { Double($0.bytes) }, in: CGRect(origin: .zero, size: size))
+        var areas: [(block: MapBlock, frame: CGRect, header: CGFloat)] = [], tiles: [Placed] = []
+        for (block, region) in zip(blocks, regions) {
+            // 区域之间留得比块之间宽，不靠颜色也看得出分组。
+            let frame = region.insetBy(dx: blocks.count > 1 ? 3 : 0, dy: blocks.count > 1 ? 3 : 0)
+            let header: CGFloat = titled && frame.height > 70 ? 22 : 0
+            areas.append((block, frame, header))
+            let inner = CGRect(x: frame.minX, y: frame.minY + header, width: max(0, frame.width), height: max(0, frame.height - header))
+            for (tile, cell) in zip(block.tiles, Treemap.layout(block.tiles.map { Double($0.bytes) }, in: inner)) {
+                let visible = cell.insetBy(dx: min(1, cell.width / 4), dy: min(1, cell.height / 4))
+                if visible.width > 0.5, visible.height > 0.5 { tiles.append(Placed(tile: tile, frame: visible)) }
+            }
+        }
+        return (areas, tiles)
+    }
+}
+
+private struct TileView: View {
+    let tile: MapTile
+    let on: Bool
+    let focused: Bool
+    let hovered: Bool
+    let size: CGSize
+    let action: () -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: min(7, min(size.width, size.height) / 4), style: .continuous)
+        let large = size.width > 150 && size.height > 84
+        Button(action: action) {
+            ZStack(alignment: .topLeading) {
+                if on {
+                    shape.fill(tile.verdict.fill)
+                    // 亮色只在上半部，文字落在下半部，对比度不受影响。
+                    shape.fill(LinearGradient(colors: [tile.verdict.glow.opacity(0.55), .clear], startPoint: .topLeading, endPoint: UnitPoint(x: 0.6, y: 0.75)))
+                } else {
+                    shape.fill(tile.verdict.glow.opacity(0.20))
+                }
+                if hovered { shape.fill(on ? Color.white.opacity(0.10) : tile.verdict.glow.opacity(0.16)) }
+                if focused || hovered { shape.strokeBorder(focused ? ModaTheme.ink : ModaTheme.ink.opacity(0.35), lineWidth: focused ? 2 : 1) }
+                if size.width > 58, size.height > 32 {
+                    label(large).padding(large ? 11 : 7)
+                } else if min(size.width, size.height) > 22 {
+                    Image(systemName: tile.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(on ? .white.opacity(0.9) : tile.verdict.color)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(tile.title), \(Wording.size(tile.bytes)), \(tile.verdict.title)")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    @ViewBuilder private func label(_ large: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if size.height > 56 {
+                Image(systemName: tile.symbol).font(.system(size: large ? 17 : 12, weight: .semibold)).foregroundStyle(on ? .white : tile.verdict.color)
+                Spacer(minLength: 0)
+            }
+            Text(tile.title).font(.system(size: large ? 14 : 11.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+            if size.height > 44 { Text(Wording.size(tile.bytes)).font(.system(size: large ? 12.5 : 10.5).monospacedDigit()).opacity(on ? 0.9 : 0.75).lineLimit(1).minimumScaleFactor(0.75) }
+        }
+        .foregroundStyle(on ? .white : ModaTheme.ink)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - 磁盘条
+
+/// 整块磁盘的占用，以及清理后会变成什么样。
+struct DiskBar: View {
+    let disk: Disk
+    let found: Int64
+    let freeing: Int64
+    var height: CGFloat = 16
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    private struct Part: Identifiable {
+        let id: Int
+        let name: String
+        let bytes: Int64
+        let color: Color
+    }
+
+    private var parts: [Part] {
+        [
+            Part(id: 0, name: tr("其他内容", "Everything else"), bytes: max(0, disk.total - disk.free - found), color: ModaTheme.textTertiary.opacity(0.45)),
+            Part(id: 1, name: tr("找到但先留着", "Found, staying"), bytes: max(0, found - freeing), color: Verdict.review.glow.opacity(0.6)),
+            Part(id: 2, name: tr("将腾出", "Freeing up"), bytes: freeing, color: Verdict.safe.fill),
+            Part(id: 3, name: tr("现在可用", "Free now"), bytes: disk.free, color: ModaTheme.well),
+        ]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            GeometryReader { space in
+                let shown = parts.filter { $0.bytes > 0 }
+                let width = max(0, space.size.width - CGFloat(shown.count - 1) * 2)
+                HStack(spacing: 2) {
+                    ForEach(shown) { part in
+                        Rectangle().fill(part.color).frame(width: max(4, width * CGFloat(part.bytes) / CGFloat(max(1, disk.total))))
+                    }
+                }
+                .frame(width: space.size.width, alignment: .leading)
+                .clipShape(RoundedRectangle(cornerRadius: height / 2.6, style: .continuous))
+                .animation(reducedMotion ? nil : .smooth(duration: 0.35), value: freeing)
+            }
+            .frame(height: height)
+            HStack(spacing: 14) {
+                ForEach(parts) { part in
+                    HStack(spacing: 5) {
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(part.color).overlay(RoundedRectangle(cornerRadius: 2.5, style: .continuous).strokeBorder(ModaTheme.line)).frame(width: 9, height: 9)
+                        Text(part.name).foregroundStyle(ModaTheme.quiet)
+                        Text(Wording.size(part.bytes)).monospacedDigit()
+                    }
+                }
+            }
+            .font(.system(size: 11.5))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// 列表里的相对大小，不用读数字也能一眼找到大头。
+struct SizeBar: View {
+    let share: Double
+    let verdict: Verdict
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Capsule().fill(ModaTheme.well)
+            Capsule().fill(LinearGradient(colors: [verdict.glow, verdict.fill], startPoint: .trailing, endPoint: .leading)).frame(width: max(3, 58 * min(1, share)))
+        }
+        .frame(width: 58, height: 4)
+        .accessibilityHidden(true)
+    }
+}

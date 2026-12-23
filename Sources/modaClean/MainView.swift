@@ -7,6 +7,7 @@ import SwiftUI
 struct MainView: View {
     @Bindable var model: CleanModel
     @State private var sheet: PlanSheet.Plan?
+    @State private var hovered: MapTile?
     @AppStorage("hideProtectedHint") private var hideProtectedHint = false
     @FocusState private var focus: Field?
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -19,29 +20,63 @@ struct MainView: View {
                 .frame(width: 204)
             Rectangle().fill(ModaTheme.line).frame(width: 1)
             VStack(spacing: 0) {
-                header
-                list
+                if model.page == .overview {
+                    OverviewView(model: model)
+                } else {
+                    VStack(spacing: 0) {
+                        header
+                        map
+                        list
+                    }
+                    .background(alignment: .top) { PageWash(color: model.section.glow) }
+                }
                 Rectangle().fill(ModaTheme.line).frame(height: 1)
                 footer
             }
             .frame(maxWidth: .infinity)
-            Rectangle().fill(ModaTheme.line).frame(width: 1)
-            DetailView(model: model) { sheet = .rescue($0) }
-                .frame(width: 276)
+            if model.page != .overview {
+                Rectangle().fill(ModaTheme.line).frame(width: 1)
+                DetailView(model: model) { sheet = .rescue($0) }
+                    .frame(width: 280)
+            }
         }
         .foregroundStyle(ModaTheme.ink)
         .background(ModaTheme.canvas)
         .sheet(item: $sheet) { PlanSheet(plan: $0, model: model) }
         .onAppear { focus = .list }
+        .onChange(of: model.page) { focus = .list; hovered = nil }
+        .background {
+            // 快捷键不占界面位置，辅助功能也不读。
+            SwiftUI.Group {
+                Button("") { if model.page == .overview { model.section = .safe }; focus = .search }.keyboardShortcut("f")
+                Button("") { model.rescan() }.keyboardShortcut("r")
+            }
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// 只有一两项时看列表就够了，图没有信息量。
+    @ViewBuilder private var map: some View {
+        if model.map.reduce(0, { $0 + $1.tiles.count }) > 2 {
+            SpaceMap(blocks: model.map, model: model, hovered: $hovered) { tile in
+                model.open(tile)
+                focus = .list
+            }
+            .frame(height: 138)
+            .padding(.horizontal, 15)
+            .padding(.bottom, 10)
+        }
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(alignment: .center, spacing: 12) {
+            SymbolTile(symbol: model.section.symbol, verdict: model.section, size: 42)
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(model.section.title).font(ModaTypography.pageTitle).accessibilityAddTraits(.isHeader)
                     Text(Wording.size(model.summaries[model.section]?.freed ?? 0))
-                        .font(.system(size: 20, weight: .semibold).monospacedDigit())
+                        .font(.system(size: 21, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(model.section.color)
                         .contentTransition(reducedMotion ? .identity : .numericText())
                         .animation(reducedMotion ? nil : ModaMotion.quick, value: model.summaries[model.section])
@@ -64,16 +99,7 @@ struct MainView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 34)
-        .padding(.bottom, 12)
-        .background {
-            // 快捷键不占界面位置，辅助功能也不读。
-            SwiftUI.Group {
-                Button("") { focus = .search }.keyboardShortcut("f")
-                Button("") { model.rescan() }.keyboardShortcut("r")
-            }
-            .opacity(0)
-            .accessibilityHidden(true)
-        }
+        .padding(.bottom, 14)
     }
 
     private var list: some View {
@@ -92,7 +118,7 @@ struct MainView: View {
                     }
                     ForEach(model.groups) { group in
                         Section {
-                            ForEach(group.main, id: \.path) { row($0) }
+                            ForEach(group.main, id: \.path) { row($0, group) }
                             if !group.small.isEmpty { smallRows(group) }
                         } header: {
                             GroupHeader(group: group, model: model)
@@ -127,9 +153,9 @@ struct MainView: View {
         }
     }
 
-    private func row(_ item: Item) -> some View {
+    private func row(_ item: Item, _ group: Group) -> some View {
         ItemRow(
-            item: item, selected: model.isSelected(item), selectable: model.canSelect(item), focused: model.focused == item.path,
+            item: item, share: Double(item.freed) / Double(max(1, group.main.first?.freed ?? 1)), selected: model.isSelected(item), selectable: model.canSelect(item), focused: model.focused == item.path,
             toggle: { model.toggle(item) }, focus: { model.focused = item.path; focus = .list }
         )
         .equatable()
@@ -155,7 +181,7 @@ struct MainView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        if open { ForEach(group.small, id: \.path) { row($0) } }
+        if open { ForEach(group.small, id: \.path) { row($0, group) } }
     }
 
     @ViewBuilder private var empty: some View {
@@ -176,8 +202,9 @@ struct MainView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(tr("已选 \(model.selected.count) 项", "\(model.selected.count) selected")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-                Text(tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))"))
-                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                // 总览上方已经有大字，这里换成让人放心的话。
+                Text(model.page == .overview ? tr("点清理前可以逐项查看", "Review every item before cleaning") : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))"))
+                    .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
             }
             .accessibilityElement(children: .combine)
             Spacer()
@@ -204,8 +231,14 @@ private struct Sidebar: View {
                 .padding(.horizontal, 10)
                 .padding(.top, 36)
                 .padding(.bottom, 14)
+            SidebarRow(title: tr("总览", "Overview"), symbol: "square.grid.2x2", note: tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
+                       selected: model.page == .overview) { model.page = .overview }
+                .padding(.bottom, 10)
             ForEach(Verdict.allCases, id: \.self) { verdict in
-                SidebarRow(verdict: verdict, summary: model.summaries[verdict] ?? Summary(), selected: model.section == verdict) { model.section = verdict }
+                let summary = model.summaries[verdict] ?? Summary()
+                SidebarRow(title: verdict.title, symbol: verdict.symbol, verdict: verdict,
+                           note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
+                           selected: model.page == .verdict(verdict)) { model.section = verdict }
             }
             Spacer()
             status
@@ -241,8 +274,10 @@ private struct Sidebar: View {
 }
 
 private struct SidebarRow: View {
-    let verdict: Verdict
-    let summary: Summary
+    let title: String
+    let symbol: String
+    var verdict: Verdict?
+    let note: String
     let selected: Bool
     let action: () -> Void
     @State private var hovered = false
@@ -251,16 +286,16 @@ private struct SidebarRow: View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: verdict.symbol).font(.system(size: 14, weight: .medium)).foregroundStyle(verdict.color).frame(width: 18)
+                if let verdict { SymbolTile(symbol: symbol, verdict: verdict, size: 27) } else { SymbolTile(symbol: symbol, color: ModaTheme.accentText, size: 27) }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verdict.title).font(.system(size: 13, weight: selected ? .semibold : .medium)).foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.ink)
-                    Text(summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"))
+                    Text(title).font(.system(size: 13, weight: selected ? .semibold : .medium)).foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.ink)
+                    Text(note)
                         .font(.system(size: 11).monospacedDigit()).foregroundStyle(ModaTheme.quiet)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 9)
-            .frame(height: 44)
+            .padding(.horizontal, 8)
+            .frame(height: 46)
             .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
             .contentShape(shape)
         }
@@ -291,14 +326,16 @@ private struct GroupHeader: View {
             Text(Wording.size(group.freed)).font(.system(size: 12, weight: .medium).monospacedDigit()).foregroundStyle(ModaTheme.quiet)
         }
         .padding(.horizontal, 18)
-        .frame(height: 32)
-        .background(ModaTheme.canvas)
+        .frame(height: 34)
+        .background(ModaTheme.canvas.opacity(0.96))
     }
 }
 
 /// 只在内容、选中或焦点变化时重画，几百行滚动时不重复计算。
 private struct ItemRow: View, Equatable {
     let item: Item
+    /// 相对本组最大一项的比例。
+    let share: Double
     let selected: Bool
     let selectable: Bool
     let focused: Bool
@@ -307,7 +344,7 @@ private struct ItemRow: View, Equatable {
     @State private var hovered = false
 
     static func == (a: ItemRow, b: ItemRow) -> Bool {
-        a.item.path == b.item.path && a.item.freed == b.item.freed && a.item.reasons == b.item.reasons
+        a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.reasons == b.item.reasons
             && a.selected == b.selected && a.selectable == b.selectable && a.focused == b.focused
     }
 
@@ -319,15 +356,19 @@ private struct ItemRow: View, Equatable {
             } else {
                 Image(systemName: item.verdict == .inUse ? "play.circle" : "lock").font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 16).accessibilityHidden(true)
             }
+            SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 28).padding(.leading, 2)
             VStack(alignment: .leading, spacing: 1) {
                 Text(Wording.title(item)).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Text(Wording.subtitle(item)).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            Text(Wording.size(item.freed)).font(.system(size: 12.5).monospacedDigit())
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(Wording.size(item.freed)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                SizeBar(share: share, verdict: item.verdict ?? .inUse)
+            }
         }
         .padding(.horizontal, 10)
-        .frame(height: 42)
+        .frame(height: 46)
         .background(focused ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
         .contentShape(shape)
         .padding(.horizontal, 8)

@@ -42,6 +42,55 @@ struct Group: Identifiable, Equatable {
     }
 }
 
+/// 面积图上的一块。太小的合成一块「其余」，否则图上全是碎屑。
+struct MapTile: Identifiable {
+    var id: String
+    var verdict: Verdict
+    var items: [Item]
+    var bytes: Int64
+
+    /// 只代表一个项目时才有。
+    var item: Item? { items.count == 1 ? items[0] : nil }
+}
+
+struct MapBlock: Identifiable {
+    var id: String
+    var verdict: Verdict
+    var tiles: [MapTile]
+    var bytes: Int64
+
+    init(id: String, verdict: Verdict, items: [Item], limit: Int) {
+        let sorted = items.filter { $0.freed > 0 }.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
+        let cut = sorted.count > limit + 1 ? limit : sorted.count
+        var tiles = sorted[..<cut].map { MapTile(id: $0.path, verdict: verdict, items: [$0], bytes: $0.freed) }
+        let rest = Array(sorted[cut...])
+        if !rest.isEmpty { tiles.append(MapTile(id: "rest-" + id, verdict: verdict, items: rest, bytes: rest.reduce(0) { $0 + $1.freed })) }
+        self.id = id
+        self.verdict = verdict
+        // 「其余」也按大小排，否则面积图会挤出细条。
+        self.tiles = tiles.sorted { $0.bytes > $1.bytes }
+        bytes = tiles.reduce(0) { $0 + $1.bytes }
+    }
+}
+
+struct Disk: Equatable {
+    var total: Int64 = 0
+    var free: Int64 = 0
+
+    static func current() -> Disk {
+        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
+        guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys) else { return Disk() }
+        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: values.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+}
+
+enum Page: Hashable {
+    case overview
+    case verdict(Verdict)
+
+    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict)
+}
+
 struct Summary: Equatable {
     var count = 0
     var freed: Int64 = 0
@@ -53,11 +102,18 @@ final class CleanModel {
     static let smallSize: Int64 = 20_000_000
     static let refreshInterval: TimeInterval = 600
 
-    var section = Verdict.safe { didSet { if section != oldValue { focused = nil; rebuild() } } }
+    var page = Page.overview { didSet { if page != oldValue { focused = nil; rebuild() } } }
+    var section: Verdict {
+        get { if case .verdict(let verdict) = page { verdict } else { .safe } }
+        set { page = .verdict(newValue) }
+    }
     var query = "" { didSet { if query != oldValue { rebuild() } } }
     var focused: String?
     var expanded: Set<Kind> = []
     private(set) var groups: [Group] = []
+    private(set) var overview: [MapBlock] = []
+    private(set) var map: [MapBlock] = []
+    private(set) var disk = Disk()
     private(set) var summaries: [Verdict: Summary] = [:]
     private(set) var selected = Summary()
     private(set) var stats = ScanStats()
@@ -80,6 +136,7 @@ final class CleanModel {
 
     /// 有上次的结果就先显示；隔得不久就不重扫。
     func start() {
+        disk = .current()
         if let saved = store.load() {
             includesProtected = saved.includesProtected
             show(saved.result, date: saved.date)
@@ -128,6 +185,7 @@ final class CleanModel {
         self.result = result
         scannedAt = date
         stats = result.stats
+        disk = .current()
         items = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
         let paths = Set(items.keys)
         excluded.formIntersection(paths)
@@ -152,6 +210,22 @@ final class CleanModel {
         default: false
         }
     }
+
+    func isSelected(_ tile: MapTile) -> Bool { tile.items.allSatisfy(isSelected) }
+
+    /// 点图上的一块：去到它所在的页，并选中那一行。
+    func open(_ tile: MapTile) {
+        section = tile.verdict
+        guard let item = tile.item else {
+            if let kind = tile.items.first?.kind { expanded.insert(kind) }
+            return
+        }
+        if !visible.contains(where: { $0.path == item.path }) { expanded.insert(item.kind) }
+        focused = item.path
+    }
+
+    /// 四类加起来的总量。
+    var found: Int64 { summaries.values.reduce(0) { $0 + $1.freed } }
 
     func canSelect(_ item: Item) -> Bool { item.verdict == .safe || item.verdict == .review }
 
@@ -198,6 +272,9 @@ final class CleanModel {
             return Group(kind: kind, main: Array(sorted[..<cut]), small: Array(sorted[cut...]), freed: reclaimable(list))
         }.sorted { $0.freed > $1.freed }
         if next != groups { groups = next }
+        let byVerdict = Dictionary(grouping: shown, by: { $0.verdict! })
+        overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
+        map = next.map { MapBlock(id: $0.kind.rawValue, verdict: section, items: $0.main + $0.small, limit: 40) }.filter { $0.bytes > 0 }
         updateSelected()
     }
 

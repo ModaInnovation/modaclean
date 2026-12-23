@@ -6,7 +6,7 @@ import SwiftUI
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate {
-    static let windowSize = CGSize(width: 1040, height: 680)
+    static let windowSize = CGSize(width: 1080, height: 720)
     private let model = CleanModel(store: .standard)
     private var window: ModaSettingsWindow?
 
@@ -29,10 +29,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             window = ModaSettingsWindow(
                 title: "modaClean",
                 size: Self.windowSize,
-                minSize: CGSize(width: 900, height: 520),
+                minSize: CGSize(width: 940, height: 580),
                 maxSize: CGSize(width: 1600, height: 1400),
-                tabCount: Verdict.allCases.count,
-                onSelectTabIndex: { [weak self] in self?.model.section = Verdict.allCases[$0] }
+                tabCount: Page.all.count,
+                onSelectTabIndex: { [weak self] in self?.model.page = Page.all[$0] }
             ) {
                 MainView(model: model).appLocale().modaAppearance()
             }

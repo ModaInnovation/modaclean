@@ -8,6 +8,8 @@
 	<string>modaClean</string>
 	<key>CFBundleExecutable</key>
 	<string>modaClean</string>
+	<key>CFBundleIconFile</key>
+	<string>modaClean.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.modainnovation.modaclean</string>
 	<key>CFBundleLocalizations</key>

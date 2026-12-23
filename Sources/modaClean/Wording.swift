@@ -45,7 +45,7 @@ enum Wording {
         case .cache, .browserClone: return item.reasons.first.map(reason) ?? ""
         case .temporary where item.reasons == [.notGit]:
             // 整组都是同一个原因，写出来帮不上忙；说说里面是什么、多久没动。
-            return [item.mainType.map { tr("主要是 \($0.uppercased()) 文件", "Mostly \($0.uppercased()) files") },
+            return [item.mainType.map { tr("主要是\(fileType($0))", "Mostly \(fileType($0))") },
                     tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
                     item.modified.map { tr("\(ago($0))改过", "changed \(ago($0))") }].compactMap { $0 }.joined(separator: " · ")
         case .temporary, .worktree:
@@ -72,6 +72,67 @@ enum Wording {
         case .artifact: "shippingbox"
         case .cache: "arrow.down.circle"
         case .browserClone: "globe"
+        }
+    }
+
+    private static let video: Set<String> = ["mp4", "mov", "mkv", "m4s", "webm", "avi", "m4v", "ts"]
+    private static let image: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "psd"]
+    private static let audio: Set<String> = ["wav", "mp3", "m4a", "aac", "flac", "aiff"]
+    private static let model: Set<String> = ["safetensors", "gguf", "onnx", "pt", "pth", "ckpt"]
+    private static let archive: Set<String> = ["zip", "gz", "tgz", "xz", "zst", "tar", "dmg", "pkg", "7z"]
+
+    private static func fileType(_ name: String) -> String {
+        if video.contains(name) { return tr("视频", "video") }
+        if image.contains(name) { return tr("图片", "images") }
+        if audio.contains(name) { return tr("音频", "audio") }
+        if model.contains(name) { return tr("模型文件", "model files") }
+        if archive.contains(name) { return tr("压缩包和安装包", "archives") }
+        return tr(" \(name.uppercased()) 文件", "\(name.uppercased()) files")
+    }
+
+    /// 每一项的图标，说明它是什么，而不是该不该删。
+    static func symbol(_ item: Item) -> String {
+        switch item.kind {
+        case .artifact:
+            switch item.label {
+            case ".build": return "swift"
+            case "target": return "gearshape.2"
+            case ".venv", "venv": return "curlybraces"
+            case "node_modules": return "shippingbox"
+            default: return "hammer"
+            }
+        case .temporary:
+            guard let type = item.mainType else { return item.repositories.isEmpty ? "folder" : "externaldrive" }
+            if video.contains(type) { return "film" }
+            if image.contains(type) { return "photo" }
+            if audio.contains(type) { return "waveform" }
+            if model.contains(type) { return "cube.transparent" }
+            if archive.contains(type) { return "doc.zipper" }
+            return item.repositories.isEmpty ? "folder" : "externaldrive"
+        default: return symbol(item.kind)
+        }
+    }
+
+    static func symbol(_ reason: Reason) -> String {
+        switch reason {
+        case .usedBy: "play.circle"
+        case .uncommitted: "pencil"
+        case .untracked: "doc.badge.plus"
+        case .localCommits: "arrow.up.circle"
+        case .stashes: "tray.full"
+        case .noRemote, .originMissing: "icloud.slash"
+        case .hasWorktrees: "arrow.triangle.branch"
+        case .unchecked, .unreadable: "questionmark.circle"
+        case .ignoredFiles: "key"
+        case .notGit: "eye"
+        case .looseFiles: "doc.on.doc"
+        case .recentlyChanged: "clock"
+        case .costly: "hourglass"
+        case .tracked: "doc.text"
+        case .regenerable: "arrow.clockwise"
+        case .everythingPushed: "checkmark.icloud"
+        case .merged: "arrow.triangle.merge"
+        case .leftover: "sparkles"
         }
     }
 
@@ -113,6 +174,11 @@ enum Wording {
     private static func list(_ names: [String], _ separator: String) -> String {
         names.prefix(3).joined(separator: separator) + (names.count > 3 ? tr(" 等 \(names.count) 项", " and \(names.count - 3) more") : "")
     }
+}
+
+extension MapTile {
+    var title: String { item.map(Wording.title) ?? tr("其余 \(items.count) 项", "\(items.count) more") }
+    var symbol: String { item.map(Wording.symbol) ?? "square.stack.3d.up" }
 }
 
 extension Verdict {

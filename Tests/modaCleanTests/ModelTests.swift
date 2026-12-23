@@ -69,6 +69,32 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.visible.map(\.path), ["/p39/x"])
     }
 
+    func testTreemapAreasMatchValuesAndStayInside() {
+        let bounds = CGRect(x: 10, y: 20, width: 640, height: 300)
+        let values = (1...40).map { Double($0 * $0) }.reversed() as [Double]
+        let frames = Treemap.layout(values, in: bounds), unit = bounds.width * bounds.height / values.reduce(0, +)
+        for (index, frame) in frames.enumerated() {
+            XCTAssertEqual(frame.width * frame.height, values[index] * unit, accuracy: 0.5)
+            XCTAssertTrue(bounds.insetBy(dx: -0.01, dy: -0.01).contains(frame))
+            for other in frames[(index + 1)...] { XCTAssertTrue(frame.insetBy(dx: 0.01, dy: 0.01).intersection(other).isEmpty) }
+        }
+        XCTAssertEqual(Treemap.layout([], in: bounds), [])
+        XCTAssertEqual(Treemap.layout([0, 0], in: bounds), [.zero, .zero])
+    }
+
+    func testMapOpensItemEvenWhenFolded() throws {
+        let model = model((0..<60).map { item($0, "/p\($0)/x", freed: $0 < 5 ? 100_000_000 : Int64(9_000_000 - $0)) })
+        let block = try XCTUnwrap(model.overview.first)
+        XCTAssertEqual(block.bytes, model.all.reduce(0) { $0 + $1.freed }, "合并的一块不能漏算")
+        let tile = try XCTUnwrap(block.tiles.first { $0.item != nil && $0.bytes < 10_000_000 })
+        model.open(tile)
+        XCTAssertEqual(model.page, .verdict(.safe))
+        XCTAssertTrue(model.visible.contains { $0.path == model.focused })
+        XCTAssertTrue(model.isSelected(tile))
+        model.toggle(try XCTUnwrap(tile.item))
+        XCTAssertFalse(model.isSelected(tile))
+    }
+
     func testLastScanIsRestored() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -114,6 +140,8 @@ final class ModelTests: XCTestCase {
 
         for (language, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
             ModaLocale.shared.preference = language
+            model.page = .overview
+            try await render(MainView(model: model), dark, "\(directory)/overview-\(dark ? "en-dark" : "zh-light").png")
             for verdict in Verdict.allCases {
                 model.section = verdict
                 model.move(1)
@@ -122,7 +150,9 @@ final class ModelTests: XCTestCase {
             }
             model.section = .keep
             model.move(1)
-            let held = try XCTUnwrap(model.focusedItem)
+            let held = try XCTUnwrap(model.all.first { $0.reasons.count > 2 } ?? model.focusedItem)
+            model.focused = held.path
+            try await render(MainView(model: model), dark, "\(directory)/unsaved-\(dark ? "en-dark" : "zh-light").png")
             try await render(PlanSheet(plan: .clean, model: model), dark, "\(directory)/plan-\(dark ? "en-dark" : "zh-light").png", nil)
             try await render(PlanSheet(plan: .rescue(held), model: model), dark, "\(directory)/rescue-\(dark ? "en-dark" : "zh-light").png", nil)
         }

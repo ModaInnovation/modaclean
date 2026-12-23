@@ -13,6 +13,13 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/"
 cp "$products/modaClean" "$app/Contents/MacOS/"
+icons=$(mktemp -d)/modaClean.iconset
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" Resources/modaClean.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" Resources/modaClean.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$app/Contents/Resources/modaClean.icns"
 for bundle in "$products"/ModaKit_*.bundle; do ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"; done
 codesign --force --sign - "$app"
 echo "$app"
