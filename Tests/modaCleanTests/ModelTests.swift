@@ -114,10 +114,12 @@ final class ModelTests: XCTestCase {
         _ = NSApplication.shared
         ModaTheme.registerBrandFont()
         ModaLocale.shared.preference = .chinese
+        // MODACLEAN_CACHED=1 直接用上次扫描的结果，只看界面时不用等重扫。
+        let cached = ProcessInfo.processInfo.environment["MODACLEAN_CACHED"] != nil
         let cache = URL(fileURLWithPath: directory).appendingPathComponent("scan.json")
         let model = CleanModel(store: ScanStore(url: cache))
         let clock = ContinuousClock(), start = clock.now
-        model.rescan()
+        if cached { model.show(try XCTUnwrap(ScanStore.standard.load()).result, date: Date()) } else { model.rescan() }
         var first: Duration?, half: Duration?, timeline: [(Duration, Int64)] = [], longest = Duration.zero, last = clock.now, shot = false
         while model.scanning {
             try await Task.sleep(for: .milliseconds(16))
@@ -132,8 +134,7 @@ final class ModelTests: XCTestCase {
                 last = clock.now
             }
         }
-        let total = try XCTUnwrap(timeline.last)
-        half = timeline.first { $0.1 * 2 >= total.1 }?.0
+        if let total = timeline.last { half = timeline.first { $0.1 * 2 >= total.1 }?.0 }
         print("首个结果", first as Any, "一半空间", half as Any, "全部", clock.now - start, "主线程最长停顿", longest)
         let rebuild = clock.measure { model.query = "a"; model.query = "" }
         print("重建列表两次", rebuild, "项目数", model.all.count)

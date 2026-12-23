@@ -73,6 +73,7 @@ struct SymbolTile: View {
 
 /// 实心表示会被清理，浅色表示留着。勾选时图上立刻看得到变化。
 struct SpaceMap: View {
+    /// 总览按结论分区；单页只有一个区。
     let blocks: [MapBlock]
     let model: CleanModel
     /// 总览里每个区域带标题；单页里只有一种颜色，不需要。
@@ -86,6 +87,7 @@ struct SpaceMap: View {
         let frame: CGRect
         /// 0 到 1，越大的块颜色越深。
         let depth: Double
+        let corners: RectangleCornerRadii
         var id: String { tile.id }
     }
 
@@ -107,7 +109,7 @@ struct SpaceMap: View {
                     }
                 }
                 ForEach(tiles) { placed in
-                    TileView(tile: placed.tile, depth: placed.depth, on: model.isSelected(placed.tile), focused: placed.tile.item != nil && placed.tile.id == model.focused,
+                    TileView(tile: placed.tile, depth: placed.depth, corners: placed.corners, on: model.isSelected(placed.tile), focused: placed.tile.item != nil && placed.tile.id == model.focused,
                              hovered: hovered?.id == placed.tile.id, size: placed.frame.size) { open(placed.tile) }
                         .frame(width: placed.frame.width, height: placed.frame.height)
                         .offset(x: placed.frame.minX, y: placed.frame.minY)
@@ -128,18 +130,30 @@ struct SpaceMap: View {
             let header: CGFloat = titled && frame.height > 70 ? 22 : 0
             areas.append((block, frame, header))
             let inner = CGRect(x: frame.minX, y: frame.minY + header, width: max(0, frame.width), height: max(0, frame.height - header))
+            // 块一多，大圆角和宽缝会切出满屏缺口，看着很碎。越密就收得越小，只有整片区域的外角保持圆润。
+            let radius = min(7, max(1.5, 80 / CGFloat(max(1, block.tiles.count)))), gap: CGFloat = radius > 4 ? 1 : 0.5
             for (tile, cell) in zip(block.tiles, Treemap.layout(block.tiles.map { Double($0.bytes) }, in: inner)) {
-                let visible = cell.insetBy(dx: min(1, cell.width / 4), dy: min(1, cell.height / 4))
-                if visible.width > 0.5, visible.height > 0.5 { tiles.append(Placed(tile: tile, frame: visible, depth: (Double(tile.bytes) / Double(max(1, block.tiles[0].bytes))).squareRoot())) }
+                let visible = cell.insetBy(dx: min(gap, cell.width / 4), dy: min(gap, cell.height / 4))
+                if visible.width > 0.5, visible.height > 0.5 { tiles.append(Placed(tile: tile, frame: visible, depth: (Double(tile.bytes) / Double(max(1, block.tiles[0].bytes))).squareRoot(), corners: corners(of: cell, in: inner, radius))) }
             }
         }
         return (areas, tiles)
+    }
+
+    private func corners(of cell: CGRect, in region: CGRect, _ radius: CGFloat) -> RectangleCornerRadii {
+        let left = cell.minX - region.minX < 0.5, right = region.maxX - cell.maxX < 0.5
+        let top = cell.minY - region.minY < 0.5, bottom = region.maxY - cell.maxY < 0.5
+        // 小块按自身大小收小，否则会变成药丸。
+        let side = min(cell.width, cell.height)
+        func corner(_ outer: Bool) -> CGFloat { outer ? min(9, side * 0.3) : min(radius, side * 0.14) }
+        return RectangleCornerRadii(topLeading: corner(top && left), bottomLeading: corner(bottom && left), bottomTrailing: corner(bottom && right), topTrailing: corner(top && right))
     }
 }
 
 private struct TileView: View {
     let tile: MapTile
     let depth: Double
+    let corners: RectangleCornerRadii
     let on: Bool
     let focused: Bool
     let hovered: Bool
@@ -147,7 +161,7 @@ private struct TileView: View {
     let action: () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: min(7, min(size.width, size.height) / 4), style: .continuous)
+        let shape = UnevenRoundedRectangle(cornerRadii: corners, style: .continuous)
         let large = size.width > 150 && size.height > 84
         Button(action: action) {
             ZStack(alignment: .topLeading) {
@@ -160,7 +174,7 @@ private struct TileView: View {
                 if focused || hovered { shape.strokeBorder(focused ? ModaTheme.ink : ModaTheme.ink.opacity(0.35), lineWidth: focused ? 2 : 1) }
                 if size.width > 58, size.height > 32 {
                     label(large).padding(large ? 11 : 7)
-                } else if min(size.width, size.height) > 22 {
+                } else if min(size.width, size.height) > 30 {
                     Image(systemName: tile.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(on ? .white.opacity(0.9) : tile.verdict.color)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }

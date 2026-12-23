@@ -64,7 +64,7 @@ struct MainView: View {
                 focus = .list
             }
             .frame(height: 138)
-            .padding(.horizontal, 15)
+            .padding(.horizontal, 18)
             .padding(.bottom, 10)
         }
     }

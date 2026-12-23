@@ -274,7 +274,7 @@ final class CleanModel {
         if next != groups { groups = next }
         let byVerdict = Dictionary(grouping: shown, by: { $0.verdict! })
         overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
-        map = next.map { MapBlock(id: $0.kind.rawValue, verdict: section, items: $0.main + $0.small, limit: 40) }.filter { $0.bytes > 0 }
+        map = [MapBlock(id: section.rawValue, verdict: section, items: page, limit: 64)].filter { $0.bytes > 0 }
         updateSelected()
     }
 
