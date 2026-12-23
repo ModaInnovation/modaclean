@@ -57,10 +57,14 @@ struct GitInspector {
     /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。
     /// 用户自己在全局配置里装的（例如 Git LFS）不算。
     private func definesPrograms(_ path: String) -> Bool {
-        guard let entries = lines(path, ["config", "--show-scope", "--name-only", "--list"]) else { return true }
-        return entries.contains { entry in
-            guard entry.hasPrefix("local\t") || entry.hasPrefix("worktree\t"), let name = entry.split(separator: "\t").last else { return false }
-            return name.hasPrefix("filter.") || name.hasPrefix("lfs.extension.")
+        // 名称里可以有制表符等特殊字符，只能按 NUL 切分：范围、名称交替出现。
+        guard let output = run(path, ["config", "--show-scope", "--name-only", "--list", "-z"]) else { return true }
+        let fields = output.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
+        guard fields.count.isMultiple(of: 2) else { return true }
+        return stride(from: 0, to: fields.count, by: 2).contains { index in
+            // 只信任用户自己和系统的配置，其余范围一律当作仓库自带。
+            !["global", "system", "command"].contains(fields[index])
+                && ["filter.", "lfs.extension.", "lfs.customtransfer."].contains(where: fields[index + 1].hasPrefix)
         }
     }
 

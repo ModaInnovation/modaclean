@@ -135,6 +135,8 @@ final class ScannerTests: XCTestCase {
         let attacks: [(String, [[String]])] = [
             ("filter", [["filter.evil.clean", script.path]]),
             ("process", [["filter.evil.process", script.path]]),
+            ("tab", [["filter.x\ty.clean", script.path], ["filter.evil.clean", script.path]]),
+            ("onlytab", [["filter.x\ty.clean", script.path]]),
             ("monitor", [["core.fsmonitor", script.path]]),
             ("signature", [["log.showSignature", "true"], ["gpg.program", script.path]]),
             ("external", [["diff.external", script.path], ["diff.evil.textconv", script.path], ["diff.evil.command", script.path]]),
@@ -145,7 +147,7 @@ final class ScannerTests: XCTestCase {
             // 有本地提交才会走到补丁比对。
             try write("tmp/\(name)/repo/b.txt", "b\n")
             try commit("tmp/\(name)/repo", "local")
-            try write("tmp/\(name)/repo/.git/info/attributes", "* filter=evil diff=evil\n")
+            try write("tmp/\(name)/repo/.git/info/attributes", name == "onlytab" ? "* \"filter=x\ty\"\n" : "* filter=evil diff=evil\n")
             for setting in settings { try git(repo, "config", setting[0], setting[1]) }
             try write("tmp/\(name)/repo/a.txt", "two\n")
         }
