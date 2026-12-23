@@ -25,17 +25,19 @@ enum Wording {
         return formatter.localizedString(for: date, relativeTo: Date())
     }
 
-    static func title(_ item: Item) -> String {
-        switch item.kind {
-        case .temporary, .worktree: return item.label
-        case .cache: return item.label
-        case .browserClone: return item.label.split(separator: ".").last.map(String.init) ?? item.label
+    static func title(_ item: Item) -> String { title(item.kind, item.path, item.label) }
+    static func title(_ record: CleanRecord) -> String { title(record.kind, record.path, record.label) }
+
+    private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
+        switch kind {
+        case .temporary, .worktree, .cache: return label
+        case .browserClone: return label.split(separator: ".").last.map(String.init) ?? label
         case .artifact:
-            let parts = item.path.split(separator: "/").dropLast()
+            let parts = path.split(separator: "/").dropLast()
             // frontend、web 这类名字到处都有，带上外层才认得出是哪个项目。
             let generic: Set<Substring> = ["frontend", "backend", "web", "site", "app", "server", "client", "repo", "source", "src", "docs", "website", "scripts"]
             if let last = parts.last, generic.contains(last), parts.count > 1 { return parts.suffix(2).joined(separator: "/") }
-            return parts.last.map(String.init) ?? item.label
+            return parts.last.map(String.init) ?? label
         }
     }
 
@@ -120,6 +122,9 @@ enum Wording {
         case .untracked: "doc.badge.plus"
         case .localCommits: "arrow.up.circle"
         case .stashes: "tray.full"
+        case .hiddenChanges: "eye.slash"
+        case .lendsObjects, .borrowsObjects: "link"
+        case .locked: "lock"
         case .noRemote, .originMissing: "icloud.slash"
         case .hasWorktrees: "arrow.triangle.branch"
         case .unchecked, .unreadable: "questionmark.circle"
@@ -133,6 +138,38 @@ enum Wording {
         case .everythingPushed: "checkmark.icloud"
         case .merged: "arrow.triangle.merge"
         case .leftover: "sparkles"
+        }
+    }
+
+    static func skip(_ reason: SkipReason) -> String {
+        switch reason {
+        case .missing: tr("已经不在了", "Already gone")
+        case .changed: tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
+        case .usedBy(let name): tr("\(name) 正在使用", "In use by \(name)")
+        case .notAllowed: tr("不在允许清理的范围内", "Outside the places modaClean may touch")
+        case .cannotRescue(let reasons): tr("没法保全：\(reasons.map(self.reason).joined(separator: "，"))", "Can’t be saved: \(reasons.map(self.reason).joined(separator: ", "))")
+        case .notEnoughSpace: tr("磁盘空间不够放备份", "Not enough space for the backup")
+        }
+    }
+
+    static func failure(_ message: String) -> String {
+        switch message {
+        case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
+        case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
+        default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")
+        }
+    }
+
+    static var disconnected: String {
+        tr("文件都放回来了，但它所属的仓库已经搬走或删除，Git 命令暂时用不了。", "The files are back, but the repository they belong to has moved or been deleted, so Git won’t work there yet.")
+    }
+
+    static func restoreFailure(_ error: Error) -> String {
+        switch error as? Cleaner.RestoreFailure {
+        case .occupied: tr("原来的位置已经有同名文件夹了，请先改名或移开。", "Something with the same name is already there. Rename or move it first.")
+        case .gone: tr("废纸篓里已经找不到它，也没有备份。", "It’s no longer in the Trash, and there’s no backup.")
+        case .denied: tr("系统不允许应用从废纸篓取回。请在废纸篓里右键点它，选「放回原处」。", "macOS doesn’t let apps take items out of the Trash. Control-click it in the Trash and choose Put Back.")
+        case nil: tr("没有放回去：\(error.localizedDescription)", "Couldn’t put it back: \(error.localizedDescription)")
         }
     }
 
@@ -151,6 +188,10 @@ enum Wording {
         case .untracked(let n): tr("\(n) 个新文件没提交", "\(n) new file\(s(n)) not committed")
         case .localCommits(let n): tr("\(n) 个提交没推送", "\(n) commit\(s(n)) not pushed")
         case .stashes(let n): tr("\(n) 条暂存记录", "\(n) stash\(n == 1 ? "" : "es")")
+        case .hiddenChanges(let n): tr("\(n) 个文件设了让 Git 忽略改动，看不出改没改", "\(n) file\(s(n)) set to hide changes from Git")
+        case .lendsObjects: tr("另一个仓库借用着它的数据，搬走会弄坏那边", "Another repository borrows its data and would break without it")
+        case .locked: tr("工作树被锁住了，说明有人想留着它", "This worktree is locked, so someone wants to keep it")
+        case .borrowsObjects: tr("有一部分数据在别的仓库里", "Part of its data lives in another repository")
         case .noRemote: tr("没有远端，只有这一份", "No remote. This is the only copy")
         case .originMissing: tr("来源仓库已经不在，这可能是唯一一份", "Its source repository is gone. This may be the only copy")
         case .hasWorktrees(let n): tr("还有 \(n) 个工作树依赖它", "\(n) worktree\(s(n)) depend\(n == 1 ? "s" : "") on it")

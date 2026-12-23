@@ -25,6 +25,10 @@ public enum Reason: Codable, Hashable, Sendable {
     case untracked(Int)
     case localCommits(Int)
     case stashes(Int)
+    /// 用户让 Git 忽略其改动的文件，平时的状态里看不到。
+    case hiddenChanges(Int)
+    /// 别的仓库直接借用这里的数据，搬走它们就坏了。
+    case lendsObjects
     case noRemote
     case originMissing(String)
     case hasWorktrees(Int)
@@ -40,23 +44,37 @@ public enum Reason: Codable, Hashable, Sendable {
     /// 产物目录里有被 Git 跟踪的文件，不只是产物。
     case tracked
     case unreadable(Int)
+    /// 有人特意锁住了这个工作树。
+    case locked
     // 可以清理的依据
     case regenerable
     case everythingPushed
     case merged(Int)
     case leftover
+    /// 数据有一部分在别的仓库里，单靠这个文件夹恢复不了。
+    case borrowsObjects
+
+    /// 依赖目录里的这些情况，关系到装着它的整个文件夹。
+    var mattersOutside: Bool {
+        switch self {
+        case .ignoredFiles, .unreadable, .borrowsObjects: true
+        default: verdict == .keep || verdict == .inUse
+        }
+    }
 
     var verdict: Verdict {
         switch self {
         case .usedBy: .inUse
-        case .uncommitted, .untracked, .localCommits, .stashes, .noRemote, .originMissing, .hasWorktrees, .unchecked: .keep
-        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .unreadable: .review
-        case .regenerable, .everythingPushed, .merged, .leftover: .safe
+        case .uncommitted, .untracked, .localCommits, .stashes, .hiddenChanges, .lendsObjects, .noRemote, .originMissing, .hasWorktrees, .unchecked: .keep
+        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .unreadable, .locked: .review
+        case .regenerable, .everythingPushed, .merged, .leftover, .borrowsObjects: .safe
         }
     }
 }
 
 public struct Repository: Codable, Hashable, Sendable {
+    enum Style { case standalone, linked, bare }
+
     public var path: String
     /// 由另一个仓库创建的工作树：分支和提交都存在原仓库里，删掉目录不会丢。
     public var linked = false
@@ -66,6 +84,9 @@ public struct Repository: Codable, Hashable, Sendable {
     public var modified = 0
     public var untracked = 0
     public var stashes = 0
+    public var hidden = 0
+    public var locked = false
+    public var borrows = false
     /// 任何远端都没有、删掉目录就会丢的提交。
     public var localCommits = 0
     /// 上面这些提交的改动是否已经以变基或压缩合并的形式进了主分支。
@@ -93,6 +114,8 @@ public struct Item: Codable, Identifiable, Sendable {
     /// 访达里看到的大小。
     public var size: Int64 = 0
     public var files = 0
+    /// 文件夹的身份。动手前核对，避免同一路径已经换成了别的东西。
+    public var inode: UInt64 = 0
     public var modified: Date?
     /// 占空间最多的文件类型，帮用户想起这是什么。只统计临时文件夹里的大文件。
     public var mainType: String?

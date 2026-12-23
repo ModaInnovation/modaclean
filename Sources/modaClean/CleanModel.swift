@@ -87,13 +87,37 @@ struct Disk: Equatable {
 enum Page: Hashable {
     case overview
     case verdict(Verdict)
+    case history
 
-    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict)
+    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict) + [.history]
 }
 
 struct Summary: Equatable {
     var count = 0
     var freed: Int64 = 0
+}
+
+/// 正在进行的清理。
+struct Progress: Equatable {
+    var total = 0
+    var finished = 0
+    var current = ""
+    /// 文件夹都移走了，正在释放空间。
+    var erasing = false
+    var stage: RescueStage?
+}
+
+/// 清理结果。跳过的每一项都要说明原因。
+struct Report {
+    var rescued: CleanRecord?
+    var done: [CleanRecord] = []
+    var skipped: [(item: Item, why: String)] = []
+    var before = Disk()
+    var after = Disk()
+
+    /// 已经腾出来的，和还要清空废纸篓才会腾出来的，分开说。
+    var erased: Int64 { done.filter { $0.method == .erased }.reduce(0) { $0 + $1.freed } }
+    var trashed: Int64 { done.filter { $0.method == .trashed }.reduce(0) { $0 + $1.freed } }
 }
 
 @MainActor
@@ -120,6 +144,9 @@ final class CleanModel {
     private(set) var scanning = false
     private(set) var scannedAt: Date?
     private(set) var includesProtected = false
+    private(set) var progress: Progress?
+    private(set) var report: Report?
+    private(set) var history: [CleanRecord] = []
 
     @ObservationIgnored private var items: [String: Item] = [:]
     /// 随所在文件夹一起清理的产物，不单独列出，也不单独计数。
@@ -129,14 +156,29 @@ final class CleanModel {
     private var excluded: Set<String> = []
     private var included: Set<String> = []
     @ObservationIgnored private let store: ScanStore
+    @ObservationIgnored private let cleaner: Cleaner
+    @ObservationIgnored private let options: ScanOptions
+    @ObservationIgnored private let support: URL
+    @ObservationIgnored private let defaults: UserDefaults?
+    private static let excludedKey = "excludedPaths"
     @ObservationIgnored private var scanner: CleanCore.Scanner?
     @ObservationIgnored private let inbox = Inbox()
 
-    init(store: ScanStore) { self.store = store }
+    init(store: ScanStore, options: ScanOptions = ScanOptions(), support: URL = Cleaner.defaultSupport, cleaner: Cleaner? = nil, defaults: UserDefaults? = nil) {
+        self.store = store
+        self.options = options
+        self.support = support
+        self.cleaner = cleaner ?? Cleaner(options: options, support: support)
+        self.defaults = defaults
+        excluded = Set(defaults?.stringArray(forKey: Self.excludedKey) ?? [])
+    }
 
     /// 有上次的结果就先显示；隔得不久就不重扫。
     func start() {
         disk = .current()
+        history = History(support).load()
+        let cleaner = cleaner
+        Task.detached(priority: .utility) { cleaner.resume() }
         if let saved = store.load() {
             includesProtected = saved.includesProtected
             show(saved.result, date: saved.date)
@@ -146,13 +188,13 @@ final class CleanModel {
     }
 
     func rescan(includingProtected: Bool? = nil) {
-        guard !scanning else { return }
+        guard !scanning, progress == nil else { return }
         if let includingProtected { includesProtected = includingProtected }
         scanning = true
         stats = ScanStats()
         // 已有结果时，新结果攒齐再一次换上，列表不会在眼前乱跳。
         let streaming = result == nil
-        var options = ScanOptions()
+        var options = options
         options.includeProtected = includesProtected
         let inbox = inbox
         let scanner = CleanCore.Scanner(options: options) { inbox.add($0) }
@@ -188,7 +230,6 @@ final class CleanModel {
         disk = .current()
         items = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
         let paths = Set(items.keys)
-        excluded.formIntersection(paths)
         included.formIntersection(paths)
         rebuild()
     }
@@ -239,7 +280,93 @@ final class CleanModel {
                 if on { included.insert(item.path) } else { included.remove(item.path) }
             }
         }
+        // 用户说过不清的，下次打开也记得。
+        defaults?.set(Array(excluded), forKey: Self.excludedKey)
         updateSelected()
+    }
+
+    // MARK: - 清理
+
+    var working: Bool { progress != nil }
+
+    func clean() async {
+        let chosen = selection
+        guard !working, !chosen.isEmpty else { return }
+        await run(total: chosen.count) { cleaner, notify in
+            cleaner.clean(chosen, onEvent: notify)
+            return nil
+        }
+    }
+
+    func rescue(_ item: Item) async {
+        guard !working else { return }
+        await run(total: 1) { cleaner, notify in
+            notify(.started(item))
+            let outcome = cleaner.rescue(item) { stage in Task { @MainActor in self.progress?.stage = stage } }
+            notify(.finished(item, outcome))
+            if case .done(let record) = outcome { return record }
+            return nil
+        }
+    }
+
+    func stop() { cleaner.stop() }
+    func dismissReport() { report = nil }
+
+    private func run(total: Int, _ body: @escaping @Sendable (Cleaner, @escaping @Sendable (CleanEvent) -> Void) -> CleanRecord?) async {
+        // 正在后台重扫时先停下，免得两边同时读写。
+        progress = Progress(total: total)
+        scanner?.cancel()
+        while scanning { try? await Task.sleep(for: .milliseconds(20)) }
+        report = nil
+        let before = Disk.current(), cleaner = cleaner
+        let (events, feed) = AsyncStream.makeStream(of: CleanEvent.self)
+        let job = Task.detached(priority: .userInitiated) {
+            defer { feed.finish() }
+            return body(cleaner) { feed.yield($0) }
+        }
+        var result = Report(before: before)
+        for await event in events {
+            switch event {
+            case .started(let item): progress?.current = Wording.title(item)
+            case .finished(let item, let outcome):
+                progress?.finished += 1
+                switch outcome {
+                case .done(let record): result.done.append(record)
+                case .skipped(let reason): result.skipped.append((item, Wording.skip(reason)))
+                case .failed(let message): result.skipped.append((item, Wording.failure(message)))
+                }
+            case .erasing: progress?.erasing = true
+            }
+        }
+        result.rescued = await job.value
+        result.after = .current()
+        progress = nil
+        report = result
+        forget(Set(result.done.map(\.path)))
+        history = History(support).load()
+        // 别处共享的数据可能因此变成独占，重扫一遍数字才准。
+        if !result.done.isEmpty { rescan() }
+    }
+
+    private func forget(_ paths: Set<String>) {
+        guard var result, !paths.isEmpty else { return }
+        let gone = Set(result.items.filter { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }.map(\.id))
+        result.items.removeAll { gone.contains($0.id) }
+        result.bundles.removeAll { !gone.isDisjoint(with: $0.items) }
+        show(result, date: scannedAt ?? Date())
+    }
+
+    /// 返回空表示已经放回去，否则是给用户看的原因。
+    func restore(_ record: CleanRecord) async -> String? {
+        let cleaner = cleaner
+        let result = await Task.detached(priority: .userInitiated) { Result { try cleaner.restore(record) } }.value
+        history = History(support).load()
+        switch result {
+        case .success(let connected):
+            rescan()
+            return connected ? nil : Wording.disconnected
+        case .failure(let error): return Wording.restoreFailure(error)
+        }
     }
 
     /// 当前页能看到的全部项目，按显示顺序。

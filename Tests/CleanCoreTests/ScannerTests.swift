@@ -2,26 +2,7 @@
 import Foundation
 import XCTest
 
-/// 在独立的假用户目录里搭真实的仓库来扫描，不碰本机数据。
-final class ScannerTests: XCTestCase {
-    private var root: URL!
-    private var home: URL { root.appendingPathComponent("home") }
-    private var temporary: URL { root.appendingPathComponent("tmp") }
-
-    override func setUpWithError() throws {
-        root = URL(fileURLWithPath: "/private/tmp/modaclean-tests-\(UUID().uuidString)")
-        for folder in [home, temporary] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
-        // 远端放在假用户目录之外，避免被当成项目扫到。
-        try git(root, "init", "-q", "--bare", "-b", "main", "origin.git")
-        try git(root, "clone", "-q", "origin.git", "seed")
-        try write("seed/a.txt", "one\n")
-        try write("seed/.gitignore", ".env\nnode_modules/\n")
-        try commit("seed", "first")
-        try git(url("seed"), "push", "-q", "origin", "main")
-    }
-
-    override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
-
+final class ScannerTests: Fixture {
     // MARK: - 可以清理
 
     func testPushedCloneIsSafe() throws {
@@ -123,6 +104,113 @@ final class ScannerTests: XCTestCase {
         try clone("tmp/job/repo")
         try FileManager.default.removeItem(at: url("tmp/job/repo/.git/HEAD"))
         XCTAssertEqual(try verdict("tmp/job"), .keep)
+    }
+
+    func testStatesGitDoesNotShowByDefaultAreKept() throws {
+        func make(_ name: String, _ change: (URL) throws -> Void) throws {
+            try clone("tmp/\(name)/repo")
+            try change(url("tmp/\(name)/repo"))
+            try age(url("tmp/\(name)"))
+        }
+        try make("skip") { try self.git($0, "update-index", "--skip-worktree", "a.txt"); try self.write("tmp/skip/repo/a.txt", "x\n") }
+        try make("assume") { try self.git($0, "update-index", "--assume-unchanged", "a.txt"); try self.write("tmp/assume/repo/a.txt", "x\n") }
+        try make("orphan") {
+            try self.git($0, "checkout", "-qb", "work")
+            try self.write("tmp/orphan/repo/b.txt", "b\n")
+            try self.commit("tmp/orphan/repo", "local")
+            try self.git($0, "checkout", "-q", "--orphan", "empty")
+            try self.git($0, "rm", "-rfq", ".")
+        }
+        try make("elsewhere") {
+            try self.write("tmp/elsewhere/repo/a.txt", "x\n")
+            try self.git(self.root, "clone", "-q", "origin.git", "decoy")
+            try self.git($0, "config", "core.worktree", self.url("decoy").path)
+        }
+        try git(root, "clone", "-q", "origin.git", "outside")
+        try write("outside/a.txt", "x\n")
+        try FileManager.default.createDirectory(at: url("tmp/symlink/repo"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url("tmp/symlink/repo/.git"), withDestinationURL: url("outside/.git"))
+        try write("tmp/symlink/repo/a.txt", "只在这里\n")
+        try git(root, "clone", "-q", "--bare", "origin.git", "tmp/bare/repo.git")
+        try make("refs") {
+            try self.git($0, "checkout", "-q", "--detach")
+            try self.write("tmp/refs/repo/b.txt", "b\n")
+            try self.commit("tmp/refs/repo", "kept by another tool")
+            try self.git($0, "update-ref", "refs/jj/keep/1", "HEAD")
+            try self.git($0, "checkout", "-q", "main")
+        }
+        try make("submodule") {
+            try self.git($0, "submodule", "--quiet", "add", self.url("origin.git").path, "deep/sub")
+            try self.write("tmp/submodule/repo/deep/sub/b.txt", "b\n")
+            try self.commit("tmp/submodule/repo/deep/sub", "only here")
+            try self.git($0, "submodule", "--quiet", "deinit", "-f", "--all")
+            try self.git($0, "reset", "-q", "--hard")
+        }
+        // 子模块换过一个，原来那个的本地提交只剩在 .git/modules 里。
+        try make("swapped") {
+            let origin = self.url("origin.git").path
+            try self.git($0, "submodule", "--quiet", "add", "--name", "one", origin, "sub")
+            try self.write("tmp/swapped/repo/sub/b.txt", "b\n")
+            try self.commit("tmp/swapped/repo/sub", "only here")
+            try self.git($0, "rm", "-rqf", "sub")
+            try self.git($0, "submodule", "--quiet", "add", "--name", "two", origin, "sub")
+            try self.git($0, "reset", "-q", "--hard")
+        }
+        let result = try scan()
+        XCTAssertTrue(result.items.first { $0.path == url("tmp/swapped").path }?.reasons.contains(.localCommits(1)) == true)
+        for name in ["skip", "assume", "orphan", "elsewhere", "symlink", "bare", "refs", "submodule"] {
+            XCTAssertEqual(result.items.first { $0.path == url("tmp/\(name)").path }?.verdict, .keep, name)
+        }
+    }
+
+    func testEditedMergeIsNotTakenAsMerged() throws {
+        try clone("tmp/job/repo")
+        let repo = url("tmp/job/repo")
+        try git(repo, "checkout", "-qb", "feature")
+        try write("tmp/job/repo/b.txt", "b\n")
+        try commit("tmp/job/repo", "b")
+        try write("seed/b.txt", "b\n")
+        try commit("seed", "same change")
+        try write("seed/c.txt", "c\n")
+        try commit("seed", "other")
+        try git(url("seed"), "push", "-q", "origin", "main")
+        try git(repo, "fetch", "-q")
+        try git(repo, "merge", "-q", "--no-commit", "--no-ff", "origin/main")
+        try write("tmp/job/repo/only-here.txt", "合并时手工加的\n")
+        try commit("tmp/job/repo", "merge")
+        try age(url("tmp/job"))
+        XCTAssertEqual(try verdict("tmp/job"), .keep)
+    }
+
+    func testRepositoriesSharingObjectsAreHeld() throws {
+        try clone("tmp/lender/repo")
+        try git(root, "clone", "-q", "--shared", "tmp/lender/repo", "home/borrower")
+        let lender = try item("tmp/lender")
+        XCTAssertEqual(lender.reasons.first, .lendsObjects)
+        XCTAssertEqual(lender.verdict, .keep)
+        XCTAssertEqual(Cleaner(options: options, support: url("support")).rescue(lender), .skipped(.cannotRescue([.lendsObjects])))
+
+        try clone("home/project")
+        try git(root, "clone", "-q", "--shared", "home/project", "tmp/taker")
+        try write("tmp/taker/new.txt", "new")
+        XCTAssertEqual(Cleaner(options: options, support: url("support")).rescue(try item("tmp/taker")), .skipped(.cannotRescue([.borrowsObjects])))
+    }
+
+    func testTrackedOutputIsFoundAfterCaseOnlyRename() throws {
+        try clone("home/project")
+        try write("home/project/App/package.json", "{}")
+        try write("home/project/App/.next/out.js", "x")
+        try commit("home/project", "tracked")
+        try FileManager.default.moveItem(at: url("home/project/App"), to: url("home/project/tmp-rename"))
+        try FileManager.default.moveItem(at: url("home/project/tmp-rename"), to: url("home/project/app"))
+        XCTAssertEqual(try verdict("home/project/app/.next"), .review)
+    }
+
+    func testLockedWorktreeNeedsReview() throws {
+        try clone("home/project")
+        try git(url("home/project"), "worktree", "add", "-q", "--lock", "-b", "side", url("home/trees/side").path)
+        try age(url("home/trees/side"))
+        XCTAssertEqual(try item("home/trees/side").reasons, [.locked])
     }
 
     /// 扫描来路不明的仓库时，绝不能执行它配置里的命令。
@@ -320,71 +408,5 @@ final class ScannerTests: XCTestCase {
     func testSessionFolderIsReadFromHeadOnly() {
         XCTAssertEqual(AgentSessions.workingDirectory(Data(#"{"type":"x","cwd":"/tmp/a \"b\"","more":1}"#.utf8)), nil)
         XCTAssertEqual(AgentSessions.workingDirectory(Data(#"{"type":"x","cwd":"/tmp/中文","more":1}"#.utf8)), "/tmp/中文")
-    }
-
-    // MARK: - 工具
-
-    private func url(_ path: String) -> URL { root.appendingPathComponent(path) }
-
-    private func scan(protected: Bool = false) throws -> ScanResult {
-        var options = ScanOptions()
-        options.home = home.path
-        options.temporaryRoots = [temporary.path]
-        options.userTemporary = nil
-        options.includeProtected = protected
-        return try XCTUnwrap(Scanner(options: options).run())
-    }
-
-    private func item(_ path: String) throws -> Item { try XCTUnwrap(scan().items.first { $0.path == url(path).path }, path) }
-    private func verdict(_ path: String) throws -> Verdict? { try item(path).verdict }
-
-    private func write(_ path: String, _ text: String) throws {
-        let file = url(path)
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(text.utf8).write(to: file)
-        try age(file)
-    }
-
-    private func clone(_ path: String, old: Bool = true) throws {
-        try git(root, "clone", "-q", url("origin.git").path, url(path).path)
-        if old { try age(url(path)) }
-    }
-
-    private func commit(_ path: String, _ message: String) throws {
-        try git(url(path), "add", "-A")
-        try git(url(path), "commit", "-qm", message)
-        try age(url(path))
-    }
-
-    /// 把临时目录里的时间改到一个月前，否则都会算作刚改过。
-    private func age(_ target: URL) throws {
-        let old = Date(timeIntervalSinceNow: -30 * 86400)
-        var folder = target
-        while folder.path.count > root.path.count {
-            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: folder.path)
-            folder.deleteLastPathComponent()
-        }
-        guard let files = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil) else { return }
-        for case let file as URL in files {
-            try? FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: file.path)
-        }
-    }
-
-    private func git(_ folder: URL, _ arguments: String...) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: try XCTUnwrap(GitInspector.shared).executable)
-        process.arguments = ["-C", folder.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"] + arguments
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        XCTAssertEqual(process.terminationStatus, 0, arguments.joined(separator: " "))
-    }
-
-    private func fingerprint() throws -> [String] {
-        try FileManager.default.subpathsOfDirectory(atPath: root.path).sorted().map {
-            var info = stat()
-            lstat(root.path + "/" + $0, &info)
-            return "\($0) \(info.st_size) \(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec) \(info.st_ino) \(info.st_mode)"
-        }
     }
 }
