@@ -208,13 +208,4 @@ extension Verdict {
         case .inUse: "play.circle"
         }
     }
-
-    var color: Color {
-        switch self {
-        case .safe: ModaTheme.success
-        case .review: ModaTheme.warning
-        case .keep: ModaTheme.accentText
-        case .inUse: ModaTheme.quiet
-        }
-    }
 }

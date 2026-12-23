@@ -85,7 +85,7 @@ struct PageWash: View {
     let color: Color
 
     var body: some View {
-        LinearGradient(colors: [color.opacity(0.13), color.opacity(0)], startPoint: .top, endPoint: .bottom)
+        LinearGradient(colors: [color.opacity(0.08), color.opacity(0)], startPoint: .top, endPoint: .bottom)
             .frame(height: 200)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

@@ -4,25 +4,43 @@ import ModaDesign
 import SwiftUI
 
 /// 颜色只表达「该怎么处理」，类型用图标区分。两种含义都用颜色时，色盲用户分不开，看着也乱。
-/// 三种实心色在深浅色背景上都通过了色觉和对比度校验，白字不低于 4.5:1。
+/// 会被清理的用品牌靛蓝，和勾选框、主按钮是同一种含义。改动后须重新校验色觉差异和文字对比度。
 extension Verdict {
-    var fill: Color {
+    /// 文字和图标。
+    var color: Color {
         switch self {
-        case .safe: Color(red: 0x12 / 255, green: 0x83 / 255, blue: 0x5C / 255)
-        case .review: Color(red: 0xB0 / 255, green: 0x5C / 255, blue: 0x0C / 255)
-        case .keep: Color(red: 0x5A / 255, green: 0x63 / 255, blue: 0xE0 / 255)
-        case .inUse: Color(red: 0x5F / 255, green: 0x66 / 255, blue: 0x75 / 255)
+        case .safe: ModaTheme.accentText
+        case .review: ModaTheme.dynamicColor(name: "modaClean.review", light: NSColor(hex: 0xA8590B), dark: NSColor(hex: 0xF5B04A))
+        case .keep: ModaTheme.dynamicColor(name: "modaClean.keep", light: NSColor(hex: 0xB0326B), dark: NSColor(hex: 0xFF93BC))
+        case .inUse: ModaTheme.quiet
         }
     }
 
-    /// 浅色块的底色取更亮的同一色相，直接把深色调淡会发灰发脏。
+    /// 浅色块的底色。取更亮的同一色相，直接把深色调淡会发灰发脏。
     var glow: Color {
         switch self {
-        case .safe: Color(red: 0x22 / 255, green: 0xC0 / 255, blue: 0x84 / 255)
-        case .review: Color(red: 0xFF / 255, green: 0xA6 / 255, blue: 0x1F / 255)
-        case .keep: Color(red: 0x6E / 255, green: 0x78 / 255, blue: 0xFF / 255)
-        case .inUse: Color(red: 0x8B / 255, green: 0x95 / 255, blue: 0xAA / 255)
+        case .safe: Color(nsColor: NSColor(hex: 0x6E78FF))
+        case .review: Color(nsColor: NSColor(hex: 0xFFB03A))
+        case .keep: Color(nsColor: NSColor(hex: 0xFF6FA5))
+        case .inUse: Color(nsColor: NSColor(hex: 0x8B95AA))
         }
+    }
+
+    /// 实心块。depth 从 0 到 1，越大的块颜色越深，整片才有层次。
+    func fill(_ depth: Double = 0.6) -> Color {
+        let (deep, soft) = switch self {
+        case .safe: (0x4650CF, 0x7E87F0)
+        case .review: (0xA8590B, 0xC97A25)
+        case .keep: (0xB0326B, 0xCF5E90)
+        case .inUse: (0x5F6675, 0x858C9B)
+        }
+        return Color(nsColor: NSColor(hex: soft).blended(withFraction: depth, of: NSColor(hex: deep)) ?? NSColor(hex: deep))
+    }
+}
+
+private extension NSColor {
+    convenience init(hex: Int) {
+        self.init(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
     }
 }
 
@@ -66,6 +84,8 @@ struct SpaceMap: View {
     private struct Placed: Identifiable {
         let tile: MapTile
         let frame: CGRect
+        /// 0 到 1，越大的块颜色越深。
+        let depth: Double
         var id: String { tile.id }
     }
 
@@ -87,7 +107,7 @@ struct SpaceMap: View {
                     }
                 }
                 ForEach(tiles) { placed in
-                    TileView(tile: placed.tile, on: model.isSelected(placed.tile), focused: placed.tile.item != nil && placed.tile.id == model.focused,
+                    TileView(tile: placed.tile, depth: placed.depth, on: model.isSelected(placed.tile), focused: placed.tile.item != nil && placed.tile.id == model.focused,
                              hovered: hovered?.id == placed.tile.id, size: placed.frame.size) { open(placed.tile) }
                         .frame(width: placed.frame.width, height: placed.frame.height)
                         .offset(x: placed.frame.minX, y: placed.frame.minY)
@@ -110,7 +130,7 @@ struct SpaceMap: View {
             let inner = CGRect(x: frame.minX, y: frame.minY + header, width: max(0, frame.width), height: max(0, frame.height - header))
             for (tile, cell) in zip(block.tiles, Treemap.layout(block.tiles.map { Double($0.bytes) }, in: inner)) {
                 let visible = cell.insetBy(dx: min(1, cell.width / 4), dy: min(1, cell.height / 4))
-                if visible.width > 0.5, visible.height > 0.5 { tiles.append(Placed(tile: tile, frame: visible)) }
+                if visible.width > 0.5, visible.height > 0.5 { tiles.append(Placed(tile: tile, frame: visible, depth: (Double(tile.bytes) / Double(max(1, block.tiles[0].bytes))).squareRoot())) }
             }
         }
         return (areas, tiles)
@@ -119,6 +139,7 @@ struct SpaceMap: View {
 
 private struct TileView: View {
     let tile: MapTile
+    let depth: Double
     let on: Bool
     let focused: Bool
     let hovered: Bool
@@ -131,11 +152,9 @@ private struct TileView: View {
         Button(action: action) {
             ZStack(alignment: .topLeading) {
                 if on {
-                    shape.fill(tile.verdict.fill)
-                    // 亮色只在上半部，文字落在下半部，对比度不受影响。
-                    shape.fill(LinearGradient(colors: [tile.verdict.glow.opacity(0.55), .clear], startPoint: .topLeading, endPoint: UnitPoint(x: 0.6, y: 0.75)))
+                    shape.fill(tile.verdict.fill(depth))
                 } else {
-                    shape.fill(tile.verdict.glow.opacity(0.20))
+                    shape.fill(tile.verdict.glow.opacity(0.10 + 0.12 * depth))
                 }
                 if hovered { shape.fill(on ? Color.white.opacity(0.10) : tile.verdict.glow.opacity(0.16)) }
                 if focused || hovered { shape.strokeBorder(focused ? ModaTheme.ink : ModaTheme.ink.opacity(0.35), lineWidth: focused ? 2 : 1) }
@@ -188,7 +207,7 @@ struct DiskBar: View {
         [
             Part(id: 0, name: tr("其他内容", "Everything else"), bytes: max(0, disk.total - disk.free - found), color: ModaTheme.textTertiary.opacity(0.45)),
             Part(id: 1, name: tr("找到但先留着", "Found, staying"), bytes: max(0, found - freeing), color: Verdict.review.glow.opacity(0.6)),
-            Part(id: 2, name: tr("将腾出", "Freeing up"), bytes: freeing, color: Verdict.safe.fill),
+            Part(id: 2, name: tr("将腾出", "Freeing up"), bytes: freeing, color: Verdict.safe.fill()),
             Part(id: 3, name: tr("现在可用", "Free now"), bytes: disk.free, color: ModaTheme.well),
         ]
     }
@@ -233,7 +252,7 @@ struct SizeBar: View {
     var body: some View {
         ZStack(alignment: .trailing) {
             Capsule().fill(ModaTheme.well)
-            Capsule().fill(LinearGradient(colors: [verdict.glow, verdict.fill], startPoint: .trailing, endPoint: .leading)).frame(width: max(3, 58 * min(1, share)))
+            Capsule().fill(verdict.fill()).frame(width: max(3, 58 * min(1, share)))
         }
         .frame(width: 58, height: 4)
         .accessibilityHidden(true)
