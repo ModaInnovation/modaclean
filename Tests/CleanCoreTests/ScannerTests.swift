@@ -146,7 +146,18 @@ final class ScannerTests: Fixture {
             try self.git($0, "submodule", "--quiet", "deinit", "-f", "--all")
             try self.git($0, "reset", "-q", "--hard")
         }
+        // 子模块换过一个，原来那个的本地提交只剩在 .git/modules 里。
+        try make("swapped") {
+            let origin = self.url("origin.git").path
+            try self.git($0, "submodule", "--quiet", "add", "--name", "one", origin, "sub")
+            try self.write("tmp/swapped/repo/sub/b.txt", "b\n")
+            try self.commit("tmp/swapped/repo/sub", "only here")
+            try self.git($0, "rm", "-rqf", "sub")
+            try self.git($0, "submodule", "--quiet", "add", "--name", "two", origin, "sub")
+            try self.git($0, "reset", "-q", "--hard")
+        }
         let result = try scan()
+        XCTAssertTrue(result.items.first { $0.path == url("tmp/swapped").path }?.reasons.contains(.localCommits(1)) == true)
         for name in ["skip", "assume", "orphan", "elsewhere", "symlink", "bare", "refs", "submodule"] {
             XCTAssertEqual(result.items.first { $0.path == url("tmp/\(name)").path }?.verdict, .keep, name)
         }

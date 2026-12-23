@@ -52,11 +52,12 @@ extension GitInspector {
         links.filter { link in
             let path = link.path.isEmpty ? root : root + "/" + link.path
             // 名字相同的新工作树会占用同一条记录，不能动别人的。
-            if !owns(path) { guard register(link, path) else { return true } }
+            // 同一位置后来可能又建过别的工作树，路径对得上还不够，提交也要对得上。
+            if !owns(path) || lines(path, ["rev-parse", "--verify", "HEAD"])?.first != link.commit { guard register(link, path) else { return true } }
             guard !definesPrograms(path) else { return true }
             if link.lockedByUs { _ = run(path, ["worktree", "unlock", path]) }
             attach(path, link)
-            return lines(path, ["rev-parse", "--verify", "HEAD"]) == nil
+            return lines(path, ["rev-parse", "--verify", "HEAD"])?.first != link.commit
         }
     }
 

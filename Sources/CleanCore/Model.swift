@@ -54,6 +54,14 @@ public enum Reason: Codable, Hashable, Sendable {
     /// 数据有一部分在别的仓库里，单靠这个文件夹恢复不了。
     case borrowsObjects
 
+    /// 依赖目录里的这些情况，关系到装着它的整个文件夹。
+    var mattersOutside: Bool {
+        switch self {
+        case .ignoredFiles, .unreadable, .borrowsObjects: true
+        default: verdict == .keep || verdict == .inUse
+        }
+    }
+
     var verdict: Verdict {
         switch self {
         case .usedBy: .inUse

@@ -452,10 +452,7 @@ public final class Scanner: @unchecked Sendable {
     private func holdParents() {
         for node in nodes {
             guard node.kind == .artifact, let child = node.item, let parent = node.parent, var outer = parent.item, outer.verdict != nil else { continue }
-            let extra = child.reasons.filter { reason in
-                if case .ignoredFiles = reason { return true }
-                return reason.verdict == .keep || reason.verdict == .inUse
-            }
+            let extra = child.reasons.filter(\.mattersOutside)
             guard !extra.isEmpty else { continue }
             outer.reasons = Judge.merge(outer.reasons + extra)
             outer.verdict = Judge.verdict(outer.reasons)
@@ -497,7 +494,8 @@ public final class Scanner: @unchecked Sendable {
         item.modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : nil
         if let main = node.types.max(by: { $0.value < $1.value }), main.value * 2 > node.size { item.mainType = main.key }
         node.item = item
-        guard item.size > 0 else { return }
+        // 读不了的文件夹大小也是 0，不能当成空的放过。
+        guard item.size > 0 || node.unreadable > 0 || !node.repositories.isEmpty else { return }
         onEvent(.item(item))
         checks.addOperation { [self] in conclude(node) }
     }

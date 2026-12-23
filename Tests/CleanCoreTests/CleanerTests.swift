@@ -550,6 +550,47 @@ final class CleanerTests: Fixture {
         XCTAssertTrue(exists("home/trees/side/a.txt"))
     }
 
+    /// 同一位置先后有过两个工作树，放回第一个时不能接到第二个的提交上。
+    func testRestoreDoesNotAttachToLaterWorktreeAtSamePath() throws {
+        try worktree("home/trees/side", "-b", "one")
+        try write("home/trees/side/one.txt", "1")
+        try commit("home/trees/side", "first")
+        guard let first = assertDone(cleaner().clean([try item("home/trees/side")])) else { return }
+        try FileManager.default.moveItem(at: url("bin/side"), to: url("bin/first"))
+        var record = first
+        record.trashPath = url("bin/first").path
+        try git(url("home/project"), "worktree", "prune", "--expire=now")
+        try worktree("home/trees/side", "-b", "two")
+        try write("home/trees/side/two.txt", "2")
+        try commit("home/trees/side", "second")
+        XCTAssertNotNil(assertDone(cleaner().clean([try item("home/trees/side")])))
+        XCTAssertTrue(try cleaner().restore(record))
+        XCTAssertEqual(output("home/trees/side", "log", "-1", "--format=%s"), "first\n")
+        XCTAssertEqual(output("home/trees/side", "symbolic-ref", "HEAD"), "refs/heads/one\n")
+        XCTAssertEqual(output("home/trees/side", "status", "--porcelain"), "")
+    }
+
+    func testBorrowedRepositoryInsideDependenciesCannotBeRescued() throws {
+        try clone("home/project")
+        try write("tmp/job/pyproject.toml", "[project]")
+        try git(root, "clone", "-q", "--shared", "home/project", "tmp/job/.venv/src/pkg")
+        try write("tmp/job/.venv/src/pkg/b.txt", "b")
+        try commit("tmp/job/.venv/src/pkg", "local")
+        XCTAssertEqual(cleaner().rescue(try item("tmp/job")), .skipped(.cannotRescue([.borrowsObjects])))
+    }
+
+    func testUnreadableDependenciesAreReportedOnOuterFolder() throws {
+        try clone("tmp/job/repo")
+        try write("tmp/job/repo/package.json", "{}")
+        try commit("tmp/job/repo", "package")
+        try git(url("tmp/job/repo"), "push", "-q", "origin", "main")
+        try write("tmp/job/repo/node_modules/secret/x", "x")
+        try age(url("tmp/job"))
+        chmod(url("tmp/job/repo/node_modules/secret").path, 0)
+        defer { chmod(url("tmp/job/repo/node_modules/secret").path, 0o755) }
+        XCTAssertEqual(try item("tmp/job").verdict, .review)
+    }
+
     func testResumeLeavesCurrentWorkAlone() throws {
         try write("support/Working/old/a", "上次剩下的")
         let cleaner = cleaner()

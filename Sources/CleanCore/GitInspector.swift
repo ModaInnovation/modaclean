@@ -161,7 +161,8 @@ struct GitInspector {
     private func isCheckedOut(_ module: String, inside root: String) -> Bool {
         guard let target = lines(root, ["config", "--file", module + "/config", "--get", "core.worktree"])?.first else { return false }
         let folder = Scanner.canonical(target.hasPrefix("/") ? target : module + "/" + target)
-        return folder.hasPrefix(Scanner.canonical(root) + "/") && Identity(folder + "/.git") != nil
+        // 同一位置可能已经换成了另一个子模块。
+        return folder.hasPrefix(Scanner.canonical(root) + "/") && Scanner.gitFolder(of: folder).map(Scanner.canonical) == Scanner.canonical(module)
     }
 
     /// 返回空表示查不出来。暂存记录也算。

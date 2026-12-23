@@ -27,10 +27,7 @@ enum Judge {
         case .artifact, .cache:
             if facts.tracked { reasons.append(.tracked) }
             // 依赖目录里也可能有人直接改代码，例如 pip install -e 拉下来的仓库。
-            reasons += facts.repositories.flatMap(self.reasons).filter { reason in
-                if case .ignoredFiles = reason { return true }
-                return reason.verdict == .keep
-            }
+            reasons += facts.repositories.flatMap(self.reasons).filter(\.mattersOutside)
             if facts.costly { reasons.append(.costly) }
             reasons.append(.regenerable)
         case .browserClone:
