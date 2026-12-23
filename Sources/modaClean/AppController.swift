@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate {
     static let windowSize = CGSize(width: 1080, height: 720)
-    private let model = CleanModel(store: .standard)
+    private let model = makeModel()
     private var window: ModaSettingsWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -23,6 +23,21 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    private static func makeModel() -> CleanModel {
+        #if DEBUG
+        // 端到端测试用：把扫描、清理和记录全部限制在一个假的用户目录里。
+        if let folder = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"].map(URL.init(fileURLWithPath:)) {
+            var options = ScanOptions()
+            options.home = folder.appendingPathComponent("home").path
+            options.temporaryRoots = [folder.appendingPathComponent("tmp").path]
+            options.userTemporary = nil
+            let support = folder.appendingPathComponent("support")
+            return CleanModel(store: ScanStore(url: support.appendingPathComponent("last-scan.json")), options: options, support: support)
+        }
+        #endif
+        return CleanModel(store: .standard, defaults: .standard)
+    }
 
     private func show() {
         if window == nil {

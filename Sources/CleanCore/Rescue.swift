@@ -103,7 +103,7 @@ extension Cleaner {
 
 extension Reason {
     /// 打包能不能保住它。
-    var canBeRescued: Bool {
+    public var canBeRescued: Bool {
         switch self {
         // 别的工作树依赖它的 .git，搬走就都坏了；读不全的内容也无从保全。
         case .usedBy, .hasWorktrees, .unchecked, .unreadable: false

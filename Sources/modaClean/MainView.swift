@@ -22,6 +22,8 @@ struct MainView: View {
             VStack(spacing: 0) {
                 if model.page == .overview {
                     OverviewView(model: model)
+                } else if model.page == .history {
+                    HistoryView(model: model)
                 } else {
                     VStack(spacing: 0) {
                         header
@@ -34,7 +36,7 @@ struct MainView: View {
                 footer
             }
             .frame(maxWidth: .infinity)
-            if model.page != .overview {
+            if case .verdict = model.page {
                 Rectangle().fill(ModaTheme.line).frame(width: 1)
                 DetailView(model: model) { sheet = .rescue($0) }
                     .frame(width: 280)
@@ -48,7 +50,7 @@ struct MainView: View {
         .background {
             // 快捷键不占界面位置，辅助功能也不读。
             SwiftUI.Group {
-                Button("") { if model.page == .overview { model.section = .safe }; focus = .search }.keyboardShortcut("f")
+                Button("") { if case .verdict = model.page {} else { model.section = .safe }; focus = .search }.keyboardShortcut("f")
                 Button("") { model.rescan() }.keyboardShortcut("r")
             }
             .opacity(0)
@@ -203,12 +205,12 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(tr("已选 \(model.selected.count) 项", "\(model.selected.count) selected")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
                 // 总览上方已经有大字，这里换成让人放心的话。
-                Text(model.page == .overview ? tr("点清理前可以逐项查看", "Review every item before cleaning") : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))"))
+                Text(model.page == .overview ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes") : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))"))
                     .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
             }
             .accessibilityElement(children: .combine)
             Spacer()
-            Button(tr("预览清理…", "Preview…")) { sheet = .clean }
+            Button(tr("清理…", "Clean…")) { sheet = .clean }
                 .buttonStyle(ActionStyle(prominent: true))
                 .disabled(model.selected.count == 0)
                 .keyboardShortcut(.return, modifiers: .command)
@@ -240,6 +242,9 @@ private struct Sidebar: View {
                            note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
                            selected: model.page == .verdict(verdict)) { model.section = verdict }
             }
+            SidebarRow(title: tr("清理记录", "History"), symbol: "clock.arrow.circlepath", note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
+                       selected: model.page == .history) { model.page = .history }
+                .padding(.top, 10)
             Spacer()
             status
         }
@@ -379,6 +384,8 @@ private struct ItemRow: View, Equatable {
             Button(tr("拷贝路径", "Copy path")) { copyPath(item) }
         }
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, focus)
         .accessibilityAction(named: Text(tr("选中或取消", "Toggle selection")), toggle)
     }
 }

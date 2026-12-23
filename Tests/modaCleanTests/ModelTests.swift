@@ -108,6 +108,79 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.all.map(\.path), ["/a"])
     }
 
+    /// 从扫描到清理、保全、放回，在假的用户目录里走一遍。
+    func testCleanRescueAndPutBack() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp/modaclean-model-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func write(_ path: String, _ text: String) throws {
+            let file = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+        }
+        try write("home/app/package.json", "{}")
+        try write("home/app/node_modules/x.js", String(repeating: "x", count: 50_000))
+        try write("home/kept/package.json", "{}")
+        try write("home/kept/node_modules/x.js", String(repeating: "x", count: 50_000))
+        try write("tmp/job/repo/a.txt", "只有这一份")
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: try XCTUnwrap(GitInspector.shared).executable)
+        git.arguments = ["init", "-q", folder.appendingPathComponent("tmp/job/repo").path]
+        try git.run()
+        git.waitUntilExit()
+
+        var options = ScanOptions()
+        options.home = folder.appendingPathComponent("home").path
+        options.temporaryRoots = [folder.appendingPathComponent("tmp").path]
+        options.userTemporary = nil
+        let support = folder.appendingPathComponent("support"), bin = folder.appendingPathComponent("bin")
+        let cleaner = Cleaner(options: options, support: support) { url in
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let target = bin.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: target)
+            return target
+        }
+        let suite = "modaCleanTests.flow"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func make() -> CleanModel { CleanModel(store: ScanStore(url: support.appendingPathComponent("scan.json")), options: options, support: support, cleaner: cleaner, defaults: defaults) }
+        let model = make()
+        model.rescan()
+        while model.scanning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(model.selected.count, 2)
+        model.toggle(try XCTUnwrap(model.all.first { $0.path.contains("/kept/") }))
+
+        // 扫描还没结束就点清理，也要先等它停下。
+        model.rescan()
+        await model.clean()
+        let report = try XCTUnwrap(model.report)
+        XCTAssertEqual(report.done.count, 1)
+        XCTAssertTrue(report.skipped.isEmpty)
+        XCTAssertGreaterThan(report.erased, 49_000)
+        XCTAssertNil(model.progress)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: options.home + "/app/node_modules"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: options.home + "/kept/node_modules"))
+        while model.scanning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(model.all.contains { $0.path.contains("/app/") })
+
+        model.section = .keep
+        let job = try XCTUnwrap(model.all.first)
+        await model.rescue(job)
+        let record = try XCTUnwrap(model.report?.rescued)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: job.path))
+        let failure = await model.restore(record)
+        XCTAssertNil(failure)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: job.path + "/repo/a.txt"))
+        XCTAssertEqual(model.history.map(\.restored), [false, true])
+
+        // 取消勾选的，下次打开也记得。
+        let next = make()
+        next.start()
+        while next.scanning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(next.selected.count, 0)
+        XCTAssertEqual(next.history.count, 2)
+    }
+
     /// 用本机真实数据出图并计时：MODACLEAN_RENDER=<目录> swift test --filter testRenderPages
     func testRenderPages() async throws {
         guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_RENDER"] else { throw XCTSkip("未指定截图目录") }

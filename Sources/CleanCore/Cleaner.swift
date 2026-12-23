@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// 文件夹的身份。路径会被重用，编号不会。
 struct Identity: Equatable {
@@ -76,6 +77,7 @@ public final class Cleaner: @unchecked Sendable {
     /// 系统自带的归档工具，双击就能在访达里解开，不依赖 modaClean。
     var archiver = "/usr/bin/aa"
     private let eraser = OperationQueue()
+    private let stopped = Atomic(false)
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
 
@@ -101,7 +103,9 @@ public final class Cleaner: @unchecked Sendable {
     @discardableResult
     public func clean(_ items: [Item], onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }) -> [CleanOutcome] {
         // 先处理里层，外层移走之后里层就不在原处了。
-        let outcomes = items.sorted { $0.path.count > $1.path.count }.map { item in
+        stopped.store(false, ordering: .relaxed)
+        let outcomes = items.sorted { $0.path.count > $1.path.count }.compactMap { item -> CleanOutcome? in
+            if stopped.load(ordering: .relaxed) { return nil }
             onEvent(.started(item))
             let outcome = cleanOne(item)
             if case .done(let record) = outcome { History(support).append(record) }
@@ -112,6 +116,9 @@ public final class Cleaner: @unchecked Sendable {
         eraser.waitUntilAllOperationsAreFinished()
         return outcomes
     }
+
+    /// 处理完手上这一项就停，已经移走的不会退回。
+    public func stop() { stopped.store(true, ordering: .relaxed) }
 
     private func cleanOne(_ item: Item) -> CleanOutcome {
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
@@ -198,8 +205,9 @@ public final class Cleaner: @unchecked Sendable {
         return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .erased)
     }
 
-    /// 上次没删完就退出时，继续删。只处理已经核对过的。
+    /// 上次没删完就退出时，继续删。只处理已经核对过的，以及没用上的备份半成品。
     public func resume() {
+        try? FileManager.default.removeItem(at: support.appendingPathComponent("Working"))
         for name in (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [] where name.hasPrefix("erase-") {
             Self.eraseTree(staging.appendingPathComponent(name).path)
         }
