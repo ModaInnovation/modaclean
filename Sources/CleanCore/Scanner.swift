@@ -27,7 +27,13 @@ public enum ScanEvent: Sendable {
 /// 一次扫描。只读：不修改、不移动、不联网。
 public final class Scanner: @unchecked Sendable {
     private struct Job {
-        enum Mode { case home, temporaryRoot, userTemporary, browserClones, browserClone, normal, opaque }
+        enum Mode {
+            case home, temporaryRoot, userTemporary, browserClones, browserClone, normal
+            /// 依赖和构建产物：不再细分，但仍留意里面有没有仓库。
+            case artifact
+            /// 仓库的 .git 和下载缓存：只算大小。
+            case opaque
+        }
         var path: String
         var node: Node?
         var mode = Mode.normal
@@ -57,7 +63,7 @@ public final class Scanner: @unchecked Sendable {
         var loose = 0
         var types: [String: Int64] = [:]
         var shared: [ShareKey: Share] = [:]
-        var repositories: [(path: String, linked: Bool)] = []
+        var repositories: [(path: String, style: Repository.Style)] = []
         var item: Item?
 
         init(id: Int, path: String, kind: Kind, label: String, parent: Node?, repository: String?) {
@@ -93,6 +99,8 @@ public final class Scanner: @unchecked Sendable {
     private let context = DispatchGroup()
     private var activity = Activity()
     private var sessions: [String: Agent] = [:]
+    /// 被借用数据的仓库，和借用它的仓库。
+    private var loans: [(lender: String, borrower: String)] = []
 
     public init(options: ScanOptions = ScanOptions(), onEvent: @escaping @Sendable (ScanEvent) -> Void = { _ in }) {
         self.options = options
@@ -113,7 +121,7 @@ public final class Scanner: @unchecked Sendable {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Self.canonical(options.home)
         let queue = DispatchQueue.global(qos: .userInitiated)
-        queue.async(group: context) { self.activity = Activity.current() }
+        queue.async(group: context) { self.activity = self.options.targets == nil ? Activity.current() : Activity.recent() }
         if let targets = options.targets {
             seed(targets)
         } else {
@@ -135,6 +143,7 @@ public final class Scanner: @unchecked Sendable {
         checks.waitUntilAllOperationsAreFinished()
         guard !cancelled.load(ordering: .relaxed) else { return nil }
 
+        holdLenders()
         let bundles = shareOut()
         let items = nodes.compactMap(\.item).filter { $0.size > 0 }
         let kept = Set(items.map(\.id))
@@ -182,11 +191,21 @@ public final class Scanner: @unchecked Sendable {
 
     private func seed(_ targets: [Item]) {
         stack = targets.map { target in
-            let node = makeNode(target.path, target.kind, target.label)
+            let node = makeNode(target.path, target.kind, target.label, repository: target.kind == .artifact ? Self.enclosingRepository(target.path) : nil)
             node.leftover = target.reasons.contains(.leftover)
+            node.costly = target.reasons.contains(.costly)
             node.pending = 1
-            return Job(path: target.path, node: node)
+            return Job(path: target.path, node: node, mode: target.kind == .artifact ? .artifact : target.kind == .cache ? .opaque : target.kind == .browserClone ? .browserClone : .normal)
         }
+    }
+
+    private static func enclosingRepository(_ path: String) -> String? {
+        var folder = (path as NSString).deletingLastPathComponent
+        while folder.count > 1 {
+            if Identity(folder + "/.git") != nil { return folder }
+            folder = (folder as NSString).deletingLastPathComponent
+        }
+        return nil
     }
 
     private func makeNode(_ path: String, _ kind: Kind, _ label: String, parent: Node? = nil, repository: String? = nil) -> Node {
@@ -258,12 +277,14 @@ public final class Scanner: @unchecked Sendable {
         var directories: [(name: String, children: Int?)] = []
         var markers: Markers = []
         var gitFolder = false, gitFile = false
+        var hasHead = false, bareFolders = 0
         var files = 0, size: Int64 = 0, exclusive: Int64 = 0, newest = 0
         var shared: [ShareKey: Share] = [:]
         var types: [String: Int64] = [:]
         let measuring = job.node != nil
         let typed = job.node?.kind == .temporary
-        let looking = job.mode != .opaque && job.mode != .browserClone
+        let looking = job.mode != .opaque && job.mode != .browserClone && job.mode != .artifact
+        let seeking = looking || job.mode == .artifact
 
         // 工作树在读到 .git 时才认出来，因此先把大小记在局部，最后再决定归给谁。
         let complete = reader.read(job.path, expecting: job.children) { name, entry in
@@ -271,13 +292,16 @@ public final class Scanner: @unchecked Sendable {
             switch entry.kind {
             case .directory:
                 let name = String(cString: name)
-                if looking, name == ".git" { gitFolder = true }
+                if seeking {
+                    if name == ".git" { gitFolder = true }
+                    if name == "objects" || name == "refs" { bareFolders += 1 }
+                }
                 directories.append((name, entry.children))
             case .file:
                 files += 1
-                if looking {
-                    markers.formUnion(Markers(file: name))
-                    if strcmp(name, ".git") == 0 { gitFile = true }
+                if seeking {
+                    if looking { markers.formUnion(Markers(file: name)) }
+                    if strcmp(name, ".git") == 0 { gitFile = true } else if strcmp(name, "HEAD") == 0 { hasHead = true }
                 }
                 guard measuring || gitFile || looking else { return }
                 size += entry.allocated
@@ -295,12 +319,26 @@ public final class Scanner: @unchecked Sendable {
                 } else {
                     exclusive += entry.allocated
                 }
-            case .other: break
+            case .other:
+                // .git 也可能是指向别处的符号链接。
+                if seeking, strcmp(name, ".git") == 0 { gitFile = true }
             }
         }
 
+        // Swift 包管理器自己的下载镜像，不是谁的仓库。
+        let mirror = job.mode == .artifact && job.node?.label == ".build" && job.path.hasPrefix(job.node!.path + "/repositories/")
+        let bare = hasHead && bareFolders == 2 && !gitFolder && !gitFile && !mirror
+        if job.mode == .artifact, gitFolder || gitFile || bare, let node = job.node {
+            let style: Repository.Style = bare ? .bare : gitFile && Self.isLinkedWorktree(job.path) ? .linked : .standalone
+            node.lock.withLock { node.repositories.append((job.path, style)) }
+        }
+        if gitFolder || bare { noteLoans(bare ? job.path : job.path + "/.git", owner: job.path) }
+
         var node = job.node, repository = job.repository, created = false
-        if looking, gitFolder || gitFile {
+        if looking, bare {
+            repository = job.path
+            if let node { node.lock.withLock { node.repositories.append((job.path, .bare)) } }
+        } else if looking, gitFolder || gitFile {
             let linked = gitFile && !gitFolder && Self.isLinkedWorktree(job.path)
             // 既不是文件夹也不是工作树的，是子模块。
             if gitFolder || linked || node != nil {
@@ -309,13 +347,17 @@ public final class Scanner: @unchecked Sendable {
                     node = makeNode(job.path, .worktree, (job.path as NSString).lastPathComponent)
                     created = true
                 }
-                if let node { node.lock.withLock { node.repositories.append((job.path, linked)) } }
+                if let node { node.lock.withLock { node.repositories.append((job.path, linked ? .linked : .standalone)) } }
                 condition.withLock { stats.projects += 1 }
             }
         }
 
         var next: [Job] = []
         for (name, children) in directories {
+            if looking, bare {
+                if let node { next.append(Job(path: job.path + "/" + name, node: node, mode: .opaque, repository: repository, children: children)) }
+                continue
+            }
             guard var child = follow(name, job: job, node: node, repository: repository, markers: markers) else { continue }
             child.children = children
             next.append(child)
@@ -348,6 +390,8 @@ public final class Scanner: @unchecked Sendable {
         switch job.mode {
         case .opaque, .browserClone:
             return Job(path: path, node: node, mode: job.mode, repository: repository)
+        case .artifact:
+            return Job(path: path, node: node, mode: name == ".git" ? .opaque : .artifact, repository: repository)
         case .temporaryRoot:
             guard ownedByUser(path) else { return nil }
             return Job(path: path, node: makeNode(path, .temporary, name))
@@ -367,7 +411,7 @@ public final class Scanner: @unchecked Sendable {
         }
         if name == ".git" { return node == nil ? nil : Job(path: path, node: node, mode: .opaque, repository: repository) }
         if Places.isArtifact(name, markers: markers) {
-            return Job(path: path, node: makeNode(path, .artifact, name, parent: node, repository: repository), mode: .opaque)
+            return Job(path: path, node: makeNode(path, .artifact, name, parent: node, repository: repository), mode: .artifact)
         }
         guard node == nil else { return Job(path: path, node: node, repository: repository) }
         if name == "node_modules" || Places.packages.contains(where: name.hasSuffix) { return nil }
@@ -382,8 +426,37 @@ public final class Scanner: @unchecked Sendable {
     }
 
     static func isLinkedWorktree(_ path: String) -> Bool {
-        guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8) else { return false }
-        return text.hasPrefix("gitdir:") && text.contains("/worktrees/")
+        guard let folder = gitFolder(of: path) else { return false }
+        // 工作树里的子模块路径也带 worktrees，只看这个词会认错。记录已经不在的，按工作树处理并报告读不出。
+        return ((folder as NSString).deletingLastPathComponent as NSString).lastPathComponent == "worktrees"
+            && (access(folder + "/commondir", F_OK) == 0 || access(folder, F_OK) != 0)
+    }
+
+    /// .git 是文件时，它指向的实际位置。
+    static func gitFolder(of path: String) -> String? {
+        guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8), text.hasPrefix("gitdir:") else { return nil }
+        let target = text.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
+        return target.hasPrefix("/") ? target : ((path + "/" + target) as NSString).standardizingPath
+    }
+
+    private func noteLoans(_ folder: String, owner: String) {
+        guard let text = try? String(contentsOfFile: folder + "/objects/info/alternates", encoding: .utf8) else { return }
+        let lenders = text.split(separator: "\n").filter { !$0.hasPrefix("#") }.map { line in
+            Self.canonical(line.hasPrefix("/") ? String(line) : folder + "/objects/" + line)
+        }
+        condition.withLock { loans += lenders.map { ($0, owner) } }
+    }
+
+    /// 全部扫完才知道谁借用了谁。
+    private func holdLenders() {
+        for node in nodes {
+            guard var item = node.item, item.verdict != nil,
+                  loans.contains(where: { $0.lender.hasPrefix(item.path + "/") && $0.borrower != item.path && !$0.borrower.hasPrefix(item.path + "/") }) else { continue }
+            item.reasons = [.lendsObjects] + item.reasons.filter { $0.verdict != .safe }
+            if item.verdict != .inUse { item.verdict = .keep }
+            node.item = item
+            onEvent(.item(item))
+        }
     }
 
     // MARK: - 结论
@@ -429,9 +502,11 @@ public final class Scanner: @unchecked Sendable {
             if facts.usedBy == nil, node.kind == .artifact, let repository = node.repository { facts.usedBy = activity.worker(in: repository) }
         }
         if let git = GitInspector.shared {
-            facts.repositories = node.repositories.map { git.inspect($0.path, linked: $0.linked) }
+            facts.repositories = node.repositories.map { git.inspect($0.path, $0.style) }
             if node.kind == .artifact, let repository = node.repository { facts.tracked = git.hasTrackedFiles(node.path, in: repository) }
         } else {
+            // 没有 Git 就无从证明，仓库里的产物也一样。
+            facts.tracked = node.kind == .artifact && node.repository != nil
             facts.repositories = node.repositories.map {
                 var repository = Repository(path: $0.path)
                 repository.failed = true

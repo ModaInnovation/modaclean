@@ -164,7 +164,7 @@ final class CleanerTests: Fixture {
         try write("support/Removing/pending-2/a", "a")
         cleaner().resume()
         XCTAssertFalse(exists("support/Removing/erase-1"))
-        XCTAssertTrue(exists("support/Removing/pending-2/a"))
+        XCTAssertTrue(exists("bin/pending-2/a"), "没核对过的交给用户，不直接删")
     }
 
     // MARK: - 工作树
@@ -177,7 +177,7 @@ final class CleanerTests: Fixture {
         let tree = try item("home/trees/side")
         XCTAssertEqual(tree.verdict, .safe)
         guard case .done(let record)? = cleaner().clean([tree]).first else { return XCTFail() }
-        XCTAssertEqual(record.branch, "refs/heads/side")
+        XCTAssertEqual(record.worktrees.map(\.branch), ["refs/heads/side"])
         XCTAssertFalse(exists("home/trees/side"))
         try git(url("home/project"), "checkout", "-q", "side")
         try git(url("home/project"), "checkout", "-q", "main")
@@ -306,6 +306,208 @@ final class CleanerTests: Fixture {
         XCTAssertEqual(output("home/project", "cat-file", "-t", commit), "commit\n")
         try cleaner().restore(record)
         XCTAssertTrue(exists("home/trees/loose/b.txt"))
+        XCTAssertEqual(output("home/trees/loose", "rev-parse", "HEAD"), commit + "\n", "放回来还得是能用的工作树")
+    }
+
+    // MARK: - 独立复核发现的问题
+
+    private func assertDone(_ outcomes: [CleanOutcome], file: StaticString = #filePath, line: UInt = #line) -> CleanRecord? {
+        guard case .done(let record)? = outcomes.first else { XCTFail("\(outcomes)", file: file, line: line); return nil }
+        return record
+    }
+
+    private func worktree(_ path: String, _ arguments: String...) throws {
+        if !exists("home/project") { try clone("home/project") }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: try XCTUnwrap(GitInspector.shared).executable)
+        process.arguments = ["-C", url("home/project").path, "worktree", "add", "-q"] + arguments + [url(path).path]
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        try age(url("home/project"))
+        try age(url(path))
+    }
+
+    private func collectGarbage() throws {
+        try git(url("home/project"), "worktree", "prune", "--expire=now")
+        try git(url("home/project"), "reflog", "expire", "--expire=now", "--all")
+        try git(url("home/project"), "gc", "-q", "--prune=now")
+    }
+
+    func testMountedVolumeIsNeverErased() throws {
+        let modules = try project()
+        let image = url("disk.dmg").path, point = url("home/app/node_modules/vol").path
+        try FileManager.default.createDirectory(atPath: point, withIntermediateDirectories: true)
+        func hdiutil(_ arguments: String...) throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        guard try hdiutil("create", "-size", "4m", "-fs", "HFS+", "-volname", "mctest", image) == 0,
+              try hdiutil("attach", "-nobrowse", "-mountpoint", point, image) == 0 else { throw XCTSkip("建不了测试磁盘") }
+        defer { _ = try? hdiutil("detach", "-force", point) }
+        try write("home/app/node_modules/vol/precious.txt", "另一块磁盘上的文件")
+        XCTAssertEqual(try item("home/app/node_modules").verdict, .review)
+        XCTAssertEqual(cleaner().clean([modules]), [.skipped(.notAllowed)])
+        // 就算前面都漏了，删除本身也不会跨磁盘。
+        Cleaner.eraseTree(url("home/app/node_modules").path)
+        XCTAssertTrue(exists("home/app/node_modules/vol/precious.txt"))
+    }
+
+    func testRepositoryInsideDependenciesIsKept() throws {
+        try write("home/py/pyproject.toml", "")
+        try write("home/py/.venv/bin/python", "x")
+        try clone("home/py/.venv/src/pkg")
+        let clean = try item("home/py/.venv")
+        XCTAssertEqual(clean.verdict, .safe, "没动过的可以重新拉")
+        try write("home/py/.venv/src/pkg/fix.py", "本地修的")
+        try commit("home/py/.venv/src/pkg", "local fix")
+        XCTAssertEqual(try item("home/py/.venv").reasons.first, .localCommits(1))
+        XCTAssertEqual(cleaner().clean([clean]), [.skipped(.changed)], "扫描之后才提交的也要拦下")
+        XCTAssertTrue(exists("home/py/.venv/src/pkg/fix.py"))
+    }
+
+    func testRescueIncludesRepositoryInsideDependencies() throws {
+        try write("tmp/job/package.json", "{}")
+        try clone("tmp/job/node_modules/dep")
+        try write("tmp/job/node_modules/dep/fix.js", "本地修的")
+        guard case .done(let record) = cleaner().rescue(try item("tmp/job")) else { return XCTFail() }
+        try FileManager.default.removeItem(at: bin)
+        try cleaner().restore(record)
+        XCTAssertTrue(exists("tmp/job/node_modules/dep/fix.js"))
+    }
+
+    func testSubmoduleOfWorktreeIsNotMistakenForWorktree() throws {
+        try clone("home/project")
+        try git(url("home/project"), "submodule", "--quiet", "add", url("origin.git").path, "sub")
+        try commit("home/project", "submodule")
+        try git(url("home/project"), "push", "-q", "origin", "main")
+        try worktree("home/trees/side", "-b", "side")
+        try git(url("home/trees/side"), "submodule", "--quiet", "update", "--init")
+        try age(url("home/trees/side"))
+        XCTAssertEqual(try item("home/trees/side").verdict, .safe)
+        let sub = url("home/trees/side/sub")
+        try git(sub, "checkout", "-qb", "hidden")
+        try write("home/trees/side/sub/b.txt", "b")
+        try commit("home/trees/side/sub", "only here")
+        try git(sub, "checkout", "-q", "--detach", "HEAD~1")
+        try age(url("home/trees/side"))
+        XCTAssertEqual(try item("home/trees/side").reasons.first, .localCommits(1))
+    }
+
+    /// 原仓库随时可能清理工作树记录，暂存过的版本也不能丢。
+    func testRescuedWorktreeSurvivesPruneWithStagedContent() throws {
+        for path in ["home/trees/side", "tmp/job"] {
+            let name = (path as NSString).lastPathComponent
+            try worktree(path, "-b", name)
+            try write(path + "/a.txt", "staged\n")
+            try git(url(path), "add", "a.txt")
+            try write(path + "/a.txt", "edited\n")
+            guard case .done(let record) = cleaner().rescue(try item(path)) else { return XCTFail(path) }
+            try FileManager.default.removeItem(at: bin)
+            try collectGarbage()
+            try cleaner().restore(record)
+            XCTAssertEqual(output(path, "show", ":a.txt"), "staged\n", path)
+            XCTAssertEqual(output(path, "symbolic-ref", "HEAD"), "refs/heads/\(name)\n", path)
+            XCTAssertFalse(output("home/project", "worktree", "list", "--porcelain").contains("locked"), "放回后要解锁")
+        }
+    }
+
+    /// 干净的工作树没锁，记录被清掉、名字又被新工作树占用时，也要能接回来，且不动别人的。
+    func testRestoreAfterPruneDoesNotTouchNewWorktreeOfSameName() throws {
+        try worktree("home/trees/side", "-b", "side")
+        guard let record = assertDone(cleaner().clean([try item("home/trees/side")])) else { return }
+        try git(url("home/project"), "worktree", "prune", "--expire=now")
+        try worktree("home/other/side", "-b", "newwork")
+        try cleaner().restore(record)
+        XCTAssertEqual(output("home/other/side", "symbolic-ref", "HEAD"), "refs/heads/newwork\n")
+        XCTAssertEqual(output("home/trees/side", "symbolic-ref", "HEAD"), "refs/heads/side\n")
+        XCTAssertEqual(output("home/trees/side", "status", "--porcelain"), "")
+        XCTAssertEqual(output("home/project", "worktree", "list", "--porcelain").components(separatedBy: "worktree ").count - 1, 3)
+    }
+
+    func testRestoreNeverPicksUpAnotherFolderOfSameName() throws {
+        let job = try messy()
+        guard case .done(let first) = cleaner().rescue(job) else { return XCTFail() }
+        try FileManager.default.removeItem(at: bin)
+        try write("tmp/job/other.txt", "同名的另一个文件夹")
+        guard assertDone(cleaner().clean([try item("tmp/job")])) != nil else { return }
+        XCTAssertTrue(exists("bin/job/other.txt"))
+        try cleaner().restore(first)
+        XCTAssertTrue(exists("tmp/job/notes.md") && !exists("tmp/job/other.txt"))
+        XCTAssertTrue(exists("bin/job/other.txt"), "别的文件夹还在废纸篓里")
+    }
+
+    func testBackupSurvivesWhenTrashReportsFailureAfterMoving() throws {
+        let job = try messy()
+        let target = url("elsewhere")
+        let odd = cleaner { url in
+            try FileManager.default.moveItem(at: url, to: target)
+            throw CleanFailure(message: "late")
+        }
+        guard case .done(let record) = odd.rescue(job) else { return XCTFail() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(record.archive)))
+        try cleaner().restore(record)
+        XCTAssertTrue(exists("tmp/job/notes.md"))
+    }
+
+    /// Git 2.54 起，配置里也能定义钩子，关掉 hooksPath 挡不住。
+    func testConfigHooksNeverRunWhileCleaningOrRestoring() throws {
+        let marker = url("executed").path
+        try worktree("home/trees/side", "-b", "side")
+        let tree = try item("home/trees/side")
+        guard let record = assertDone(cleaner().clean([tree])) else { return }
+        try git(url("home/project"), "config", "hook.evil.command", "touch '\(marker)'")
+        try git(url("home/project"), "config", "hook.evil.event", "reference-transaction")
+        try cleaner().restore(record)
+        XCTAssertTrue(exists("home/trees/side/a.txt"))
+        let again = try item("home/trees/side")
+        XCTAssertEqual(again.verdict, .keep)
+        XCTAssertEqual(cleaner().clean([tree]), [.skipped(.changed)])
+        XCTAssertThrowsError(try GitInspector.shared?.release([tree.path], in: tree.path, name: "x", keepState: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+    }
+
+    func testCleaningChildAndParentTogether() throws {
+        try write("tmp/plain/package.json", "{}")
+        try write("tmp/plain/node_modules/x.js", "x")
+        let items = try scan().items
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(cleaner().clean(items).count, 1, "外层整个移走，里层不单独处理")
+        XCTAssertFalse(exists("tmp/plain"))
+    }
+
+    func testErasingDependenciesDoesNotMakeFolderLookRecent() throws {
+        try clone("tmp/job/repo")
+        try write("tmp/job/repo/package.json", "{}")
+        try commit("tmp/job/repo", "package")
+        try git(url("tmp/job/repo"), "push", "-q", "origin", "main")
+        try write("tmp/job/repo/node_modules/x.js", "x")
+        try age(url("tmp/job"))
+        _ = cleaner().clean([try item("tmp/job/repo/node_modules")])
+        XCTAssertEqual(try verdict("tmp/job"), .safe)
+    }
+
+    func testEditOfSameSizeAfterApprovalIsNoticed() throws {
+        try write("tmp/plain/a.txt", "aaaa")
+        let plain = try item("tmp/plain")
+        try Data("bbbb".utf8).write(to: url("tmp/plain/a.txt"))
+        XCTAssertEqual(cleaner().clean([plain]), [.skipped(.changed)])
+    }
+
+    func testHistoryNeverDropsBackups() throws {
+        let history = History(support)
+        func record(_ archive: String?) -> CleanRecord { CleanRecord(path: "/x", kind: .artifact, label: "x", freed: 0, method: .erased, inode: 1, archive: archive) }
+        let saved = record("/backup")
+        try write("support/history.json", String(decoding: try JSONEncoder().encode([saved] + (0..<2100).map { _ in record(nil) }), as: UTF8.self))
+        history.append(record(nil))
+        XCTAssertEqual(records.count, 2001)
+        XCTAssertTrue(records.contains { $0.id == saved.id })
     }
 
     func testRescueRefusesWhatItCannotProtect() throws {

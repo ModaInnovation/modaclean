@@ -13,8 +13,9 @@ extension Cleaner {
         guard item.kind == .temporary || item.kind == .worktree, isAllowed(item, identity) else { return .skipped(.notAllowed) }
         guard let before = rescan(item), let fresh = before.items.first(where: { $0.path == item.path }) else { return .skipped(.changed) }
         if case .usedBy(let name)? = fresh.reasons.first { return .skipped(.usedBy(name)) }
-        let blockers = fresh.reasons.filter { !$0.canBeRescued }
-        guard blockers.isEmpty else { return .skipped(.cannotRescue(blockers)) }
+        // 谁借用了它只有完整扫描才看得出，要连同当时的结论一起看。
+        let blockers = (fresh.reasons + item.reasons.filter { $0 == .lendsObjects }).filter { !$0.canBeRescued }
+        guard blockers.isEmpty, !Self.hasMount(inside: item.path) else { return .skipped(.cannotRescue(blockers)) }
 
         // 只略过确认没有被 Git 跟踪的产物；路径里有换行的写不进排除清单，照常打包。
         let skipped = before.items.filter { $0.kind == .artifact && $0.verdict == .safe && !$0.path.contains("\n") }.map { String($0.path.dropFirst(item.path.count + 1)) }
@@ -47,17 +48,20 @@ extension Cleaner {
             try Self.flush(packed.path)
             try Self.move(packed.path, backup.path)
             chmod(backup.path, 0o600)
+            // 先记账再动手：哪怕下一刻断电，也知道有这份备份。
+            var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0, method: .trashed, inode: fresh.inode, archive: backup.path)
+            History(support).append(record)
             do {
-                if item.kind == .worktree { try GitInspector.shared?.pin(item.path, name: backup.deletingPathExtension().lastPathComponent) }
-                var record = try discard(item, archive: backup.path)
-                record.freed = max(0, fresh.freed - (Int64((try? backup.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0)))
-                History(support).append(record)
-                return .done(record)
+                record = try discard(fresh, archive: backup.path, id: record.id)
             } catch {
                 // 原文件夹没动，备份就不需要留。
+                History(support).remove(record.id)
                 try? FileManager.default.removeItem(at: backup)
                 throw error
             }
+            record.freed = max(0, fresh.freed - Int64((try? backup.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0))
+            History(support).append(record)
+            return .done(record)
         } catch let error as CleanFailure {
             return .failed(error.message)
         } catch {
@@ -106,7 +110,7 @@ extension Reason {
     public var canBeRescued: Bool {
         switch self {
         // 别的工作树依赖它的 .git，搬走就都坏了；读不全的内容也无从保全。
-        case .usedBy, .hasWorktrees, .unchecked, .unreadable: false
+        case .usedBy, .hasWorktrees, .unchecked, .unreadable, .lendsObjects, .borrowsObjects: false
         default: true
         }
     }

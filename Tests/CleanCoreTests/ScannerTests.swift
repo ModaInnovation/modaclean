@@ -106,6 +106,88 @@ final class ScannerTests: Fixture {
         XCTAssertEqual(try verdict("tmp/job"), .keep)
     }
 
+    func testStatesGitDoesNotShowByDefaultAreKept() throws {
+        func make(_ name: String, _ change: (URL) throws -> Void) throws {
+            try clone("tmp/\(name)/repo")
+            try change(url("tmp/\(name)/repo"))
+            try age(url("tmp/\(name)"))
+        }
+        try make("skip") { try self.git($0, "update-index", "--skip-worktree", "a.txt"); try self.write("tmp/skip/repo/a.txt", "x\n") }
+        try make("assume") { try self.git($0, "update-index", "--assume-unchanged", "a.txt"); try self.write("tmp/assume/repo/a.txt", "x\n") }
+        try make("orphan") {
+            try self.git($0, "checkout", "-qb", "work")
+            try self.write("tmp/orphan/repo/b.txt", "b\n")
+            try self.commit("tmp/orphan/repo", "local")
+            try self.git($0, "checkout", "-q", "--orphan", "empty")
+            try self.git($0, "rm", "-rfq", ".")
+        }
+        try make("elsewhere") {
+            try self.write("tmp/elsewhere/repo/a.txt", "x\n")
+            try self.git(self.root, "clone", "-q", "origin.git", "decoy")
+            try self.git($0, "config", "core.worktree", self.url("decoy").path)
+        }
+        try git(root, "clone", "-q", "origin.git", "outside")
+        try write("outside/a.txt", "x\n")
+        try FileManager.default.createDirectory(at: url("tmp/symlink/repo"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url("tmp/symlink/repo/.git"), withDestinationURL: url("outside/.git"))
+        try write("tmp/symlink/repo/a.txt", "只在这里\n")
+        try git(root, "clone", "-q", "--bare", "origin.git", "tmp/bare/repo.git")
+        let result = try scan()
+        for name in ["skip", "assume", "orphan", "elsewhere", "symlink", "bare"] {
+            XCTAssertEqual(result.items.first { $0.path == url("tmp/\(name)").path }?.verdict, .keep, name)
+        }
+    }
+
+    func testEditedMergeIsNotTakenAsMerged() throws {
+        try clone("tmp/job/repo")
+        let repo = url("tmp/job/repo")
+        try git(repo, "checkout", "-qb", "feature")
+        try write("tmp/job/repo/b.txt", "b\n")
+        try commit("tmp/job/repo", "b")
+        try write("seed/b.txt", "b\n")
+        try commit("seed", "same change")
+        try write("seed/c.txt", "c\n")
+        try commit("seed", "other")
+        try git(url("seed"), "push", "-q", "origin", "main")
+        try git(repo, "fetch", "-q")
+        try git(repo, "merge", "-q", "--no-commit", "--no-ff", "origin/main")
+        try write("tmp/job/repo/only-here.txt", "合并时手工加的\n")
+        try commit("tmp/job/repo", "merge")
+        try age(url("tmp/job"))
+        XCTAssertEqual(try verdict("tmp/job"), .keep)
+    }
+
+    func testRepositoriesSharingObjectsAreHeld() throws {
+        try clone("tmp/lender/repo")
+        try git(root, "clone", "-q", "--shared", "tmp/lender/repo", "home/borrower")
+        let lender = try item("tmp/lender")
+        XCTAssertEqual(lender.reasons.first, .lendsObjects)
+        XCTAssertEqual(lender.verdict, .keep)
+        XCTAssertEqual(Cleaner(options: options, support: url("support")).rescue(lender), .skipped(.cannotRescue([.lendsObjects])))
+
+        try clone("home/project")
+        try git(root, "clone", "-q", "--shared", "home/project", "tmp/taker")
+        try write("tmp/taker/new.txt", "new")
+        XCTAssertEqual(Cleaner(options: options, support: url("support")).rescue(try item("tmp/taker")), .skipped(.cannotRescue([.borrowsObjects])))
+    }
+
+    func testTrackedOutputIsFoundAfterCaseOnlyRename() throws {
+        try clone("home/project")
+        try write("home/project/App/package.json", "{}")
+        try write("home/project/App/.next/out.js", "x")
+        try commit("home/project", "tracked")
+        try FileManager.default.moveItem(at: url("home/project/App"), to: url("home/project/tmp-rename"))
+        try FileManager.default.moveItem(at: url("home/project/tmp-rename"), to: url("home/project/app"))
+        XCTAssertEqual(try verdict("home/project/app/.next"), .review)
+    }
+
+    func testLockedWorktreeNeedsReview() throws {
+        try clone("home/project")
+        try git(url("home/project"), "worktree", "add", "-q", "--lock", "-b", "side", url("home/trees/side").path)
+        try age(url("home/trees/side"))
+        XCTAssertEqual(try item("home/trees/side").reasons, [.locked])
+    }
+
     /// 扫描来路不明的仓库时，绝不能执行它配置里的命令。
     func testHostileRepositoryNeverRunsPrograms() throws {
         let marker = url("executed").path

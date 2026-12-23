@@ -122,6 +122,9 @@ enum Wording {
         case .untracked: "doc.badge.plus"
         case .localCommits: "arrow.up.circle"
         case .stashes: "tray.full"
+        case .hiddenChanges: "eye.slash"
+        case .lendsObjects, .borrowsObjects: "link"
+        case .locked: "lock"
         case .noRemote, .originMissing: "icloud.slash"
         case .hasWorktrees: "arrow.triangle.branch"
         case .unchecked, .unreadable: "questionmark.circle"
@@ -181,6 +184,10 @@ enum Wording {
         case .untracked(let n): tr("\(n) 个新文件没提交", "\(n) new file\(s(n)) not committed")
         case .localCommits(let n): tr("\(n) 个提交没推送", "\(n) commit\(s(n)) not pushed")
         case .stashes(let n): tr("\(n) 条暂存记录", "\(n) stash\(n == 1 ? "" : "es")")
+        case .hiddenChanges(let n): tr("\(n) 个文件设了让 Git 忽略改动，看不出改没改", "\(n) file\(s(n)) set to hide changes from Git")
+        case .lendsObjects: tr("另一个仓库借用着它的数据，搬走会弄坏那边", "Another repository borrows its data and would break without it")
+        case .locked: tr("工作树被锁住了，说明有人想留着它", "This worktree is locked, so someone wants to keep it")
+        case .borrowsObjects: tr("有一部分数据在别的仓库里", "Part of its data lives in another repository")
         case .noRemote: tr("没有远端，只有这一份", "No remote. This is the only copy")
         case .originMissing: tr("来源仓库已经不在，这可能是唯一一份", "Its source repository is gone. This may be the only copy")
         case .hasWorktrees(let n): tr("还有 \(n) 个工作树依赖它", "\(n) worktree\(s(n)) depend\(n == 1 ? "s" : "") on it")

@@ -45,45 +45,20 @@ struct GitInspector {
         return process.terminationReason == .exit && process.terminationStatus == 0 ? data : nil
     }
 
-    private func lines(_ path: String, _ arguments: [String]) -> [String]? {
+    func lines(_ path: String, _ arguments: [String]) -> [String]? {
         run(path, arguments).map { String(decoding: $0, as: UTF8.self).split(separator: "\n").map(String.init) }
     }
 
-    func root(of path: String) -> String? { lines(path, ["rev-parse", "--show-toplevel"])?.first }
-
-    // MARK: - 清理工作树时的少量写入
-
-    /// 移走工作树前让它脱离分支，这样分支立刻能在别处检出，文件和暂存区都不变。返回原来的分支。
-    func detach(_ path: String) -> String? {
-        guard let branch = lines(path, ["symbolic-ref", "--quiet", "HEAD"])?.first, branch.hasPrefix("refs/heads/"),
-              let commit = lines(path, ["rev-parse", "--verify", "HEAD"])?.first,
-              run(path, ["update-ref", "--no-deref", "HEAD", commit]) != nil else { return nil }
-        return branch
-    }
-
-    /// 放回来时接回原分支。分支已经在别处检出或往前走了，就保持脱离状态，不强行抢占。
-    func attach(_ path: String, _ branch: String) {
-        guard let head = lines(path, ["rev-parse", "--verify", "HEAD"])?.first, lines(path, ["rev-parse", "--verify", branch])?.first == head,
-              let list = lines(path, ["worktree", "list", "--porcelain"]), !list.contains("branch " + branch) else { return }
-        _ = run(path, ["symbolic-ref", "HEAD", branch])
-    }
-
-    /// 脱离分支的提交只有工作树自己引用，移走后迟早会被 Git 回收，给它留个引用。
-    func pin(_ path: String, name: String) throws {
-        guard let commit = lines(path, ["rev-parse", "--verify", "HEAD"])?.first else { throw CleanFailure(message: "git") }
-        guard lines(path, ["rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes"])?.isEmpty == false else { return }
-        let safe = String(name.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" ? Character($0) : "-" })
-        guard run(path, ["update-ref", "refs/modaclean/\(safe)", commit]) != nil else { throw CleanFailure(message: "git") }
-    }
-
     func hasTrackedFiles(_ directory: String, in repository: String) -> Bool {
-        guard let output = run(repository, ["ls-files", "-z", "--", directory]) else { return true }
+        guard directory.hasPrefix(repository + "/") else { return true }
+        // 磁盘不分大小写，而 Git 分：文件夹改过大小写后，按原样查会查不到。
+        guard let output = run(repository, ["ls-files", "-z", "--", ":(top,icase,literal)" + directory.dropFirst(repository.count + 1)]) else { return true }
         return !output.isEmpty
     }
 
     /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。
     /// 用户自己在全局配置里装的（例如 Git LFS）不算。
-    private func definesPrograms(_ path: String) -> Bool {
+    func definesPrograms(_ path: String) -> Bool {
         // 名称里可以有制表符等特殊字符，只能按 NUL 切分：范围、名称交替出现。
         guard let output = run(path, ["config", "--show-scope", "--name-only", "--list", "-z"]) else { return true }
         let fields = output.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
@@ -91,13 +66,20 @@ struct GitInspector {
         return stride(from: 0, to: fields.count, by: 2).contains { index in
             // 只信任用户自己和系统的配置，其余范围一律当作仓库自带。
             !["global", "system", "command"].contains(fields[index])
-                && ["filter.", "lfs.extension.", "lfs.customtransfer."].contains(where: fields[index + 1].hasPrefix)
+                && ["filter.", "hook.", "lfs.extension.", "lfs.customtransfer."].contains(where: fields[index + 1].hasPrefix)
         }
     }
 
-    func inspect(_ path: String, linked: Bool) -> Repository {
+    func inspect(_ path: String, _ style: Repository.Style) -> Repository {
+        if style == .bare { return inspectBare(path) }
+        let linked = style == .linked
         var repository = Repository(path: path)
         repository.linked = linked
+        // 配置可以让 Git 去看另一个文件夹，那样得出的「很干净」说的是别处。
+        guard let top = lines(path, ["rev-parse", "--show-toplevel"])?.first, Scanner.canonical(top) == Scanner.canonical(path) else {
+            repository.failed = true
+            return repository
+        }
         // 检查子模块时 Git 会改用子模块自己的配置，因此这里只看它指向的提交，内容由扫描器当作单独的仓库检查。
         guard !definesPrograms(path), let status = run(path, [
             "status", "--porcelain=v2", "--branch", "--show-stash", "--ignored=traditional", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
@@ -119,9 +101,15 @@ struct GitInspector {
             repository.worktrees = max(0, (lines(path, ["worktree", "list", "--porcelain"])?.filter { $0.hasPrefix("worktree ") }.count ?? 1) - 1)
         }
 
-        guard hasCommits else { return repository }
+        repository.hidden = hiddenChanges(path)
+        if linked { repository.locked = Scanner.gitFolder(of: path).map { access($0 + "/locked", F_OK) == 0 } ?? false }
+        let common = lines(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.first ?? path + "/.git"
+        repository.borrows = !linked && ((try? FileManager.default.attributesOfItem(atPath: common + "/objects/info/alternates")[.size] as? Int) ?? 0) > 0
+
         // 工作树的分支留在原仓库；只有游离状态下的提交会失去引用。
-        let scope = linked ? ["HEAD", "--not", "--branches", "--tags", "--remotes"] : ["HEAD", "--branches", "--tags", "--not", "--remotes"]
+        // 刚切到空分支时没有 HEAD，但别的分支照样可能有本地提交。
+        if linked, !hasCommits { return repository }
+        let scope = linked ? ["HEAD", "--not", "--branches", "--tags", "--remotes"] : (hasCommits ? ["HEAD"] : []) + ["--branches", "--tags", "--not", "--remotes"]
         guard let local = lines(path, ["rev-list"] + scope) else {
             repository.failed = true
             return repository
@@ -129,6 +117,29 @@ struct GitInspector {
         repository.localCommits = local.count
         if !local.isEmpty, local.count <= 200 { repository.merged = isMerged(path, local) }
         return repository
+    }
+
+    /// 裸仓库没有工作目录，只看提交。镜像克隆分不清哪些是本地的，宁可多留。
+    private func inspectBare(_ path: String) -> Repository {
+        var repository = Repository(path: path)
+        guard !definesPrograms(path), lines(path, ["rev-parse", "--is-bare-repository"]) == ["true"],
+              let local = lines(path, ["rev-list", "--branches", "--tags", "--not", "--remotes"]) else {
+            repository.failed = true
+            return repository
+        }
+        repository.localCommits = local.count
+        repository.remote = lines(path, ["config", "--get", "remote.origin.url"])?.first.map(Self.displayRemote)
+        repository.worktrees = max(0, (lines(path, ["worktree", "list", "--porcelain"])?.filter { $0.hasPrefix("worktree ") }.count ?? 1) - 1)
+        return repository
+    }
+
+    /// 标了 skip-worktree 或 assume-unchanged、又确实在磁盘上的文件。稀疏检出也用这个标记，但那些文件不在磁盘上。
+    private func hiddenChanges(_ path: String) -> Int {
+        guard let output = run(path, ["ls-files", "-v", "-z"]) else { return 1 }
+        return output.split(separator: 0).reduce(0) { count, entry in
+            guard let tag = entry.first, tag == UInt8(ascii: "S") || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(tag) else { return count }
+            return count + (Identity(path + "/" + String(decoding: entry.dropFirst(2), as: UTF8.self)) == nil ? 0 : 1)
+        }
     }
 
     static func parse(_ status: Data, into repository: inout Repository, hasCommits: inout Bool) {
@@ -183,6 +194,8 @@ struct GitInspector {
 
     /// 变基或压缩合并后，提交编号会变，但改动内容相同。用补丁编号比对，不写入任何对象。
     private func isMerged(_ path: String, _ local: [String]) -> Bool {
+        // 合并提交里可能夹带手工改动，cherry 会直接略过它们。
+        guard run(path, ["rev-list", "--merges", "HEAD", "--not", "--remotes"])?.isEmpty == true else { return false }
         guard let head = lines(path, ["rev-list", "HEAD", "--not", "--remotes"]), Set(head) == Set(local),
               let upstream = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
                   .first(where: { run(path, ["rev-parse", "--verify", "--quiet", $0]) != nil }) else { return false }

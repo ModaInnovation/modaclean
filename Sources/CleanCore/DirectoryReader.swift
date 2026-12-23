@@ -83,13 +83,14 @@ final class DirectoryReader {
         }
         if has(returned.commonattr, ATTR_CMN_MODTIME) { entry.modified = take(timespec.self).tv_sec }
         if has(returned.commonattr, ATTR_CMN_FLAGS), take(UInt32.self) & UInt32(SF_DATALESS) != 0 {
-            // 只在云端的内容不占本机空间，进入目录还会触发下载。
-            return true
+            // 只在云端的内容不占本机空间，进入目录还会触发下载。但删掉它云端也会没，所以算作没读完整。
+            return false
         }
         if has(returned.commonattr, ATTR_CMN_FILEID) { entry.fileID = take(UInt64.self) }
         if has(returned.dirattr, ATTR_DIR_ENTRYCOUNT) { entry.children = Int(take(UInt32.self)) }
         if has(returned.dirattr, ATTR_DIR_MOUNTSTATUS), take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0 {
-            return true
+            // 挂在里面的是另一块磁盘，不能跟着一起算、更不能一起删。
+            return false
         }
         if has(returned.fileattr, ATTR_FILE_LINKCOUNT) { entry.links = take(UInt32.self) }
         if has(returned.fileattr, ATTR_FILE_ALLOCSIZE) { entry.allocated = take(Int64.self) }

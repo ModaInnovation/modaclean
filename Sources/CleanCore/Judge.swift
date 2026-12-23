@@ -26,6 +26,8 @@ enum Judge {
         switch facts.kind {
         case .artifact, .cache:
             if facts.tracked { reasons.append(.tracked) }
+            // 依赖目录里也可能有人直接改代码，例如 pip install -e 拉下来的仓库。
+            reasons += facts.repositories.flatMap(self.reasons).filter { $0.verdict == .keep }
             if facts.costly { reasons.append(.costly) }
             reasons.append(.regenerable)
         case .browserClone:
@@ -53,6 +55,7 @@ enum Judge {
         if repository.modified > 0 { reasons.append(.uncommitted(repository.modified)) }
         if repository.untracked > 0 { reasons.append(.untracked(repository.untracked)) }
         if repository.stashes > 0 { reasons.append(.stashes(repository.stashes)) }
+        if repository.hidden > 0 { reasons.append(.hiddenChanges(repository.hidden)) }
         if repository.worktrees > 0 { reasons.append(.hasWorktrees(repository.worktrees)) }
         if let origin = repository.missingOrigin {
             reasons.append(.originMissing(origin))
@@ -62,6 +65,8 @@ enum Judge {
         if repository.localCommits > 0 {
             reasons.append(repository.merged ? .merged(repository.localCommits) : .localCommits(repository.localCommits))
         }
+        if repository.locked { reasons.append(.locked) }
+        if repository.borrows, reasons.contains(where: { $0.verdict == .keep }) { reasons.append(.borrowsObjects) }
         if !repository.ignored.isEmpty { reasons.append(.ignoredFiles(repository.ignored)) }
         if reasons.isEmpty { reasons.append(.everythingPushed) }
         return reasons
@@ -69,7 +74,7 @@ enum Judge {
 
     /// 一个文件夹里有多个仓库时，同类原因合成一条，最严重的排在前面。
     private static func merge(_ reasons: [Reason]) -> [Reason] {
-        var modified = 0, untracked = 0, commits = 0, stashes = 0, worktrees = 0, merged = 0
+        var modified = 0, untracked = 0, hidden = 0, commits = 0, stashes = 0, worktrees = 0, merged = 0
         var ignored: [String] = [], rest: [Reason] = []
         for reason in reasons {
             switch reason {
@@ -77,6 +82,7 @@ enum Judge {
             case .untracked(let n): untracked += n
             case .localCommits(let n): commits += n
             case .stashes(let n): stashes += n
+            case .hiddenChanges(let n): hidden += n
             case .hasWorktrees(let n): worktrees += n
             case .merged(let n): merged += n
             case .ignoredFiles(let names): ignored += names.filter { !ignored.contains($0) }
@@ -86,6 +92,7 @@ enum Judge {
         if modified > 0 { rest.append(.uncommitted(modified)) }
         if untracked > 0 { rest.append(.untracked(untracked)) }
         if commits > 0 { rest.append(.localCommits(commits)) }
+        if hidden > 0 { rest.append(.hiddenChanges(hidden)) }
         if stashes > 0 { rest.append(.stashes(stashes)) }
         if worktrees > 0 { rest.append(.hasWorktrees(worktrees)) }
         if merged > 0 { rest.append(.merged(merged)) }
