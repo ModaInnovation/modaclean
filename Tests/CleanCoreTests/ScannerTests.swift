@@ -198,6 +198,12 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(try item("tmp/plain").reasons, [.notGit])
     }
 
+    func testMainFileTypeHintsWhatTheFolderIs() throws {
+        try write("tmp/film/a.MOV", String(repeating: "x", count: 3_000_000))
+        try write("tmp/film/b.txt", String(repeating: "x", count: 1_100_000))
+        XCTAssertEqual(try item("tmp/film").mainType, "mov")
+    }
+
     func testFreshFoldersNeedReview() throws {
         try clone("tmp/job/repo", old: false)
         XCTAssertEqual(try item("tmp/job").reasons, [.recentlyChanged])
@@ -300,6 +306,7 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(GitInspector.displayRemote("https://user:ghp_secret@github.com/a/b.git"), "github.com/a/b")
         XCTAssertEqual(GitInspector.displayRemote("git@github.com:a/b.git"), "github.com/a/b")
         XCTAssertEqual(GitInspector.displayRemote("https://host/a/b?token=secret"), "host/a/b")
+        XCTAssertEqual(GitInspector.displayRemote("/Users/x/project/."), "project")
     }
 
     func testProtectedFoldersAreSkippedByDefault() throws {

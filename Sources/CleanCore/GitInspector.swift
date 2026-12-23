@@ -144,7 +144,7 @@ struct GitInspector {
     }
 
     static func displayRemote(_ url: String) -> String {
-        if localPath(url) != nil { return URL(fileURLWithPath: url).lastPathComponent }
+        if let local = localPath(url) { return URL(fileURLWithPath: local).standardizedFileURL.lastPathComponent }
         var text = url
         if let scheme = text.range(of: "://") { text = String(text[scheme.upperBound...]) }
         // 地址里的用户名和令牌不能出现在界面或报告里。
