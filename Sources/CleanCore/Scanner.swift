@@ -52,6 +52,7 @@ public final class Scanner: @unchecked Sendable {
         var unreadable = 0
         /// 不在任何仓库里的文件数。
         var loose = 0
+        var types: [String: Int64] = [:]
         var shared: [ShareKey: Share] = [:]
         var repositories: [(path: String, linked: Bool)] = []
         var item: Item?
@@ -244,7 +245,9 @@ public final class Scanner: @unchecked Sendable {
         var gitFolder = false, gitFile = false
         var files = 0, size: Int64 = 0, exclusive: Int64 = 0, newest = 0
         var shared: [ShareKey: Share] = [:]
+        var types: [String: Int64] = [:]
         let measuring = job.node != nil
+        let typed = job.node?.kind == .temporary
         let looking = job.mode != .opaque && job.mode != .browserClone
 
         // 工作树在读到 .git 时才认出来，因此先把大小记在局部，最后再决定归给谁。
@@ -263,6 +266,9 @@ public final class Scanner: @unchecked Sendable {
                 }
                 guard measuring || gitFile || looking else { return }
                 size += entry.allocated
+                if typed, entry.allocated >= Self.preciseSize, let dot = strrchr(name, Int32(UInt8(ascii: "."))), dot != name {
+                    types[String(cString: dot + 1).lowercased(), default: 0] += entry.allocated
+                }
                 if entry.links > 1 {
                     // 同时又是克隆的硬链接极少见，按不能释放算，宁可少报。
                     let bytes = entry.cloneRefs > 1 ? 0 : entry.allocated
@@ -307,6 +313,7 @@ public final class Scanner: @unchecked Sendable {
             node.lock.withLock {
                 node.files += files
                 if repository == nil { node.loose += files }
+                node.types.merge(types, uniquingKeysWith: +)
                 node.size += size
                 node.exclusive += exclusive
                 node.newest = max(node.newest, newest)
@@ -382,6 +389,7 @@ public final class Scanner: @unchecked Sendable {
         item.size = node.size
         item.files = node.files
         item.modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : nil
+        if let main = node.types.max(by: { $0.value < $1.value }), main.value * 2 > node.size { item.mainType = main.key }
         node.item = item
         guard item.size > 0 else { return }
         onEvent(.item(item))

@@ -94,6 +94,8 @@ public struct Item: Codable, Identifiable, Sendable {
     public var size: Int64 = 0
     public var files = 0
     public var modified: Date?
+    /// 占空间最多的文件类型，帮用户想起这是什么。只统计临时文件夹里的大文件。
+    public var mainType: String?
     public var agent: Agent?
     public var repositories: [Repository] = []
     /// 检查完成前为空。
@@ -113,6 +115,8 @@ public struct ScanStats: Codable, Sendable {
     public var projects = 0
     public var unreadable = 0
     public var seconds = 0.0
+
+    public init() {}
 }
 
 public struct ScanResult: Codable, Sendable {
