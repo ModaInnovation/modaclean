@@ -281,7 +281,8 @@ public final class Scanner: @unchecked Sendable {
         var node = job.node, repository = job.repository, created = false
         if looking, gitFolder || gitFile {
             let linked = gitFile && !gitFolder && isLinkedWorktree(job.path)
-            if gitFolder || linked {
+            // 既不是文件夹也不是工作树的，是子模块。
+            if gitFolder || linked || node != nil {
                 repository = job.path
                 if node == nil, linked {
                     node = makeNode(job.path, .worktree, (job.path as NSString).lastPathComponent)
@@ -399,7 +400,8 @@ public final class Scanner: @unchecked Sendable {
         if node.kind == .browserClone {
             facts.usedBy = runningBrowser(node.path)
         } else {
-            facts.usedBy = user(of: node.path)
+            // 有程序在项目里工作时，抽走它的依赖会让任务中途失败。
+            facts.usedBy = user(of: node.kind == .artifact ? node.repository ?? node.path : node.path)
         }
         if let git = GitInspector.shared {
             facts.repositories = node.repositories.map { git.inspect($0.path, linked: $0.linked) }

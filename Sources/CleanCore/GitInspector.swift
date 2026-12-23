@@ -1,6 +1,9 @@
 import Foundation
 
 /// 只读检查 Git 仓库。禁用会执行外部程序、写索引或联网的功能。
+///
+/// 临时目录里可能有来路不明的仓库，而仓库自己的配置能让 Git 执行任意命令。
+/// 扫描绝不能成为执行它们的途径。
 struct GitInspector {
     let executable: String
 
@@ -15,7 +18,7 @@ struct GitInspector {
     func run(_ path: String, _ arguments: [String], input: Data? = nil, timeout: TimeInterval = 30) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["-C", path, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false"] + arguments
+        process.arguments = ["-C", path] + ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.quotePath=false", "log.showSignature=false"].flatMap { ["-c", $0] } + arguments
         var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment["GIT_NO_LAZY_FETCH"] = "1"
@@ -51,10 +54,23 @@ struct GitInspector {
         return !output.isEmpty
     }
 
+    /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。
+    /// 用户自己在全局配置里装的（例如 Git LFS）不算。
+    private func definesPrograms(_ path: String) -> Bool {
+        guard let entries = lines(path, ["config", "--show-scope", "--name-only", "--list"]) else { return true }
+        return entries.contains { entry in
+            guard entry.hasPrefix("local\t") || entry.hasPrefix("worktree\t"), let name = entry.split(separator: "\t").last else { return false }
+            return name.hasPrefix("filter.") || name.hasPrefix("lfs.extension.")
+        }
+    }
+
     func inspect(_ path: String, linked: Bool) -> Repository {
         var repository = Repository(path: path)
         repository.linked = linked
-        guard let status = run(path, ["status", "--porcelain=v2", "--branch", "--show-stash", "--ignored=traditional", "--untracked-files=normal", "-z"]) else {
+        // 检查子模块时 Git 会改用子模块自己的配置，因此这里只看它指向的提交，内容由扫描器当作单独的仓库检查。
+        guard !definesPrograms(path), let status = run(path, [
+            "status", "--porcelain=v2", "--branch", "--show-stash", "--ignored=traditional", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+        ]) else {
             repository.failed = true
             return repository
         }

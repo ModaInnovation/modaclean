@@ -125,6 +125,62 @@ final class ScannerTests: XCTestCase {
         XCTAssertEqual(try verdict("tmp/job"), .keep)
     }
 
+    /// 扫描来路不明的仓库时，绝不能执行它配置里的命令。
+    func testHostileRepositoryNeverRunsPrograms() throws {
+        let marker = url("executed").path
+        let script = url("evil.sh")
+        try Data("#!/bin/sh\ntouch '\(marker)'\ncat\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+
+        let attacks: [(String, [[String]])] = [
+            ("filter", [["filter.evil.clean", script.path]]),
+            ("process", [["filter.evil.process", script.path]]),
+            ("monitor", [["core.fsmonitor", script.path]]),
+            ("signature", [["log.showSignature", "true"], ["gpg.program", script.path]]),
+            ("external", [["diff.external", script.path], ["diff.evil.textconv", script.path], ["diff.evil.command", script.path]]),
+        ]
+        for (name, settings) in attacks {
+            try clone("tmp/\(name)/repo")
+            let repo = url("tmp/\(name)/repo")
+            // 有本地提交才会走到补丁比对。
+            try write("tmp/\(name)/repo/b.txt", "b\n")
+            try commit("tmp/\(name)/repo", "local")
+            try write("tmp/\(name)/repo/.git/info/attributes", "* filter=evil diff=evil\n")
+            for setting in settings { try git(repo, "config", setting[0], setting[1]) }
+            try write("tmp/\(name)/repo/a.txt", "two\n")
+        }
+        // 通过引用的文件藏配置。
+        try clone("tmp/include/repo")
+        try write("tmp/include/repo/.git/info/attributes", "* filter=evil\n")
+        try write("tmp/include/repo/.git/extra", "[filter \"evil\"]\n\tclean = \(script.path)\n")
+        try git(url("tmp/include/repo"), "config", "include.path", "extra")
+        try write("tmp/include/repo/a.txt", "two\n")
+
+        let result = try scan()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "扫描执行了仓库里的命令")
+        for name in attacks.map(\.0) + ["include"] {
+            XCTAssertEqual(result.items.first { $0.path == url("tmp/\(name)").path }?.verdict, .keep, name)
+        }
+    }
+
+    func testSubmoduleIsCheckedOnItsOwnWithoutRunningItsPrograms() throws {
+        let marker = url("executed").path
+        try clone("tmp/job/repo")
+        try git(url("tmp/job/repo"), "submodule", "--quiet", "add", url("origin.git").path, "sub")
+        try commit("tmp/job/repo", "submodule")
+        try git(url("tmp/job/repo"), "push", "-q", "origin", "main")
+        try age(url("tmp/job"))
+        XCTAssertEqual(try verdict("tmp/job"), .safe)
+
+        try write("tmp/job/repo/sub/a.txt", "two\n")
+        XCTAssertEqual(try item("tmp/job").reasons, [.uncommitted(1)])
+
+        try write("tmp/job/repo/.git/modules/sub/info/attributes", "* filter=evil\n")
+        try git(url("tmp/job/repo/sub"), "config", "filter.evil.clean", "touch '\(marker)'; cat")
+        XCTAssertEqual(try verdict("tmp/job"), .keep)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+    }
+
     // MARK: - 需要确认
 
     func testSecretsAndLooseFilesNeedReview() throws {
@@ -155,6 +211,20 @@ final class ScannerTests: XCTestCase {
         defer { process.terminate() }
         XCTAssertEqual(try item("tmp/job").reasons.first, .usedBy("sleep"))
         XCTAssertEqual(try verdict("tmp/job"), .inUse)
+    }
+
+    func testDependenciesOfProjectInUseAreHeldBack() throws {
+        try clone("home/project")
+        try write("home/project/package.json", "{}")
+        try write("home/project/node_modules/x.js", "x")
+        XCTAssertEqual(try verdict("home/project/node_modules"), .safe)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        process.currentDirectoryURL = url("home/project")
+        try process.run()
+        defer { process.terminate() }
+        XCTAssertEqual(try verdict("home/project/node_modules"), .inUse)
     }
 
     // MARK: - 产物
