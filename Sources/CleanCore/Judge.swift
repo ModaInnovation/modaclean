@@ -1,0 +1,98 @@
+import Foundation
+
+/// 判定只看事实，不碰文件系统。规则的底线：说不清就不算可清理。
+enum Judge {
+    struct Facts {
+        var kind: Kind
+        var repositories: [Repository] = []
+        var usedBy: String?
+        var unreadable = 0
+        var age: TimeInterval = .infinity
+        /// 产物目录里有被 Git 跟踪的文件，说明它不只是产物。
+        var tracked = false
+        var costly = false
+        /// 已知由工具自动留下、不会再用到的临时内容。
+        var leftover = false
+        /// 临时文件夹里不属于任何仓库的文件数，Git 替它们作不了证。
+        var loose = 0
+    }
+
+    static let recent: TimeInterval = 24 * 3600
+
+    static func reasons(_ facts: Facts) -> [Reason] {
+        var reasons: [Reason] = []
+        if let name = facts.usedBy { reasons.append(.usedBy(name)) }
+        if facts.unreadable > 0 { reasons.append(.unreadable(facts.unreadable)) }
+        switch facts.kind {
+        case .artifact, .cache:
+            if facts.tracked { reasons.append(.tracked) }
+            if facts.costly { reasons.append(.costly) }
+            reasons.append(.regenerable)
+        case .browserClone:
+            reasons.append(.leftover)
+        case .temporary, .worktree:
+            for repository in facts.repositories { reasons += self.reasons(repository) }
+            if facts.age < recent { reasons.append(.recentlyChanged) }
+            if facts.repositories.isEmpty {
+                reasons.append(facts.leftover ? .leftover : .notGit)
+            } else if facts.loose > 0 {
+                reasons.append(.looseFiles(facts.loose))
+            }
+        }
+        return merge(reasons)
+    }
+
+    static func verdict(_ reasons: [Reason]) -> Verdict {
+        for verdict in [Verdict.inUse, .keep, .review] where reasons.contains(where: { $0.verdict == verdict }) { return verdict }
+        return reasons.isEmpty ? .review : .safe
+    }
+
+    private static func reasons(_ repository: Repository) -> [Reason] {
+        if repository.failed { return [.unchecked] }
+        var reasons: [Reason] = []
+        if repository.modified > 0 { reasons.append(.uncommitted(repository.modified)) }
+        if repository.untracked > 0 { reasons.append(.untracked(repository.untracked)) }
+        if repository.stashes > 0 { reasons.append(.stashes(repository.stashes)) }
+        if repository.worktrees > 0 { reasons.append(.hasWorktrees(repository.worktrees)) }
+        if let origin = repository.missingOrigin {
+            reasons.append(.originMissing(origin))
+        } else if repository.remote == nil, !repository.linked {
+            reasons.append(.noRemote)
+        }
+        if repository.localCommits > 0 {
+            reasons.append(repository.merged ? .merged(repository.localCommits) : .localCommits(repository.localCommits))
+        }
+        if !repository.ignored.isEmpty { reasons.append(.ignoredFiles(repository.ignored)) }
+        if reasons.isEmpty { reasons.append(.everythingPushed) }
+        return reasons
+    }
+
+    /// 一个文件夹里有多个仓库时，同类原因合成一条，最严重的排在前面。
+    private static func merge(_ reasons: [Reason]) -> [Reason] {
+        var modified = 0, untracked = 0, commits = 0, stashes = 0, worktrees = 0, merged = 0
+        var ignored: [String] = [], rest: [Reason] = []
+        for reason in reasons {
+            switch reason {
+            case .uncommitted(let n): modified += n
+            case .untracked(let n): untracked += n
+            case .localCommits(let n): commits += n
+            case .stashes(let n): stashes += n
+            case .hasWorktrees(let n): worktrees += n
+            case .merged(let n): merged += n
+            case .ignoredFiles(let names): ignored += names.filter { !ignored.contains($0) }
+            default: if !rest.contains(reason) { rest.append(reason) }
+            }
+        }
+        if modified > 0 { rest.append(.uncommitted(modified)) }
+        if untracked > 0 { rest.append(.untracked(untracked)) }
+        if commits > 0 { rest.append(.localCommits(commits)) }
+        if stashes > 0 { rest.append(.stashes(stashes)) }
+        if worktrees > 0 { rest.append(.hasWorktrees(worktrees)) }
+        if merged > 0 { rest.append(.merged(merged)) }
+        if !ignored.isEmpty { rest.append(.ignoredFiles(ignored)) }
+        let order: [Verdict] = [.inUse, .keep, .review, .safe]
+        let sorted = order.flatMap { verdict in rest.filter { $0.verdict == verdict } }
+        // 有未保存的内容时，「其他仓库都已推送」只会误导。
+        return sorted.contains { $0.verdict != .safe } ? sorted.filter { $0 != .everythingPushed } : sorted
+    }
+}

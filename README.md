@@ -1,3 +1,32 @@
 # modaClean
 
-开发中。
+找出 AI Agent 留在 Mac 上的临时副本、工作树、构建产物和包缓存，说清每一项删了会不会丢东西、真正能腾出多少空间。
+
+开发中。目前只有只读扫描，没有任何删除功能。
+
+## 扫描
+
+    swift run -c release modaClean scan          # 汇总
+    swift run -c release modaClean scan --json   # 完整结果
+    swift run -c release modaClean scan --all    # 包括桌面、文稿和下载，系统会弹出授权
+
+不用选目录。默认跳过媒体库、系统数据和云端文件，不联网，不读取对话内容。
+
+## 四种结论
+
+| 结论 | 含义 |
+|---|---|
+| `safe` | 能重新生成，或内容都已在远端 |
+| `review` | 有 Git 无法作证的文件，需要用户判断 |
+| `keep` | 有未提交、未推送的内容，或读不出仓库状态 |
+| `inUse` | 有进程正在使用 |
+
+说不清就不算可清理。规则集中在 `Sources/CleanCore/Judge.swift`。
+
+## 可释放量
+
+访达和 `du` 会把 APFS 克隆、硬链接重复计算。这里按克隆编号和引用数计算：共享数据只有在所有副本都删除时才计入。
+
+## 测试
+
+    swift test --parallel

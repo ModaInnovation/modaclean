@@ -1,0 +1,115 @@
+import Darwin
+import Foundation
+
+struct Entry {
+    enum Kind { case directory, file, other }
+    var kind: Kind
+    var allocated: Int64 = 0
+    var modified: Int = 0
+    var links: UInt32 = 1
+    var fileID: UInt64 = 0
+    var cloneID: UInt64 = 0
+    var cloneRefs: UInt32 = 0
+    var mayShare = false
+    /// 目录里的条目数，取不到时为空。
+    var children: Int?
+}
+
+/// 用 getattrlistbulk 一次取回整个目录的属性，不逐个 stat。
+///
+/// 不在这里取 PRIVATESIZE：它要遍历每个文件的数据块，会让整体慢三倍以上，且线程越多越慢。
+/// 克隆编号和引用数几乎免费，足够算出成组删除能释放多少。
+final class DirectoryReader {
+    private static let capacity = 1 << 17
+    private let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
+
+    deinit { buffer.deallocate() }
+
+    /// 返回 false 表示目录没有读完整。已知条目数时，读满就停，省掉一次确认结尾的系统调用。
+    func read(_ path: String, expecting expected: Int? = nil, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.commonattr = attrgroup_t(bitPattern: ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID | ATTR_CMN_ERROR)
+            | attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        wanted.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS | ATTR_DIR_ENTRYCOUNT)
+        wanted.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+        wanted.forkattr = attrgroup_t(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT)
+
+        var complete = true, seen = 0
+        while true {
+            let count = getattrlistbulk(fd, &wanted, buffer, Self.capacity, UInt64(FSOPT_ATTR_CMN_EXTENDED))
+            if count == 0 { return complete }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            var record = buffer
+            for _ in 0..<count {
+                if !parse(record, body) { complete = false }
+                record += Int(record.load(as: UInt32.self))
+            }
+            seen += Int(count)
+            if let expected, seen >= expected { return complete }
+        }
+    }
+
+    /// 属性按位序紧排，只有 returned 里标记的才存在。
+    private func parse(_ record: UnsafeMutableRawPointer, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
+        var cursor = record + 4
+        func take<T>(_ type: T.Type) -> T {
+            defer { cursor += MemoryLayout<T>.size }
+            return cursor.loadUnaligned(as: type)
+        }
+        let returned = take(attribute_set_t.self)
+        func has(_ group: attrgroup_t, _ bit: Int32) -> Bool { group & attrgroup_t(bitPattern: bit) != 0 }
+
+        if has(returned.commonattr, ATTR_CMN_ERROR), take(UInt32.self) != 0 { return false }
+        guard has(returned.commonattr, ATTR_CMN_NAME) else { return false }
+        let nameField = cursor
+        let reference = take(attrreference_t.self)
+        let name = UnsafePointer((nameField + Int(reference.attr_dataoffset)).assumingMemoryBound(to: CChar.self))
+
+        var entry = Entry(kind: .other)
+        if has(returned.commonattr, ATTR_CMN_OBJTYPE) {
+            switch take(UInt32.self) {
+            case VDIR.rawValue: entry.kind = .directory
+            case VREG.rawValue: entry.kind = .file
+            default: break
+            }
+        }
+        if has(returned.commonattr, ATTR_CMN_MODTIME) { entry.modified = take(timespec.self).tv_sec }
+        if has(returned.commonattr, ATTR_CMN_FLAGS), take(UInt32.self) & UInt32(SF_DATALESS) != 0 {
+            // 只在云端的内容不占本机空间，进入目录还会触发下载。
+            return true
+        }
+        if has(returned.commonattr, ATTR_CMN_FILEID) { entry.fileID = take(UInt64.self) }
+        if has(returned.dirattr, ATTR_DIR_ENTRYCOUNT) { entry.children = Int(take(UInt32.self)) }
+        if has(returned.dirattr, ATTR_DIR_MOUNTSTATUS), take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0 {
+            return true
+        }
+        if has(returned.fileattr, ATTR_FILE_LINKCOUNT) { entry.links = take(UInt32.self) }
+        if has(returned.fileattr, ATTR_FILE_ALLOCSIZE) { entry.allocated = take(Int64.self) }
+        if has(returned.forkattr, ATTR_CMNEXT_CLONEID) { entry.cloneID = take(UInt64.self) }
+        if has(returned.forkattr, ATTR_CMNEXT_EXT_FLAGS) { entry.mayShare = take(UInt64.self) & UInt64(EF_MAY_SHARE_BLOCKS) != 0 }
+        if has(returned.forkattr, ATTR_CMNEXT_CLONE_REFCNT) { entry.cloneRefs = take(UInt32.self) }
+        body(name, entry)
+        return true
+    }
+
+    /// 克隆后又改过的文件只和别处共享一部分，数量很少，单独查询独占的大小。
+    static func privateSize(_ path: String) -> Int64? {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE)
+        var reply = (UInt32(0), UInt32(0), UInt32(0), UInt32(0))
+        let status = withUnsafeMutableBytes(of: &reply) {
+            getattrlist(path, &wanted, $0.baseAddress!, $0.count, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+        }
+        guard status == 0 else { return nil }
+        return withUnsafeBytes(of: reply) { $0.loadUnaligned(fromByteOffset: 4, as: Int64.self) }
+    }
+}
