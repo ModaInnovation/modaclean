@@ -359,12 +359,14 @@ final class CleanModel {
     /// 返回空表示已经放回去，否则是给用户看的原因。
     func restore(_ record: CleanRecord) async -> String? {
         let cleaner = cleaner
-        let failure = await Task.detached(priority: .userInitiated) { () -> Error? in
-            do { try cleaner.restore(record); return nil } catch { return error }
-        }.value
+        let result = await Task.detached(priority: .userInitiated) { Result { try cleaner.restore(record) } }.value
         history = History(support).load()
-        if failure == nil { rescan() }
-        return failure.map(Wording.restoreFailure)
+        switch result {
+        case .success(let connected):
+            rescan()
+            return connected ? nil : Wording.disconnected
+        case .failure(let error): return Wording.restoreFailure(error)
+        }
     }
 
     /// 当前页能看到的全部项目，按显示顺序。

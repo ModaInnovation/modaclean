@@ -143,6 +143,7 @@ public final class Scanner: @unchecked Sendable {
         checks.waitUntilAllOperationsAreFinished()
         guard !cancelled.load(ordering: .relaxed) else { return nil }
 
+        holdParents()
         holdLenders()
         let bundles = shareOut()
         let items = nodes.compactMap(\.item).filter { $0.size > 0 }
@@ -445,6 +446,22 @@ public final class Scanner: @unchecked Sendable {
             Self.canonical(line.hasPrefix("/") ? String(line) : folder + "/objects/" + line)
         }
         condition.withLock { loans += lenders.map { ($0, owner) } }
+    }
+
+    /// 里层的依赖目录有要留的内容，外层就不能整个移走。Git 把依赖目录整个忽略，光看外层是看不出来的。
+    private func holdParents() {
+        for node in nodes {
+            guard node.kind == .artifact, let child = node.item, let parent = node.parent, var outer = parent.item, outer.verdict != nil else { continue }
+            let extra = child.reasons.filter { reason in
+                if case .ignoredFiles = reason { return true }
+                return reason.verdict == .keep || reason.verdict == .inUse
+            }
+            guard !extra.isEmpty else { continue }
+            outer.reasons = Judge.merge(outer.reasons + extra)
+            outer.verdict = Judge.verdict(outer.reasons)
+            parent.item = outer
+            onEvent(.item(outer))
+        }
     }
 
     /// 全部扫完才知道谁借用了谁。

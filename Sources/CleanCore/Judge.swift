@@ -27,7 +27,10 @@ enum Judge {
         case .artifact, .cache:
             if facts.tracked { reasons.append(.tracked) }
             // 依赖目录里也可能有人直接改代码，例如 pip install -e 拉下来的仓库。
-            reasons += facts.repositories.flatMap(self.reasons).filter { $0.verdict == .keep }
+            reasons += facts.repositories.flatMap(self.reasons).filter { reason in
+                if case .ignoredFiles = reason { return true }
+                return reason.verdict == .keep
+            }
             if facts.costly { reasons.append(.costly) }
             reasons.append(.regenerable)
         case .browserClone:
@@ -73,7 +76,7 @@ enum Judge {
     }
 
     /// 一个文件夹里有多个仓库时，同类原因合成一条，最严重的排在前面。
-    private static func merge(_ reasons: [Reason]) -> [Reason] {
+    static func merge(_ reasons: [Reason]) -> [Reason] {
         var modified = 0, untracked = 0, hidden = 0, commits = 0, stashes = 0, worktrees = 0, merged = 0
         var ignored: [String] = [], rest: [Reason] = []
         for reason in reasons {

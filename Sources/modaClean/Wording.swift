@@ -160,6 +160,10 @@ enum Wording {
         }
     }
 
+    static var disconnected: String {
+        tr("文件都放回来了，但它所属的仓库已经搬走或删除，Git 命令暂时用不了。", "The files are back, but the repository they belong to has moved or been deleted, so Git won’t work there yet.")
+    }
+
     static func restoreFailure(_ error: Error) -> String {
         switch error as? Cleaner.RestoreFailure {
         case .occupied: tr("原来的位置已经有同名文件夹了，请先改名或移开。", "Something with the same name is already there. Rename or move it first.")

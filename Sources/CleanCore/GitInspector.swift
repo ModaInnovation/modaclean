@@ -49,6 +49,9 @@ struct GitInspector {
         run(path, arguments).map { String(decoding: $0, as: UTF8.self).split(separator: "\n").map(String.init) }
     }
 
+    /// 除了远端，任何引用都算本地的，例如 jj 等工具自己存的。暂存记录另外计数；后台预取的本来就来自远端。
+    private static let localRefs = ["--exclude=refs/stash", "--exclude=refs/prefetch/*", "--all", "--not", "--remotes"]
+
     func hasTrackedFiles(_ directory: String, in repository: String) -> Bool {
         guard directory.hasPrefix(repository + "/") else { return true }
         // 磁盘不分大小写，而 Git 分：文件夹改过大小写后，按原样查会查不到。
@@ -107,15 +110,18 @@ struct GitInspector {
         repository.borrows = !linked && ((try? FileManager.default.attributesOfItem(atPath: common + "/objects/info/alternates")[.size] as? Int) ?? 0) > 0
 
         // 工作树的分支留在原仓库；只有游离状态下的提交会失去引用。
+        // 用不到的子模块，本地提交还留在 .git/modules 里，工作目录里完全看不到。
+        let own = linked ? Scanner.gitFolder(of: path) ?? path : path + "/.git"
+        for module in modules(in: own + "/modules") where !isCheckedOut(module, inside: path) { repository.localCommits += looseCommits(module) ?? 1 }
         // 刚切到空分支时没有 HEAD，但别的分支照样可能有本地提交。
         if linked, !hasCommits { return repository }
-        let scope = linked ? ["HEAD", "--not", "--branches", "--tags", "--remotes"] : (hasCommits ? ["HEAD"] : []) + ["--branches", "--tags", "--not", "--remotes"]
+        let scope = linked ? ["HEAD", "--not", "--branches", "--tags", "--remotes"] : (hasCommits ? ["HEAD"] : []) + Self.localRefs
         guard let local = lines(path, ["rev-list"] + scope) else {
             repository.failed = true
             return repository
         }
-        repository.localCommits = local.count
-        if !local.isEmpty, local.count <= 200 { repository.merged = isMerged(path, local) }
+        repository.localCommits += local.count
+        if repository.localCommits == local.count, !local.isEmpty, local.count <= 200 { repository.merged = isMerged(path, local) }
         return repository
     }
 
@@ -123,7 +129,7 @@ struct GitInspector {
     private func inspectBare(_ path: String) -> Repository {
         var repository = Repository(path: path)
         guard !definesPrograms(path), lines(path, ["rev-parse", "--is-bare-repository"]) == ["true"],
-              let local = lines(path, ["rev-list", "--branches", "--tags", "--not", "--remotes"]) else {
+              let local = lines(path, ["rev-list"] + Self.localRefs) else {
             repository.failed = true
             return repository
         }
@@ -140,6 +146,28 @@ struct GitInspector {
             guard let tag = entry.first, tag == UInt8(ascii: "S") || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(tag) else { return count }
             return count + (Identity(path + "/" + String(decoding: entry.dropFirst(2), as: UTF8.self)) == nil ? 0 : 1)
         }
+    }
+
+    private func modules(in folder: String) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).flatMap { name -> [String] in
+            let path = folder + "/" + name
+            guard Identity(path)?.isDirectory == true else { return [] }
+            // 子模块的名字可以带斜杠，会多一层文件夹；它自己也可能有子模块。
+            return access(path + "/HEAD", F_OK) == 0 ? [path] + modules(in: path + "/modules") : modules(in: path)
+        }
+    }
+
+    /// 检出着的子模块，扫描器会当作单独的仓库检查。
+    private func isCheckedOut(_ module: String, inside root: String) -> Bool {
+        guard let target = lines(root, ["config", "--file", module + "/config", "--get", "core.worktree"])?.first else { return false }
+        let folder = Scanner.canonical(target.hasPrefix("/") ? target : module + "/" + target)
+        return folder.hasPrefix(Scanner.canonical(root) + "/") && Identity(folder + "/.git") != nil
+    }
+
+    /// 返回空表示查不出来。暂存记录也算。
+    private func looseCommits(_ folder: String) -> Int? {
+        guard !definesPrograms(folder) else { return nil }
+        return lines(folder, ["--git-dir=" + folder, "rev-list", "HEAD", "--exclude=refs/prefetch/*", "--all", "--not", "--remotes"])?.count
     }
 
     static func parse(_ status: Data, into repository: inout Repository, hasCommits: inout Bool) {
@@ -167,7 +195,7 @@ struct GitInspector {
     static func isRegenerable(_ path: String) -> Bool {
         let parts = path.split(separator: "/")
         let folders: Set<Substring> = [
-            "node_modules", "target", "dist", "build", "out", "coverage", "__pycache__", ".venv", "venv", ".build", ".swiftpm", ".next", ".nuxt", ".turbo",
+            "node_modules", "target", "dist", "build", "coverage", "__pycache__", ".venv", "venv", ".build", ".swiftpm", ".next", ".nuxt", ".turbo",
             ".cache", ".parcel-cache", ".svelte-kit", ".vite", ".gradle", ".pytest_cache", ".mypy_cache", ".ruff_cache", "DerivedData", ".playwright-mcp",
             "playwright-report", "test-results",
         ]

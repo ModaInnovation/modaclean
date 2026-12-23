@@ -45,17 +45,28 @@ extension GitInspector {
     }
 
     /// 文件夹回到原处后接上。原仓库里的记录还在就用它，已经被清掉就重新登记。
-    func reconnect(_ links: [WorktreeLink], in root: String) {
-        for link in links {
+    ///
+    /// 返回没能接上的那些：文件都在，但原仓库已经搬走或删除。
+    @discardableResult
+    func reconnect(_ links: [WorktreeLink], in root: String) -> [WorktreeLink] {
+        links.filter { link in
             let path = link.path.isEmpty ? root : root + "/" + link.path
             // 名字相同的新工作树会占用同一条记录，不能动别人的。
-            let owned = Scanner.gitFolder(of: path).flatMap { try? String(contentsOfFile: $0 + "/gitdir", encoding: .utf8) }
-                .map { Scanner.canonical($0.trimmingCharacters(in: .whitespacesAndNewlines)) } == Scanner.canonical(path + "/.git")
-            if !owned { guard register(link, path) else { continue } }
-            guard !definesPrograms(path) else { continue }
+            if !owns(path) { guard register(link, path) else { return true } }
+            guard !definesPrograms(path) else { return true }
             if link.lockedByUs { _ = run(path, ["worktree", "unlock", path]) }
             attach(path, link)
+            return lines(path, ["rev-parse", "--verify", "HEAD"]) == nil
         }
+    }
+
+    /// 原仓库里的那条记录指的是不是这个文件夹。
+    private func owns(_ path: String) -> Bool {
+        guard let record = Scanner.gitFolder(of: path), let text = try? String(contentsOfFile: record + "/gitdir", encoding: .utf8) else { return false }
+        let target = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 新版 Git 可以存相对路径，相对的是记录自己所在的位置。
+        let full = target.hasPrefix("/") ? target : ((record + "/" + target) as NSString).standardizingPath
+        return Scanner.canonical(full) == Scanner.canonical(path + "/.git")
     }
 
     /// 分支已经在别处检出或往前走了，就保持脱离状态，不强行抢占。
@@ -73,10 +84,13 @@ extension GitInspector {
         defer { try? FileManager.default.removeItem(at: spare) }
         guard !definesPrograms(link.common), (try? FileManager.default.createDirectory(at: spare, withIntermediateDirectories: true)) != nil,
               run(link.common, ["worktree", "add", "--no-checkout", "--detach", folder, link.commit]) != nil,
-              let text = try? Data(contentsOf: URL(fileURLWithPath: folder + "/.git")),
-              (try? text.write(to: URL(fileURLWithPath: path + "/.git"), options: .atomic)) != nil,
-              run(link.common, ["worktree", "repair", path]) != nil else { return false }
-        return run(path, ["reset", "--quiet", "--mixed"]) != nil
+              let record = Scanner.gitFolder(of: folder) else { return false }
+        // 只改刚登记的这一条。`worktree repair` 会顺手改动仓库里的其他记录，不能用。
+        do {
+            try Data((path + "/.git\n").utf8).write(to: URL(fileURLWithPath: record + "/gitdir"), options: .atomic)
+            try Data("gitdir: \(record)\n".utf8).write(to: URL(fileURLWithPath: path + "/.git"), options: .atomic)
+        } catch { return false }
+        return owns(path) && run(path, ["reset", "--quiet", "--mixed"]) != nil
     }
 
     /// 只有工作树自己引用的提交，记录一清就会被 Git 回收，给它留个引用。

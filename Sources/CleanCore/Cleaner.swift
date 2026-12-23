@@ -79,6 +79,8 @@ public final class Cleaner: @unchecked Sendable {
     var archiver = "/usr/bin/aa"
     private let eraser = OperationQueue()
     private let stopped = Atomic(false)
+    /// 上次没做完的，创建时就列好。之后新出现的都是正在进行的工作，不能碰。
+    private let leftovers: [URL]
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
 
@@ -94,6 +96,9 @@ public final class Cleaner: @unchecked Sendable {
         self.support = support
         self.trash = trash
         home = Scanner.canonical(options.home)
+        leftovers = ["Removing", "Working"].flatMap { name in
+            (try? FileManager.default.contentsOfDirectory(at: support.appendingPathComponent(name), includingPropertiesForKeys: nil)) ?? []
+        }
         eraser.maxConcurrentOperationCount = 2
         eraser.qualityOfService = .utility
     }
@@ -228,11 +233,9 @@ public final class Cleaner: @unchecked Sendable {
 
     /// 上次没删完就退出时，继续删。只处理已经核对过的，以及没用上的备份半成品。
     public func resume() {
-        try? FileManager.default.removeItem(at: support.appendingPathComponent("Working"))
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [] {
-            let folder = staging.appendingPathComponent(name)
+        for folder in leftovers {
             // 挪过来还没来得及核对就退出了，说不准是什么，交给用户。
-            if name.hasPrefix("erase-") { Self.eraseTree(folder.path) } else if name.hasPrefix("pending-") { _ = try? trash(folder) }
+            if folder.lastPathComponent.hasPrefix("pending-") { _ = try? trash(folder) } else { Self.eraseTree(folder.path) }
         }
     }
 
@@ -272,9 +275,21 @@ public final class Cleaner: @unchecked Sendable {
         while let entry = fts_read(walk) {
             let target = entry.pointee.fts_accpath!
             switch Int32(entry.pointee.fts_info) {
-            case FTS_D: if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
+            case FTS_D:
+                if entry.pointee.fts_statp.pointee.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(target, 0) }
+                if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
             case FTS_DP: if rmdir(target) != 0, errno == EPERM { lchflags(target, 0); rmdir(target) }
-            default: if unlink(target) != 0, errno == EPERM { lchflags(target, 0); unlink(target) }
+            default:
+                if unlink(target) == 0 || errno != EPERM { continue }
+                // 硬链接的另一头可能在别处，解锁后要给它锁回去。
+                let info = entry.pointee.fts_statp.pointee
+                let other = info.st_nlink > 1 && info.st_mode & S_IFMT == S_IFREG ? open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
+                lchflags(target, 0)
+                unlink(target)
+                if other >= 0 {
+                    fchflags(other, info.st_flags)
+                    close(other)
+                }
             }
         }
     }
@@ -291,6 +306,8 @@ public final class Cleaner: @unchecked Sendable {
         }
         var record = CleanRecord(id: id, path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .trashed, inode: item.inode, worktrees: links, archive: archive)
         do {
+            // 移走之前先记下和原仓库的联系，中途退出也接得回来。
+            if archive != nil { History(support).append(record) }
             record.trashPath = try trash(URL(fileURLWithPath: item.path)).path
         } catch where Identity(item.path)?.inode == item.inode {
             GitInspector.shared?.reconnect(links, in: item.path)
@@ -305,7 +322,9 @@ public final class Cleaner: @unchecked Sendable {
 
     public enum RestoreFailure: Error, Equatable { case occupied, gone, denied }
 
-    public func restore(_ record: CleanRecord) throws {
+    /// 返回 false 表示文件都回来了，但工作树没能接上原仓库。
+    @discardableResult
+    public func restore(_ record: CleanRecord) throws -> Bool {
         guard record.method == .trashed else { throw RestoreFailure.gone }
         guard Identity(record.path) == nil else { throw RestoreFailure.occupied }
         let folder = (record.path as NSString).deletingLastPathComponent
@@ -322,8 +341,9 @@ public final class Cleaner: @unchecked Sendable {
             // 没有完全磁盘访问权限时，系统不让应用从废纸篓里取东西。
             throw code == EPERM || code == EACCES ? RestoreFailure.denied : RestoreFailure.gone
         }
-        GitInspector.shared?.reconnect(record.worktrees, in: record.path)
+        let broken = record.worktrees.isEmpty ? [] : GitInspector.shared?.reconnect(record.worktrees, in: record.path) ?? record.worktrees
         History(support).markRestored(record.id)
+        return broken.isEmpty
     }
 }
 
@@ -340,7 +360,14 @@ extension Item {
     /// 能重新生成或工具用完留下的，直接删除；其余移到废纸篓。
     public var isDisposable: Bool {
         switch kind {
-        case .artifact, .cache, .browserClone: true
+        case .artifact, .cache, .browserClone:
+            // 里面有项目文件或没读全的，不敢说能重新生成。
+            !reasons.contains { reason in
+                switch reason {
+                case .tracked, .unreadable, .ignoredFiles: true
+                default: false
+                }
+            }
         case .temporary: reasons == [.leftover]
         case .worktree: false
         }

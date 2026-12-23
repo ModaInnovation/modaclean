@@ -132,8 +132,22 @@ final class ScannerTests: Fixture {
         try FileManager.default.createSymbolicLink(at: url("tmp/symlink/repo/.git"), withDestinationURL: url("outside/.git"))
         try write("tmp/symlink/repo/a.txt", "只在这里\n")
         try git(root, "clone", "-q", "--bare", "origin.git", "tmp/bare/repo.git")
+        try make("refs") {
+            try self.git($0, "checkout", "-q", "--detach")
+            try self.write("tmp/refs/repo/b.txt", "b\n")
+            try self.commit("tmp/refs/repo", "kept by another tool")
+            try self.git($0, "update-ref", "refs/jj/keep/1", "HEAD")
+            try self.git($0, "checkout", "-q", "main")
+        }
+        try make("submodule") {
+            try self.git($0, "submodule", "--quiet", "add", self.url("origin.git").path, "deep/sub")
+            try self.write("tmp/submodule/repo/deep/sub/b.txt", "b\n")
+            try self.commit("tmp/submodule/repo/deep/sub", "only here")
+            try self.git($0, "submodule", "--quiet", "deinit", "-f", "--all")
+            try self.git($0, "reset", "-q", "--hard")
+        }
         let result = try scan()
-        for name in ["skip", "assume", "orphan", "elsewhere", "symlink", "bare"] {
+        for name in ["skip", "assume", "orphan", "elsewhere", "symlink", "bare", "refs", "submodule"] {
             XCTAssertEqual(result.items.first { $0.path == url("tmp/\(name)").path }?.verdict, .keep, name)
         }
     }
