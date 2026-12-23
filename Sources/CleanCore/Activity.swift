@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// 当前进程占用的路径，以及 Agent 会话用过的目录。
 struct Activity {
@@ -37,6 +38,28 @@ struct Activity {
     func user(of path: String) -> String? { Self.find(path, in: working) ?? Self.find(path, in: open) }
     /// 正在这个项目里干活的程序。
     func worker(in path: String) -> String? { Self.find(path, in: working) }
+
+    func runningBrowser(_ path: String) -> String? {
+        for copy in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: path + "/" + copy)) ?? [] {
+                let app = name.hasSuffix(".bundle") ? String(name.dropLast(7)) : name
+                if runningApps.contains(app) { return String(app.dropLast(4)) }
+            }
+        }
+        return nil
+    }
+
+    /// 清理时逐项检查，短时间内不重复列举全部进程。
+    static func recent() -> Activity {
+        cache.withLock { cached in
+            if let cached, -cached.0.timeIntervalSinceNow < 1 { return cached.1 }
+            let activity = current()
+            cached = (Date(), activity)
+            return activity
+        }
+    }
+
+    private static let cache = OSAllocatedUnfairLock<(Date, Activity)?>(initialState: nil)
 
     private static func find(_ path: String, in paths: [String: String]) -> String? {
         let prefix = path + "/"

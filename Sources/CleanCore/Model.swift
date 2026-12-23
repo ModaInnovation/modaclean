@@ -93,6 +93,8 @@ public struct Item: Codable, Identifiable, Sendable {
     /// 访达里看到的大小。
     public var size: Int64 = 0
     public var files = 0
+    /// 文件夹的身份。动手前核对，避免同一路径已经换成了别的东西。
+    public var inode: UInt64 = 0
     public var modified: Date?
     /// 占空间最多的文件类型，帮用户想起这是什么。只统计临时文件夹里的大文件。
     public var mainType: String?

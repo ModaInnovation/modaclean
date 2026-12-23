@@ -1,0 +1,315 @@
+import Darwin
+import Foundation
+
+/// 文件夹的身份。路径会被重用，编号不会。
+struct Identity: Equatable {
+    var device: dev_t
+    var inode: UInt64
+    var owner: uid_t
+    var mode: mode_t
+
+    init?(_ path: String) {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        (device, inode, owner, mode) = (info.st_dev, UInt64(info.st_ino), info.st_uid, info.st_mode)
+    }
+
+    var isDirectory: Bool { mode & S_IFMT == S_IFDIR }
+}
+
+public struct CleanRecord: Codable, Identifiable, Sendable, Equatable {
+    public enum Method: String, Codable, Sendable { case erased, trashed }
+
+    public var id = UUID()
+    public var date = Date()
+    public var path: String
+    public var kind: Kind
+    public var label: String
+    public var freed: Int64
+    public var method: Method
+    public var trashPath: String?
+    /// 工作树原来所在的分支，恢复时接回去。
+    public var branch: String?
+    /// 保全的备份。
+    public var archive: String?
+    public var restored = false
+}
+
+public enum SkipReason: Equatable, Sendable {
+    case missing
+    /// 扫描之后有变化，需要重新确认。
+    case changed
+    case usedBy(String)
+    /// 不在允许清理的范围内。
+    case notAllowed
+    /// 有备份无法保全的情况。
+    case cannotRescue([Reason])
+    case notEnoughSpace
+}
+
+public enum CleanOutcome: Equatable, Sendable {
+    case done(CleanRecord)
+    case skipped(SkipReason)
+    case failed(String)
+}
+
+public enum RescueStage: Int, Sendable, CaseIterable { case packing, verifying, moving }
+
+public enum CleanEvent: Sendable {
+    case started(Item)
+    case finished(Item, CleanOutcome)
+    /// 文件夹已经全部移走，正在后台释放空间。
+    case erasing
+}
+
+struct CleanFailure: Error { var message: String }
+
+/// 执行清理。每一项动手前都重新检查，任何一处对不上就跳过；宁可少清，不能错删。
+///
+/// - 能重新生成的：整个挪进自己的暂存区，核对身份后再删，不会留下删了一半的目录。
+/// - 其余的：移到废纸篓。
+public final class Cleaner: @unchecked Sendable {
+    let options: ScanOptions
+    let home: String
+    let support: URL
+    private let trash: @Sendable (URL) throws -> URL
+    /// 系统自带的归档工具，双击就能在访达里解开，不依赖 modaClean。
+    var archiver = "/usr/bin/aa"
+    private let eraser = OperationQueue()
+
+    public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
+
+    public static let systemTrash: @Sendable (URL) throws -> URL = { url in
+        var result: NSURL?
+        try FileManager.default.trashItem(at: url, resultingItemURL: &result)
+        guard let result else { throw CleanFailure(message: "trash") }
+        return result as URL
+    }
+
+    public init(options: ScanOptions = ScanOptions(), support: URL = Cleaner.defaultSupport, trash: @escaping @Sendable (URL) throws -> URL = Cleaner.systemTrash) {
+        self.options = options
+        self.support = support
+        self.trash = trash
+        home = Scanner.canonical(options.home)
+        eraser.maxConcurrentOperationCount = 2
+        eraser.qualityOfService = .utility
+    }
+
+    // MARK: - 清理
+
+    /// 阻塞到全部完成，包括释放空间。须在后台线程调用。
+    @discardableResult
+    public func clean(_ items: [Item], onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }) -> [CleanOutcome] {
+        // 先处理里层，外层移走之后里层就不在原处了。
+        let outcomes = items.sorted { $0.path.count > $1.path.count }.map { item in
+            onEvent(.started(item))
+            let outcome = cleanOne(item)
+            if case .done(let record) = outcome { History(support).append(record) }
+            onEvent(.finished(item, outcome))
+            return outcome
+        }
+        onEvent(.erasing)
+        eraser.waitUntilAllOperationsAreFinished()
+        return outcomes
+    }
+
+    private func cleanOne(_ item: Item) -> CleanOutcome {
+        guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
+        if let reason = check(item) { return .skipped(reason) }
+        do {
+            return .done(try item.isDisposable ? erase(item) : discard(item))
+        } catch let error as CleanFailure {
+            return .failed(error.message)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    /// 动手前的最后一次检查。返回空表示一切和用户确认时一样。
+    func check(_ item: Item) -> SkipReason? {
+        guard let identity = Identity(item.path) else { return .missing }
+        guard item.inode != 0, identity.inode == item.inode else { return .changed }
+        guard isAllowed(item, identity) else { return .notAllowed }
+        if item.isDisposable, item.kind != .temporary {
+            if item.kind == .browserClone { return Activity.recent().runningBrowser(item.path).map(SkipReason.usedBy) }
+            if let name = Activity.recent().user(of: item.path) { return .usedBy(name) }
+            return item.kind == .artifact ? checkArtifact(item) : nil
+        }
+        guard let fresh = rescan(item)?.items.first(where: { $0.path == item.path }) else { return .changed }
+        if case .usedBy(let name)? = fresh.reasons.first { return .usedBy(name) }
+        guard fresh.verdict == item.verdict else { return .changed }
+        // 需确认的内容用户只对看到的那一版点了头。
+        if fresh.verdict == .review, fresh.reasons != item.reasons || fresh.files != item.files || fresh.size != item.size { return .changed }
+        return nil
+    }
+
+    private func checkArtifact(_ item: Item) -> SkipReason? {
+        let folder = (item.path as NSString).deletingLastPathComponent, name = (item.path as NSString).lastPathComponent
+        var markers: Markers = []
+        guard DirectoryReader().read(folder, { file, entry in if entry.kind == .file { markers.formUnion(Markers(file: file)) } }),
+              Places.isArtifact(name, markers: markers) else { return .changed }
+        guard let git = GitInspector.shared, let root = git.root(of: folder) else { return nil }
+        if let worker = Activity.recent().worker(in: root) { return .usedBy(worker) }
+        return git.hasTrackedFiles(item.path, in: root) ? .changed : nil
+    }
+
+    func rescan(_ item: Item) -> ScanResult? {
+        var options = options
+        options.targets = [item]
+        return Scanner(options: options).run()
+    }
+
+    /// 与扫描规则相互独立的一道闸：就算扫描结果或存档被改过，也删不到这些范围之外。
+    func isAllowed(_ item: Item, _ identity: Identity) -> Bool {
+        let path = item.path, name = (path as NSString).lastPathComponent, folder = (path as NSString).deletingLastPathComponent
+        guard identity.isDirectory, identity.owner == getuid(), Scanner.canonical(path) == path, path != home, !home.hasPrefix(path + "/"),
+              let outer = Identity(folder), outer.device == identity.device, Identity(home)?.device == identity.device else { return false }
+        for own in [support.path, Bundle.main.bundlePath, FileManager.default.currentDirectoryPath].map(Scanner.canonical) where own == path || own.hasPrefix(path + "/") { return false }
+        let temporary = options.userTemporary.map(Scanner.canonical)
+        let inHome = path.hasPrefix(home + "/") && !path.hasPrefix(home + "/Library/") && !path.hasPrefix(home + "/.Trash/")
+        let roots = options.temporaryRoots.map(Scanner.canonical)
+        let inRoots = roots.contains { path.hasPrefix($0 + "/") } || temporary.map { path.hasPrefix($0 + "/") } == true
+        switch item.kind {
+        case .cache: return Places.caches(home: home).contains { $0.path == path }
+        case .browserClone: return name.hasSuffix(".code_sign_clone") && temporary.map { ($0 as NSString).deletingLastPathComponent + "/X" } == folder
+        case .artifact: return inHome || inRoots
+        case .worktree: return inHome && Scanner.isLinkedWorktree(path)
+        case .temporary:
+            if folder == temporary { return Places.isKnownTemporary(name) }
+            return roots.contains(folder) || inHome && Places.scratchNames.contains((folder as NSString).lastPathComponent)
+        }
+    }
+
+    // MARK: - 直接删除
+
+    private var staging: URL { support.appendingPathComponent("Removing") }
+
+    private func erase(_ item: Item) throws -> CleanRecord {
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let id = UUID().uuidString, pending = staging.appendingPathComponent("pending-" + id).path, ready = staging.appendingPathComponent("erase-" + id).path
+        try Self.move(item.path, pending)
+        // 检查和挪动之间路径可能被换掉，挪到自己的地盘后再认一次。
+        guard Identity(pending)?.inode == item.inode else {
+            try? Self.move(pending, item.path)
+            throw CleanFailure(message: "changed")
+        }
+        try Self.move(pending, ready)
+        eraser.addOperation { Self.eraseTree(ready) }
+        return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .erased)
+    }
+
+    /// 上次没删完就退出时，继续删。只处理已经核对过的。
+    public func resume() {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [] where name.hasPrefix("erase-") {
+            Self.eraseTree(staging.appendingPathComponent(name).path)
+        }
+    }
+
+    /// 不跟随任何一级符号链接，也绝不覆盖已有内容。
+    static func move(_ source: String, _ target: String) throws {
+        let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)
+        if renamex_np(source, target, flags) == 0 { return }
+        // 挪动只读文件夹需要先给它本身加写权限，例如 Go 的模块缓存。
+        if errno == EACCES, let mode = Identity(source)?.mode {
+            chmod(source, mode | S_IWUSR)
+            if renamex_np(source, target, flags) == 0 { return }
+            let code = errno
+            chmod(source, mode & 0o7777)
+            errno = code
+        }
+        throw CleanFailure(message: String(cString: strerror(errno)))
+    }
+
+    private static func eraseTree(_ path: String) {
+        let children = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
+        DispatchQueue.concurrentPerform(iterations: children.count) { remove(path + "/" + children[$0]) }
+        remove(path)
+    }
+
+    private static func remove(_ path: String) {
+        if removefile(path, nil, removefile_flags_t(REMOVEFILE_RECURSIVE)) == 0 || errno == ENOENT { return }
+        guard let entries = FileManager.default.enumerator(atPath: path) else { return }
+        chmod(path, S_IRWXU)
+        for case let entry as String in entries where entries.fileAttributes?[.type] as? FileAttributeType == .typeDirectory { chmod(path + "/" + entry, S_IRWXU) }
+        removefile(path, nil, removefile_flags_t(REMOVEFILE_RECURSIVE))
+    }
+
+    // MARK: - 移到废纸篓
+
+    func discard(_ item: Item, archive: String? = nil) throws -> CleanRecord {
+        let branch = item.kind == .worktree ? GitInspector.shared?.detach(item.path) : nil
+        do {
+            let target = try trash(URL(fileURLWithPath: item.path))
+            return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .trashed, trashPath: target.path, branch: branch, archive: archive)
+        } catch {
+            if let branch { GitInspector.shared?.attach(item.path, branch) }
+            throw error
+        }
+    }
+
+    // MARK: - 恢复
+
+    public enum RestoreFailure: Error, Equatable { case occupied, gone, denied }
+
+    public func restore(_ record: CleanRecord) throws {
+        guard record.method == .trashed else { throw RestoreFailure.gone }
+        guard Identity(record.path) == nil else { throw RestoreFailure.occupied }
+        let folder = (record.path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let moved = record.trashPath.map { renamex_np($0, record.path, UInt32(RENAME_EXCL)) == 0 } ?? false, code = errno
+        if moved {
+            if let branch = record.branch { GitInspector.shared?.attach(record.path, branch) }
+        } else if let archive = record.archive, FileManager.default.fileExists(atPath: archive) {
+            try unpack(archive, to: record.path)
+            if let branch = record.branch { GitInspector.shared?.attach(record.path, branch) }
+        } else {
+            // 没有完全磁盘访问权限时，系统不让应用从废纸篓里取东西。
+            throw code == EPERM || code == EACCES ? RestoreFailure.denied : RestoreFailure.gone
+        }
+        History(support).markRestored(record.id)
+    }
+}
+
+extension Item {
+    /// 能重新生成或工具用完留下的，直接删除；其余移到废纸篓。
+    public var isDisposable: Bool {
+        switch kind {
+        case .artifact, .cache, .browserClone: true
+        case .temporary: reasons == [.leftover]
+        case .worktree: false
+        }
+    }
+}
+
+/// 清理记录。每完成一项立刻写入，中途退出也不会丢。
+public struct History: Sendable {
+    private static let lock = NSLock()
+    private static let limit = 2000
+    let url: URL
+
+    public init(_ support: URL = Cleaner.defaultSupport) { url = support.appendingPathComponent("history.json") }
+
+    public func load() -> [CleanRecord] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([CleanRecord].self, from: data)) ?? []
+    }
+
+    func append(_ record: CleanRecord) { change { $0.append(record) } }
+
+    func markRestored(_ id: UUID) {
+        change { records in if let index = records.firstIndex(where: { $0.id == id }) { records[index].restored = true } }
+    }
+
+    private func change(_ body: (inout [CleanRecord]) -> Void) {
+        Self.lock.withLock {
+            var records = load()
+            // 读不出来的旧记录先留个底，不直接覆盖。
+            if records.isEmpty, FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.copyItem(at: url, to: url.appendingPathExtension("unreadable")) }
+            body(&records)
+            guard let data = try? JSONEncoder().encode(Array(records.suffix(Self.limit))) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? data.write(to: url, options: .atomic)
+            chmod(url.path, 0o600)
+        }
+    }
+}

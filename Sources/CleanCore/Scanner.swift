@@ -12,6 +12,9 @@ public struct ScanOptions: Sendable {
     /// 实测 6 线程最快，再多只会在内核里互相等待，白占处理器。
     public var threads = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
 
+    /// 只重新检查这几项，不查找新的。清理前用。
+    var targets: [Item]?
+
     public init() {}
 }
 
@@ -111,9 +114,12 @@ public final class Scanner: @unchecked Sendable {
         let home = Self.canonical(options.home)
         let queue = DispatchQueue.global(qos: .userInitiated)
         queue.async(group: context) { self.activity = Activity.current() }
-        queue.async(group: context) { self.sessions = AgentSessions.folders(home: home) }
-
-        seed(home)
+        if let targets = options.targets {
+            seed(targets)
+        } else {
+            queue.async(group: context) { self.sessions = AgentSessions.folders(home: home) }
+            seed(home)
+        }
         let walkers = DispatchGroup()
         for _ in 0..<options.threads {
             walkers.enter()
@@ -140,7 +146,7 @@ public final class Scanner: @unchecked Sendable {
         )
     }
 
-    private static func canonical(_ path: String) -> String {
+    static func canonical(_ path: String) -> String {
         guard let resolved = realpath(path, nil) else { return path }
         defer { free(resolved) }
         return String(cString: resolved)
@@ -172,6 +178,15 @@ public final class Scanner: @unchecked Sendable {
         }
         // 后进先出：先看临时文件夹和项目，最占时间的包缓存放到最后。
         stack = jobs.reversed()
+    }
+
+    private func seed(_ targets: [Item]) {
+        stack = targets.map { target in
+            let node = makeNode(target.path, target.kind, target.label)
+            node.leftover = target.reasons.contains(.leftover)
+            node.pending = 1
+            return Job(path: target.path, node: node)
+        }
     }
 
     private func makeNode(_ path: String, _ kind: Kind, _ label: String, parent: Node? = nil, repository: String? = nil) -> Node {
@@ -286,7 +301,7 @@ public final class Scanner: @unchecked Sendable {
 
         var node = job.node, repository = job.repository, created = false
         if looking, gitFolder || gitFile {
-            let linked = gitFile && !gitFolder && isLinkedWorktree(job.path)
+            let linked = gitFile && !gitFolder && Self.isLinkedWorktree(job.path)
             // 既不是文件夹也不是工作树的，是子模块。
             if gitFolder || linked || node != nil {
                 repository = job.path
@@ -366,7 +381,7 @@ public final class Scanner: @unchecked Sendable {
         return lstat(path, &info) == 0 && info.st_uid == getuid()
     }
 
-    private func isLinkedWorktree(_ path: String) -> Bool {
+    static func isLinkedWorktree(_ path: String) -> Bool {
         guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8) else { return false }
         return text.hasPrefix("gitdir:") && text.contains("/worktrees/")
     }
@@ -388,6 +403,7 @@ public final class Scanner: @unchecked Sendable {
         item.freed = node.exclusive
         item.size = node.size
         item.files = node.files
+        item.inode = Identity(node.path)?.inode ?? 0
         item.modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : nil
         if let main = node.types.max(by: { $0.value < $1.value }), main.value * 2 > node.size { item.mainType = main.key }
         node.item = item
@@ -406,7 +422,7 @@ public final class Scanner: @unchecked Sendable {
         facts.loose = node.loose
         if let modified = item.modified { facts.age = -modified.timeIntervalSinceNow }
         if node.kind == .browserClone {
-            facts.usedBy = runningBrowser(node.path)
+            facts.usedBy = activity.runningBrowser(node.path)
         } else {
             facts.usedBy = activity.user(of: node.path)
             // 有程序在项目里工作时，抽走它的依赖会让任务中途失败。
@@ -428,16 +444,6 @@ public final class Scanner: @unchecked Sendable {
         item.verdict = Judge.verdict(item.reasons)
         node.item = item
         onEvent(.item(item))
-    }
-
-    private func runningBrowser(_ path: String) -> String? {
-        for copy in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
-            for name in (try? FileManager.default.contentsOfDirectory(atPath: path + "/" + copy)) ?? [] {
-                let app = name.hasSuffix(".bundle") ? String(name.dropLast(7)) : name
-                if activity.runningApps.contains(app) { return String(app.dropLast(4)) }
-            }
-        }
-        return nil
     }
 
     private func agent(of path: String) -> Agent? {

@@ -49,6 +49,33 @@ struct GitInspector {
         run(path, arguments).map { String(decoding: $0, as: UTF8.self).split(separator: "\n").map(String.init) }
     }
 
+    func root(of path: String) -> String? { lines(path, ["rev-parse", "--show-toplevel"])?.first }
+
+    // MARK: - 清理工作树时的少量写入
+
+    /// 移走工作树前让它脱离分支，这样分支立刻能在别处检出，文件和暂存区都不变。返回原来的分支。
+    func detach(_ path: String) -> String? {
+        guard let branch = lines(path, ["symbolic-ref", "--quiet", "HEAD"])?.first, branch.hasPrefix("refs/heads/"),
+              let commit = lines(path, ["rev-parse", "--verify", "HEAD"])?.first,
+              run(path, ["update-ref", "--no-deref", "HEAD", commit]) != nil else { return nil }
+        return branch
+    }
+
+    /// 放回来时接回原分支。分支已经在别处检出或往前走了，就保持脱离状态，不强行抢占。
+    func attach(_ path: String, _ branch: String) {
+        guard let head = lines(path, ["rev-parse", "--verify", "HEAD"])?.first, lines(path, ["rev-parse", "--verify", branch])?.first == head,
+              let list = lines(path, ["worktree", "list", "--porcelain"]), !list.contains("branch " + branch) else { return }
+        _ = run(path, ["symbolic-ref", "HEAD", branch])
+    }
+
+    /// 脱离分支的提交只有工作树自己引用，移走后迟早会被 Git 回收，给它留个引用。
+    func pin(_ path: String, name: String) throws {
+        guard let commit = lines(path, ["rev-parse", "--verify", "HEAD"])?.first else { throw CleanFailure(message: "git") }
+        guard lines(path, ["rev-list", "-1", "HEAD", "--not", "--branches", "--tags", "--remotes"])?.isEmpty == false else { return }
+        let safe = String(name.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" ? Character($0) : "-" })
+        guard run(path, ["update-ref", "refs/modaclean/\(safe)", commit]) != nil else { throw CleanFailure(message: "git") }
+    }
+
     func hasTrackedFiles(_ directory: String, in repository: String) -> Bool {
         guard let output = run(repository, ["ls-files", "-z", "--", directory]) else { return true }
         return !output.isEmpty
