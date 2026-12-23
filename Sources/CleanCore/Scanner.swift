@@ -400,8 +400,9 @@ public final class Scanner: @unchecked Sendable {
         if node.kind == .browserClone {
             facts.usedBy = runningBrowser(node.path)
         } else {
+            facts.usedBy = activity.user(of: node.path)
             // 有程序在项目里工作时，抽走它的依赖会让任务中途失败。
-            facts.usedBy = user(of: node.kind == .artifact ? node.repository ?? node.path : node.path)
+            if facts.usedBy == nil, node.kind == .artifact, let repository = node.repository { facts.usedBy = activity.worker(in: repository) }
         }
         if let git = GitInspector.shared {
             facts.repositories = node.repositories.map { git.inspect($0.path, linked: $0.linked) }
@@ -419,11 +420,6 @@ public final class Scanner: @unchecked Sendable {
         item.verdict = Judge.verdict(item.reasons)
         node.item = item
         onEvent(.item(item))
-    }
-
-    private func user(of path: String) -> String? {
-        let prefix = path + "/"
-        return activity.used.first { $0.key == path || $0.key.hasPrefix(prefix) }?.value
     }
 
     private func runningBrowser(_ path: String) -> String? {

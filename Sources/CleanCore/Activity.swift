@@ -3,8 +3,10 @@ import Foundation
 
 /// 当前进程占用的路径，以及 Agent 会话用过的目录。
 struct Activity {
-    /// 路径到进程名。包括工作目录和已打开的文件。
-    var used: [String: String] = [:]
+    /// 工作目录到进程名：Agent、终端和开发服务器正在这里干活。
+    var working: [String: String] = [:]
+    /// 已打开的文件到进程名。编辑器会一直开着项目文件夹来监听变化，不代表在干活。
+    var open: [String: String] = [:]
     /// 正在运行的应用，例如 Google Chrome.app。
     var runningApps: Set<String> = []
 
@@ -24,16 +26,26 @@ struct Activity {
             var directories = proc_vnodepathinfo()
             let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
             if proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &directories, size) == size {
-                activity.add(&directories.pvi_cdir.vip_path, name)
+                activity.add(&directories.pvi_cdir.vip_path, name, to: \.working)
             }
             activity.addOpenFiles(pid, name)
         }
         return activity
     }
 
-    private mutating func add<T>(_ path: inout T, _ name: String) {
+    /// 正在使用这个文件夹的程序。
+    func user(of path: String) -> String? { Self.find(path, in: working) ?? Self.find(path, in: open) }
+    /// 正在这个项目里干活的程序。
+    func worker(in path: String) -> String? { Self.find(path, in: working) }
+
+    private static func find(_ path: String, in paths: [String: String]) -> String? {
+        let prefix = path + "/"
+        return paths.first { $0.key == path || $0.key.hasPrefix(prefix) }?.value
+    }
+
+    private mutating func add<T>(_ path: inout T, _ name: String, to list: WritableKeyPath<Activity, [String: String]>) {
         let path = withUnsafeBytes(of: &path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        if path.count > 1, used[path] == nil { used[path] = name }
+        if path.count > 1, self[keyPath: list][path] == nil { self[keyPath: list][path] = name }
     }
 
     private mutating func addOpenFiles(_ pid: pid_t, _ name: String) {
@@ -46,7 +58,7 @@ struct Activity {
             var info = vnode_fdinfowithpath()
             let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
             if proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size {
-                add(&info.pvip.vip_path, name)
+                add(&info.pvip.vip_path, name, to: \.open)
             }
         }
     }
