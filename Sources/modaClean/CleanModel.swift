@@ -88,8 +88,10 @@ enum Page: Hashable {
     case overview
     case verdict(Verdict)
     case history
+    case general
+    case updates
 
-    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict) + [.history]
+    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict) + [.history, .general, .updates]
 }
 
 struct Summary: Equatable {
@@ -288,6 +290,15 @@ final class CleanModel {
     // MARK: - 清理
 
     var working: Bool { progress != nil }
+
+    /// 保全留下的备份，还没放回的才算。
+    var backups: Summary {
+        let archives = history.filter { !$0.restored }.compactMap(\.archive)
+        let sizes = archives.compactMap { try? URL(fileURLWithPath: $0).resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize }
+        return Summary(count: sizes.count, freed: Int64(sizes.reduce(0, +)))
+    }
+
+    var backupFolder: URL { support.appendingPathComponent("Rescued") }
 
     func clean() async {
         let chosen = selection

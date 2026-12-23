@@ -2,6 +2,7 @@ import AppKit
 import CleanCore
 import ModaAppCore
 import ModaDesign
+import ModaUpdate
 import SwiftUI
 
 struct MainView: View {
@@ -24,6 +25,10 @@ struct MainView: View {
                     OverviewView(model: model)
                 } else if model.page == .history {
                     HistoryView(model: model)
+                } else if model.page == .general {
+                    GeneralPage(model: model)
+                } else if model.page == .updates {
+                    UpdatesPage()
                 } else {
                     VStack(spacing: 0) {
                         header
@@ -32,8 +37,10 @@ struct MainView: View {
                     }
                     .background(alignment: .top) { PageWash(color: model.section.glow) }
                 }
-                Rectangle().fill(ModaTheme.line).frame(height: 1)
-                footer
+                if model.page != .general, model.page != .updates {
+                    Rectangle().fill(ModaTheme.line).frame(height: 1)
+                    footer
+                }
             }
             .frame(maxWidth: .infinity)
             if case .verdict = model.page {
@@ -226,6 +233,7 @@ struct MainView: View {
 
 private struct Sidebar: View {
     let model: CleanModel
+    @ObservedObject private var updates = UpdateCenter.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -246,6 +254,9 @@ private struct Sidebar: View {
                        selected: model.page == .history) { model.page = .history }
                 .padding(.top, 10)
             Spacer()
+            SystemRow(title: tr("通用"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
+            SystemRow(title: tr("更新"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
+                .padding(.bottom, 8)
             status
         }
         .padding(.horizontal, 8)
@@ -275,6 +286,37 @@ private struct Sidebar: View {
         }
         .padding(.leading, 10)
         .frame(height: 34)
+    }
+}
+
+/// 设置类入口比内容入口低调一些。
+private struct SystemRow: View {
+    let title: String
+    let symbol: String
+    var badge = false
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 27)
+                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
+                if badge { Circle().fill(ModaTheme.accent).frame(width: 7, height: 7) }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.quiet)
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .accessibilityValue(badge ? tr("有新版本", "Update available") : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

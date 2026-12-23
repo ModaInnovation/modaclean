@@ -216,6 +216,10 @@ final class ModelTests: XCTestCase {
             ModaLocale.shared.preference = language
             model.page = .overview
             try await render(MainView(model: model), dark, "\(directory)/overview-\(dark ? "en-dark" : "zh-light").png")
+            for (page, name) in [(Page.history, "history"), (.general, "general"), (.updates, "updates")] {
+                model.page = page
+                try await render(MainView(model: model), dark, "\(directory)/\(name)-\(dark ? "en-dark" : "zh-light").png")
+            }
             for verdict in Verdict.allCases {
                 model.section = verdict
                 model.move(1)
