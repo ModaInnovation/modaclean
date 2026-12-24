@@ -15,6 +15,8 @@
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
+Looking for a free, open-source **CleanMyMac alternative** for development work? modaClean focuses on what AI coding agents and build tools leave behind. It doesn’t uninstall apps or scan for malware. It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+
 It scans as soon as you open it, with no folders to pick. Every item comes with a reason, and you decide what goes.
 
 ## Features
@@ -65,3 +67,5 @@ In debug builds, `MODACLEAN_SANDBOX=<folder>` limits scanning and cleaning to `h
 ## License
 
 Apache License 2.0
+
+Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.

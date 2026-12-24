@@ -15,6 +15,8 @@
   <a href="README.md" lang="en">English</a>
 </p>
 
+modaClean 是面向开发者的免费开源 **CleanMyMac 平替**，专门清理 AI Agent 和构建工具留下的东西，不卸载应用，也不查杀恶意软件。它属于 Moda 系列，一套免费开源的 [Setapp 平替](https://github.com/ModaInnovation)。
+
 打开就扫，不用选目录。每一项都写明依据，由你决定清不清。
 
 ## 功能
@@ -78,3 +80,5 @@
 ## 许可证
 
 Apache License 2.0
+
+文中提到的其他产品名称是各自所有者的商标，与 Moda Innovation 没有关联。
