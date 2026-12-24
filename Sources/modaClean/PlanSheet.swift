@@ -33,6 +33,7 @@ struct PlanSheet: View {
                 case .clean: clean
                 case .rescue(let item): rescue(item)
                 }
+                Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                 HStack(spacing: 10) {
                     Spacer()
                     Button(tr("取消", "Cancel")) { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
@@ -42,8 +43,9 @@ struct PlanSheet: View {
         }
         .padding(20)
         .frame(width: 620)
-        .foregroundStyle(ModaTheme.ink)
-        .background(ModaTheme.canvas)
+        .foregroundStyle(ModaTheme.textPrimary)
+        .background(ModaTheme.surfaceWindow)
+        .tint(ModaTheme.accentFill)
         // 执行途中关掉面板，会让人以为已经停了。
         .interactiveDismissDisabled(model.working)
         .onDisappear { model.dismissReport() }
@@ -64,9 +66,11 @@ struct PlanSheet: View {
     @ViewBuilder private func running(_ progress: Progress) -> some View {
         if case .rescue(let item) = plan {
             Text(tr("正在保全「\(Wording.title(item))」", "Saving “\(Wording.title(item))”")).font(.system(size: 17, weight: .semibold))
-            VStack(spacing: 0) {
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
                 step(.packing, "archivebox", tr("打包未保存的内容", "Pack the unsaved work"), progress.stage)
+                ModaSettingsDivider()
                 step(.verifying, "checkmark.shield", tr("试着恢复一次", "Try restoring it"), progress.stage)
+                ModaSettingsDivider()
                 step(.moving, "trash", tr("原文件夹移到废纸篓", "Move the folder to the Trash"), progress.stage)
             }
             Text(tr("核对通过之前，原文件夹不会动。", "The original stays put until the backup is proven good.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
@@ -145,6 +149,7 @@ struct PlanSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
+        Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
         HStack {
             Spacer()
             Button(tr("完成", "Done")) { dismiss() }.buttonStyle(ActionStyle(prominent: true)).keyboardShortcut(.defaultAction)
@@ -162,11 +167,15 @@ struct PlanSheet: View {
             Text(tr("动手前每一项都会再检查一遍，有变化的自动跳过。", "Each item is checked again right before it goes. Anything that changed is skipped.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
         }
         if model.disk.total > 0 { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
-        VStack(spacing: 2) {
-            ForEach(Kind.allCases.filter { kind in chosen.contains { $0.kind == kind } }, id: \.self) { kind in
-                let list = chosen.filter { $0.kind == kind }
-                line(Wording.symbol(kind), Wording.kind(kind), tr("\(list.count) 项", "\(list.count)"),
-                     list.allSatisfy(\.isDisposable) ? tr("直接删除，可重新生成", "Deleted. Can be rebuilt") : tr("移到废纸篓，可恢复", "Moved to the Trash"))
+        let kinds = Kind.allCases.filter { kind in chosen.contains { $0.kind == kind } }
+        if !kinds.isEmpty {
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
+                ForEach(Array(kinds.enumerated()), id: \.element) { index, kind in
+                    if index > 0 { ModaSettingsDivider() }
+                    let list = chosen.filter { $0.kind == kind }
+                    line(Wording.symbol(kind), Wording.kind(kind), tr("\(list.count) 项", "\(list.count)"),
+                         list.allSatisfy(\.isDisposable) ? tr("直接删除，可重新生成", "Deleted. Can be rebuilt") : tr("移到废纸篓，可恢复", "Moved to the Trash"))
+                }
             }
         }
         if !chosen.allSatisfy(\.isDisposable) {
@@ -183,9 +192,11 @@ struct PlanSheet: View {
             Text(tr("保全「\(Wording.title(item))」", "Save “\(Wording.title(item))”")).font(.system(size: 17, weight: .semibold))
             Text(item.reasons.filter { $0 != .recentlyChanged }.map(Wording.reason).joined(separator: tr("，", ", "))).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
         }
-        VStack(spacing: 0) {
+        ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
             line("archivebox", tr("打包未保存的内容", "Pack the unsaved work"), nil, tr("包括改动、新文件和没推送的提交", "Changes, new files, and commits not pushed"))
+            ModaSettingsDivider()
             line("checkmark.shield", tr("试着恢复一次", "Try restoring it"), nil, tr("确认备份能用，不行就停下", "If the backup doesn’t work, stop here"))
+            ModaSettingsDivider()
             line("trash", tr("原文件夹移到废纸篓", "Move the folder to the Trash"), nil, tr("腾出 \(Wording.size(item.freed))", "Frees \(Wording.size(item.freed))"))
         }
     }

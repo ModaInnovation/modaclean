@@ -14,6 +14,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         supportEmail: FeedbackConfig.defaultSupportEmail
     )
     static let windowSize = CGSize(width: 1080, height: 720)
+    static var appIcon: NSImage {
+        NSImage(named: "modaClean") ?? NSApplication.shared.applicationIconImage
+    }
     private let model = makeModel()
     private var window: ModaSettingsWindow?
 
@@ -21,6 +24,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard AppLaunch.current().claimInstance(onReopenFailure: {
             DiagnosticCenter.shared.recordError($0, category: "launch", event: "reopen_failed")
         }) else { exit(0) }
+        NSApp.setActivationPolicy(.regular)
         ModaAppearancePreference.shared.applyToApplication()
         NSApp.mainMenu = menu()
         NotificationCenter.default.addObserver(forName: ModaLocale.changedNotification, object: nil, queue: .main) { [weak self] _ in
@@ -78,19 +82,29 @@ final class AppController: NSObject, NSApplicationDelegate {
         return CleanModel(store: .standard, defaults: .standard)
     }
 
+    static func makeWindow(model: CleanModel) -> ModaSettingsWindow {
+        ModaSettingsWindow(
+            title: "modaClean",
+            size: windowSize,
+            minSize: CGSize(width: 940, height: 580),
+            maxSize: CGSize(width: 1600, height: 1400),
+            tabCount: Page.all.count,
+            managesActivationPolicy: false,
+            onSelectTabIndex: { index in
+                guard Page.all.indices.contains(index) else { return }
+                model.page = Page.all[index]
+            }
+        ) {
+            MainView(model: model).appLocale().modaAppearance()
+        }
+    }
+
     private func show() {
         if window == nil {
-            window = ModaSettingsWindow(
-                title: "modaClean",
-                size: Self.windowSize,
-                minSize: CGSize(width: 940, height: 580),
-                maxSize: CGSize(width: 1600, height: 1400),
-                tabCount: Page.all.count,
-                onSelectTabIndex: { [weak self] in self?.model.page = Page.all[$0] }
-            ) {
-                MainView(model: model).appLocale().modaAppearance()
-            }
+            window = Self.makeWindow(model: model)
         }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.present()
     }
 

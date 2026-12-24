@@ -181,10 +181,61 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(next.history.count, 2)
     }
 
+    func testSidebarPageNavigationClampsAtEnds() {
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: -1), .overview)
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: 1), .verdict(.safe))
+        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: -1), .verdict(.safe))
+        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: 1), .verdict(.keep))
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: -1), .general)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1), .updates)
+    }
+
+    func testMainWindowMatchesModaShellStyle() {
+        _ = NSApplication.shared
+        let window = AppController.makeWindow(model: model([]))
+        XCTAssertTrue(window.styleMask.contains(.fullSizeContentView))
+        XCTAssertEqual(window.titleVisibility, .hidden)
+        XCTAssertTrue(window.titlebarAppearsTransparent)
+        XCTAssertEqual(window.titlebarSeparatorStyle, .none)
+        XCTAssertTrue(window.isMovableByWindowBackground)
+        XCTAssertEqual(window.minSize, CGSize(width: 940, height: 580))
+        XCTAssertEqual(window.maxSize, CGSize(width: 1600, height: 1400))
+    }
+
+    func testVerdictColorsResolveAcrossAppearances() throws {
+        func rgb(_ color: NSColor, _ name: NSAppearance.Name) throws -> [CGFloat] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            var components: [CGFloat] = []
+            appearance.performAsCurrentDrawingAppearance {
+                let resolved = color.usingColorSpace(.sRGB) ?? color
+                components = [resolved.redComponent, resolved.greenComponent, resolved.blueComponent]
+            }
+            return components
+        }
+        for verdict in Verdict.allCases {
+            let light = try rgb(verdict.nsColor, .aqua)
+            let dark = try rgb(verdict.nsColor, .darkAqua)
+            XCTAssertNotEqual(light, dark)
+            XCTAssertGreaterThan(dark.reduce(0, +), light.reduce(0, +))
+        }
+    }
+
     /// 用本机真实数据出图并计时：MODACLEAN_RENDER=<目录> swift test --filter testRenderPages
     func testRenderPages() async throws {
         guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_RENDER"] else { throw XCTSkip("未指定截图目录") }
         _ = NSApplication.shared
+        let previousIcon = NSApplication.shared.applicationIconImage
+        defer { NSApplication.shared.applicationIconImage = previousIcon }
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            let iconURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/modaClean.png")
+            if let icon = NSImage(contentsOf: iconURL) {
+                NSApplication.shared.applicationIconImage = icon
+            }
+        }
         ModaTheme.registerBrandFont()
         ModaLocale.shared.preference = .chinese
         // MODACLEAN_RESULT=<存档> 直接用已有的扫描结果，不重扫。官网截图用编造的数据，不能露出真实项目。
@@ -239,11 +290,12 @@ final class ModelTests: XCTestCase {
     }
 
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = AppController.windowSize) async throws {
-        let host = NSHostingView(rootView: view.appLocale().background(ModaTheme.canvas))
+        let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []
         let frame = CGRect(origin: .zero, size: size ?? host.fittingSize)
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.backgroundColor = ModaTheme.nsCanvas
         window.contentView = host
         host.frame = frame
         host.layoutSubtreeIfNeeded()

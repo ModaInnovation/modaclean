@@ -92,6 +92,11 @@ enum Page: Hashable {
     case updates
 
     static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict) + [.history, .general, .updates]
+
+    static func adjacent(to page: Page, delta: Int) -> Page {
+        guard let index = all.firstIndex(of: page) else { return all[0] }
+        return all[min(max(index + delta, 0), all.count - 1)]
+    }
 }
 
 struct Summary: Equatable {

@@ -12,32 +12,48 @@ struct HistoryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                SymbolTile(symbol: "clock.arrow.circlepath", color: ModaTheme.accentText, size: 42)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(tr("清理记录", "History")).font(ModaTypography.pageTitle).accessibilityAddTraits(.isHeader)
-                    Text(tr("移到废纸篓和保全过的，都可以从这里放回原处。", "Anything moved to the Trash or saved can be put back from here.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(tr("清理记录", "History"))
+                    .font(ModaTypography.pageTitle)
+                    .frame(height: ModaSettingsLayout.headingHeight)
+                    .accessibilityAddTraits(.isHeader)
+                Text(tr("移到废纸篓和保全过的，都可以从这里放回原处。", "Anything moved to the Trash or saved can be put back from here."))
+                    .font(ModaTypography.caption)
+                    .foregroundStyle(ModaTheme.textSecondary)
+                    .padding(.top, -6)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, ModaSettingsLayout.titleBarHeight)
+            .padding(.bottom, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: ModaSpacing.md) {
+                    if let problem {
+                        ModaInlineBanner(tone: .warning, message: problem, actionTitle: tr("打开废纸篓", "Open Trash"), onAction: openTrash, onDismiss: { self.problem = nil })
+                    }
+                    if model.history.isEmpty {
+                        ModaSettingsCard {
+                            ModaEmptyState(symbol: "clock.arrow.circlepath", title: tr("还没有清理过", "Nothing cleaned yet"))
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        let records = Array(model.history.reversed())
+                        ModaSettingsCard {
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
+                                    if index > 0 { ModaSettingsDivider() }
+                                    row(record)
+                                }
+                            }
+                        }
+                    }
                 }
+                .padding(.bottom, 20)
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 34)
-            .padding(.bottom, 14)
-            if let problem {
-                ModaInlineBanner(tone: .warning, message: problem, actionTitle: tr("打开废纸篓", "Open Trash"), onAction: openTrash, onDismiss: { self.problem = nil })
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 8)
-            }
-            if model.history.isEmpty {
-                ModaEmptyState(symbol: "clock.arrow.circlepath", title: tr("还没有清理过", "Nothing cleaned yet")).padding(.top, 60)
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) { ForEach(model.history.reversed()) { row($0) } }.padding(.bottom, 12)
-                }
-            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.automatic)
         }
+        .padding(.horizontal, ModaSettingsLayout.contentInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .top) { PageWash(color: Verdict.safe.glow) }
     }
 
     private func row(_ record: CleanRecord) -> some View {
@@ -62,8 +78,7 @@ struct HistoryView: View {
             }
             .frame(width: 122, alignment: .trailing)
         }
-        .padding(.horizontal, 18)
-        .frame(height: 48)
+        .frame(minHeight: 50)
         .accessibilityElement(children: .contain)
     }
 

@@ -7,14 +7,30 @@ import SwiftUI
 /// 会被清理的用品牌靛蓝，和勾选框、主按钮是同一种含义。改动后须重新校验色觉差异和文字对比度。
 extension Verdict {
     /// 文字和图标。
-    var color: Color {
+    var nsColor: NSColor {
         switch self {
-        case .safe: ModaTheme.accentText
-        case .review: ModaTheme.dynamicColor(name: "modaClean.review", light: NSColor(hex: 0xA8590B), dark: NSColor(hex: 0xF5B04A))
-        case .keep: ModaTheme.dynamicColor(name: "modaClean.keep", light: NSColor(hex: 0xB0326B), dark: NSColor(hex: 0xFF93BC))
-        case .inUse: ModaTheme.quiet
+        case .safe: ModaTheme.nsAccentText
+        case .review:
+            ModaTheme.dynamicNSColor(
+                name: "modaClean.review",
+                light: NSColor(hex: 0xA8590B),
+                dark: NSColor(hex: 0xF5B04A),
+                lightHighContrast: NSColor(hex: 0x824100),
+                darkHighContrast: NSColor(hex: 0xFFC766)
+            )
+        case .keep:
+            ModaTheme.dynamicNSColor(
+                name: "modaClean.keep",
+                light: NSColor(hex: 0xB0326B),
+                dark: NSColor(hex: 0xFF93BC),
+                lightHighContrast: NSColor(hex: 0x8A1C50),
+                darkHighContrast: NSColor(hex: 0xFFB0CE)
+            )
+        case .inUse: ModaTheme.nsQuiet
         }
     }
+
+    var color: Color { Color(nsColor: nsColor) }
 
     /// 浅色块的底色。取更亮的同一色相，直接把深色调淡会发灰发脏。
     var glow: Color {
@@ -244,10 +260,10 @@ struct DiskBar: View {
                 .animation(reducedMotion ? nil : .smooth(duration: 0.35), value: freeing)
             }
             .frame(height: height)
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 ForEach(parts) { part in
                     HStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(part.color).overlay(RoundedRectangle(cornerRadius: 2.5, style: .continuous).strokeBorder(ModaTheme.line)).frame(width: 9, height: 9)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(part.color).overlay(RoundedRectangle(cornerRadius: 2.5, style: .continuous).strokeBorder(ModaTheme.separator, lineWidth: 0.75)).frame(width: 9, height: 9)
                         Text(part.name).foregroundStyle(ModaTheme.quiet)
                         Text(Wording.size(part.bytes)).monospacedDigit()
                     }
