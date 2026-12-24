@@ -4,7 +4,7 @@ import ModaAppCore
 import ModaDesign
 import SwiftUI
 
-/// 界面上的说法都在这里：只说用户关心的结果，不出现内部状态名。
+/// User-facing strings across both modes. Keep wording concise, natural, and free of internal jargon.
 enum Wording {
     static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file) }
 
@@ -25,16 +25,114 @@ enum Wording {
         return formatter.localizedString(for: date, relativeTo: Date())
     }
 
+    static func date(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = ModaLocale.shared.locale
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    static func mode(_ mode: CleanMode) -> String {
+        switch mode {
+        case .devAI: tr("AI 开发", "Dev & AI")
+        case .mac: tr("本机清理", "Mac")
+        }
+    }
+
+    static func source(_ source: CleanSource) -> String {
+        switch source {
+        case .devAI: tr("AI 开发", "Dev & AI")
+        case .macJunk: tr("系统垃圾", "System Junk")
+        case .largeFiles: tr("大文件", "Large & Old")
+        case .customFolder: tr("指定目录", "Custom Folder")
+        }
+    }
+
+    static func category(_ category: FileCategory) -> String {
+        switch category {
+        case .video: tr("视频", "Videos")
+        case .diskImage: tr("磁盘映像", "Disk Images")
+        case .archive: tr("压缩与安装包", "Archives")
+        case .audioImage: tr("音频与图片", "Audio & Images")
+        case .other: tr("其他", "Other")
+        }
+    }
+
+    static func categorySymbol(_ category: FileCategory) -> String {
+        switch category {
+        case .video: "film"
+        case .diskImage: "opticaldiscdrive"
+        case .archive: "doc.zipper"
+        case .audioImage: "photo"
+        case .other: "doc"
+        }
+    }
+
+    static func sizeFilter(_ filter: LargeSizeFilter) -> String {
+        switch filter {
+        case .mb50: "50 MB+"
+        case .mb100: "100 MB+"
+        case .mb500: "500 MB+"
+        case .gb1: "1 GB+"
+        }
+    }
+
+    static func ageFilter(_ filter: LargeAgeFilter) -> String {
+        switch filter {
+        case .any: tr("不限时间", "Any time")
+        case .days30: tr("超过 30 天", "> 30 days")
+        case .days90: tr("超过 90 天", "> 90 days")
+        case .year1: tr("超过 1 年", "> 1 year")
+        }
+    }
+
+    static func kindFilter(_ filter: LargeKindFilter) -> String {
+        switch filter {
+        case .all: tr("全部类型", "All kinds")
+        case .video: tr("视频", "Videos")
+        case .diskImage: tr("磁盘映像", "Disk Images")
+        case .archive: tr("压缩与安装包", "Archives")
+        case .audioImage: tr("音频与图片", "Audio & Images")
+        case .other: tr("其他", "Other")
+        }
+    }
+
+    static func largeSort(_ sort: LargeSort) -> String {
+        switch sort {
+        case .largest: tr("最大优先", "Largest")
+        case .oldest: tr("最久未改", "Oldest")
+        case .name: tr("按名称", "Name")
+        }
+    }
+
+    static func customFilter(_ filter: CustomFilter) -> String {
+        switch filter {
+        case .all: tr("全部", "All")
+        case .devGit: tr("开发与 Git", "Dev & Git")
+        case .large: tr("大文件", "Large")
+        }
+    }
+
+    static func customSort(_ sort: CustomSort) -> String {
+        switch sort {
+        case .largest: tr("最大优先", "Largest")
+        case .name: tr("按名称", "Name")
+        case .newest: tr("最新修改", "Newest")
+        }
+    }
+
     static func title(_ item: Item) -> String { title(item.kind, item.path, item.label) }
     static func title(_ record: CleanRecord) -> String { title(record.kind, record.path, record.label) }
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
-        case .temporary, .worktree, .cache: return label
-        case .browserClone: return label.split(separator: ".").last.map(String.init) ?? label
+        case .temporary, .worktree, .cache, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem:
+            return label
+        case .browserClone:
+            return label.split(separator: ".").last.map(String.init) ?? label
         case .artifact:
             let parts = path.split(separator: "/").dropLast()
-            // frontend、web 这类名字到处都有，带上外层才认得出是哪个项目。
             let generic: Set<Substring> = ["frontend", "backend", "web", "site", "app", "server", "client", "repo", "source", "src", "docs", "website", "scripts"]
             if let last = parts.last, generic.contains(last), parts.count > 1 { return parts.suffix(2).joined(separator: "/") }
             return parts.last.map(String.init) ?? label
@@ -43,10 +141,30 @@ enum Wording {
 
     static func subtitle(_ item: Item) -> String {
         switch item.kind {
-        case .artifact: return "\(item.label) · \(path((item.path as NSString).deletingLastPathComponent))"
-        case .cache, .browserClone: return item.reasons.first.map(reason) ?? ""
+        case .artifact:
+            return "\(item.label) · \(path((item.path as NSString).deletingLastPathComponent))"
+        case .cache, .browserClone, .appCache, .browserCache:
+            return item.reasons.first.map(reason) ?? ""
+        case .appLog:
+            let parent = path((item.path as NSString).deletingLastPathComponent)
+            if let why = item.reasons.first, case .appRunning = why { return reason(why) }
+            return [item.modified.map { tr("\(ago($0))改过", "modified \(ago($0))") }, parent].compactMap { $0 }.joined(separator: " · ")
+        case .oldInstaller:
+            return item.reasons.first.map(reason) ?? path(item.path)
+        case .trashItem:
+            return tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
+        case .largeFile:
+            let parent = path((item.path as NSString).deletingLastPathComponent)
+            return [item.modified.map { ago($0) }, parent].compactMap { $0 }.joined(separator: " · ")
+        case .folderItem:
+            if !item.repositories.isEmpty {
+                let source = item.repositories.first?.remote?.split(separator: "/").last.map(String.init)
+                let why = item.reasons.first.map(reason)
+                return [source == item.label ? nil : source, why].compactMap { $0 }.joined(separator: " · ")
+            }
+            return [tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
+                    item.modified.map { ago($0) }].compactMap { $0 }.joined(separator: " · ")
         case .temporary where item.reasons == [.notGit]:
-            // 整组都是同一个原因，写出来帮不上忙；说说里面是什么、多久没动。
             return [item.mainType.map { tr("主要是\(fileType($0))", "Mostly \(fileType($0))") },
                     tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
                     item.modified.map { tr("\(ago($0))改过", "changed \(ago($0))") }].compactMap { $0 }.joined(separator: " · ")
@@ -64,6 +182,13 @@ enum Wording {
         case .artifact: tr("依赖和构建产物", "Dependencies and build output")
         case .cache: tr("下载缓存", "Download caches")
         case .browserClone: tr("浏览器副本", "Browser copies")
+        case .appCache: tr("应用缓存", "App Caches")
+        case .browserCache: tr("浏览器缓存", "Browser Caches")
+        case .appLog: tr("应用日志", "App Logs")
+        case .oldInstaller: tr("旧安装包", "Old Installers")
+        case .trashItem: tr("废纸篓", "Trash")
+        case .largeFile: tr("大文件", "Large Files")
+        case .folderItem: tr("文件夹与文件", "Folders & Files")
         }
     }
 
@@ -74,6 +199,13 @@ enum Wording {
         case .artifact: "shippingbox"
         case .cache: "arrow.down.circle"
         case .browserClone: "globe"
+        case .appCache: "internaldrive"
+        case .browserCache: "globe"
+        case .appLog: "doc.text"
+        case .oldInstaller: "shippingbox"
+        case .trashItem: "trash"
+        case .largeFile: "doc.badge.clock"
+        case .folderItem: "folder"
         }
     }
 
@@ -92,7 +224,6 @@ enum Wording {
         return tr(" \(name.uppercased()) 文件", "\(name.uppercased()) files")
     }
 
-    /// 每一项的图标，说明它是什么，而不是该不该删。
     static func symbol(_ item: Item) -> String {
         switch item.kind {
         case .artifact:
@@ -103,6 +234,12 @@ enum Wording {
             case "node_modules": return "shippingbox"
             default: return "hammer"
             }
+        case .largeFile:
+            return categorySymbol(item.fileKind ?? .other)
+        case .folderItem:
+            if !item.repositories.isEmpty { return "externaldrive" }
+            if let cat = item.fileKind { return categorySymbol(cat) }
+            return "folder"
         case .temporary:
             guard let type = item.mainType else { return item.repositories.isEmpty ? "folder" : "externaldrive" }
             if video.contains(type) { return "film" }
@@ -111,13 +248,14 @@ enum Wording {
             if model.contains(type) { return "cube.transparent" }
             if archive.contains(type) { return "doc.zipper" }
             return item.repositories.isEmpty ? "folder" : "externaldrive"
-        default: return symbol(item.kind)
+        default:
+            return symbol(item.kind)
         }
     }
 
     static func symbol(_ reason: Reason) -> String {
         switch reason {
-        case .usedBy: "play.circle"
+        case .usedBy, .appRunning: "play.circle"
         case .uncommitted: "pencil"
         case .untracked: "doc.badge.plus"
         case .localCommits: "arrow.up.circle"
@@ -138,6 +276,14 @@ enum Wording {
         case .everythingPushed: "checkmark.icloud"
         case .merged: "arrow.triangle.merge"
         case .leftover: "sparkles"
+        case .appCache: "internaldrive"
+        case .browserCache: "globe"
+        case .appLog: "doc.text"
+        case .oldInstaller: "shippingbox"
+        case .recentInstaller: "clock"
+        case .inTrash: "trash"
+        case .largeFile: "doc.badge.clock"
+        case .customFolderEntry: "folder"
         }
     }
 
@@ -156,7 +302,21 @@ enum Wording {
         switch message {
         case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
         case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
+        case "noTrash": tr("此卷宗不支持废纸篓，未删除任何文件。", "This volume doesn’t have a Trash, so nothing was deleted.")
         default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")
+        }
+    }
+
+    static func customFolderError(_ error: CustomFolderError) -> String {
+        switch error {
+        case .systemProtected:
+            tr("出于安全考虑，不能扫描或清理系统目录、资源库或废纸篓。", "For safety, system folders, Library, and Trash can’t be scanned or cleaned here.")
+        case .notFound(let p):
+            tr("找不到目录：\(path(p))", "Folder not found: \(path(p))")
+        case .notDirectory(let p):
+            tr("这不是一个目录：\(path(p))", "Not a folder: \(path(p))")
+        case .unreadable(let p):
+            tr("无法读取该目录：\(path(p))", "Can’t read folder: \(path(p))")
         }
     }
 
@@ -184,6 +344,7 @@ enum Wording {
     static func reason(_ reason: Reason) -> String {
         switch reason {
         case .usedBy(let name): tr("\(name) 正在使用", "In use by \(name)")
+        case .appRunning(let name): tr("请先退出 \(name)", "Quit \(name) first")
         case .uncommitted(let n): tr("\(n) 个文件改过没提交", "\(n) changed file\(s(n)) not committed")
         case .untracked(let n): tr("\(n) 个新文件没提交", "\(n) new file\(s(n)) not committed")
         case .localCommits(let n): tr("\(n) 个提交没推送", "\(n) commit\(s(n)) not pushed")
@@ -207,6 +368,14 @@ enum Wording {
         case .everythingPushed: tr("内容都已推送到远端", "Everything is pushed to its remote")
         case .merged(let n): tr("\(n) 个提交已合入主分支", "\(n) commit\(s(n)) already merged")
         case .leftover: tr("工具用完留下的，不会再用到", "Left by a tool and no longer used")
+        case .appCache: tr("应用缓存，需要时会自动重新生成", "App cache, rebuilt automatically when needed")
+        case .browserCache: tr("仅浏览器缓存，不影响历史记录、Cookie 与登录状态", "Browser cache only; history, cookies, and logins stay untouched")
+        case .appLog: tr("应用日志，清理不影响使用", "App and diagnostic logs")
+        case .oldInstaller(let days): tr("\(days) 天前下载的安装包，将移至废纸篓", "Installer downloaded \(days) days ago — moves to Trash")
+        case .recentInstaller: tr("最近 7 天下载的安装包，默认不选", "Downloaded within the last 7 days — unchecked by default")
+        case .inTrash: tr("已在废纸篓中，选中后将永久删除（无法撤销）", "Already in Trash — selecting will permanently delete it (cannot be undone)")
+        case .largeFile: tr("大文件，请确认后再移至废纸篓", "Large file — review carefully before moving to Trash")
+        case .customFolderEntry: tr("所选目录中的文件或文件夹，将移至废纸篓", "Folder or file inside selected directory — moves to Trash")
         }
     }
 
@@ -214,6 +383,18 @@ enum Wording {
 
     private static func list(_ names: [String], _ separator: String) -> String {
         names.prefix(3).joined(separator: separator) + (names.count > 3 ? tr(" 等 \(names.count) 项", " and \(names.count - 3) more") : "")
+    }
+}
+
+extension MapBlock {
+    var displayTitle: String {
+        switch id {
+        case "mac-safe": tr("系统垃圾（可清理）", "System Junk (Safe)")
+        case "mac-large": tr("大文件", "Large & Old")
+        case "mac-review": tr("需确认", "Needs a look")
+        case "mac-inuse": tr("正在使用", "In use")
+        default: customTitle ?? verdict.title
+        }
     }
 }
 

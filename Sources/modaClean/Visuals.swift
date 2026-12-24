@@ -114,7 +114,7 @@ struct SpaceMap: View {
                 if titled {
                     ForEach(areas, id: \.block.id) { area in
                         if area.frame.width > 90, area.header > 0 {
-                            Label(area.block.verdict.title, systemImage: area.block.verdict.symbol)
+                            Label(area.block.displayTitle, systemImage: area.block.customSymbol ?? area.block.verdict.symbol)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(area.block.verdict.color)
                                 .lineLimit(1)

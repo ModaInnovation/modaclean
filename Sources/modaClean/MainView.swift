@@ -9,11 +9,36 @@ struct MainView: View {
     @Bindable var model: CleanModel
     @State private var sheet: PlanSheet.Plan?
     @State private var hovered: MapTile?
+    @State private var searchTrigger = 0
     @AppStorage("hideProtectedHint") private var hideProtectedHint = false
     @FocusState private var focus: Field?
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private enum Field { case list, search }
+
+    private var showsInspector: Bool {
+        switch model.page {
+        case .verdict, .macJunk, .largeFiles:
+            true
+        case .customFolder:
+            model.customResult != nil
+        default:
+            false
+        }
+    }
+
+    private var showsFooter: Bool {
+        switch model.page {
+        case .general, .updates, .history:
+            return false
+        case .overview:
+            return model.scannedAt != nil && !model.scanning
+        case .customFolder:
+            return model.customResult != nil
+        default:
+            return true
+        }
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -21,29 +46,36 @@ struct MainView: View {
                 .frame(width: 200)
             Rectangle().fill(ModaTheme.separator).frame(width: 0.75)
             VStack(spacing: 0) {
-                if model.page == .overview {
+                switch model.page {
+                case .overview:
                     OverviewView(model: model)
-                } else if model.page == .history {
+                case .macJunk:
+                    MacJunkView(model: model, searchTrigger: searchTrigger)
+                case .largeFiles:
+                    LargeFilesView(model: model, searchTrigger: searchTrigger)
+                case .customFolder:
+                    CustomFolderView(model: model, searchTrigger: searchTrigger)
+                case .history:
                     HistoryView(model: model)
-                } else if model.page == .general {
+                case .general:
                     GeneralPage(model: model)
-                } else if model.page == .updates {
+                case .updates:
                     UpdatesPage()
-                } else {
+                case .verdict:
                     VStack(spacing: 0) {
                         header
                         map
                         list
                     }
                 }
-                if model.page != .general, model.page != .updates {
+                if showsFooter {
                     Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                     footer
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ModaTheme.surfaceWindow)
-            if case .verdict = model.page {
+            if showsInspector {
                 Rectangle().fill(ModaTheme.separator).frame(width: 0.75)
                 DetailView(model: model) { sheet = .rescue($0) }
                     .frame(width: 280)
@@ -57,9 +89,23 @@ struct MainView: View {
         .onAppear { focus = .list }
         .onChange(of: model.page) { focus = .list; hovered = nil }
         .background {
-            // 快捷键不占界面位置，辅助功能也不读。
             SwiftUI.Group {
-                Button("") { if case .verdict = model.page {} else { model.section = .safe }; focus = .search }.keyboardShortcut("f")
+                Button("") {
+                    switch model.page {
+                    case .verdict:
+                        focus = .search
+                    case .macJunk, .largeFiles, .customFolder:
+                        searchTrigger += 1
+                    default:
+                        if model.mode == .mac {
+                            model.page = .macJunk
+                            searchTrigger += 1
+                        } else {
+                            model.section = .safe
+                            focus = .search
+                        }
+                    }
+                }.keyboardShortcut("f")
                 Button("") { model.rescan() }.keyboardShortcut("r")
             }
             .opacity(0)
@@ -67,7 +113,6 @@ struct MainView: View {
         }
     }
 
-    /// 只有一两项时看列表就够了，图没有信息量。
     @ViewBuilder private var map: some View {
         if model.map.reduce(0, { $0 + $1.tiles.count }) > 2 {
             SpaceMap(blocks: model.map, model: model, hovered: $hovered) { tile in
@@ -81,8 +126,7 @@ struct MainView: View {
     }
 
     private var header: some View {
-        let searchShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
-        return HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             SymbolTile(symbol: model.section.symbol, verdict: model.section, size: ModaSettingsLayout.headingHeight)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -96,34 +140,8 @@ struct MainView: View {
                 Text(model.section.explanation).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
             }
             Spacer(minLength: 8)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(ModaTheme.textTertiary)
-                    .accessibilityHidden(true)
-                TextField(tr("筛选名称或路径", "Filter by name or path"), text: $model.query)
-                    .textFieldStyle(.plain)
-                    .font(ModaTypography.caption)
-                    .focused($focus, equals: .search)
-                    .onExitCommand { model.query = ""; focus = .list }
-                    .onSubmit { focus = .list }
-                if !model.query.isEmpty {
-                    Button {
-                        model.query = ""
-                        focus = .list
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(ModaTheme.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tr("清除筛选", "Clear filter"))
-                }
-            }
-            .padding(.horizontal, 9)
-            .frame(width: 176, height: 28)
-            .background(ModaTheme.surfaceWell, in: searchShape)
-            .overlay(searchShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+            SearchField(text: $model.query, onExit: { focus = .list })
+                .focused($focus, equals: .search)
         }
         .padding(.horizontal, 18)
         .padding(.top, ModaSettingsLayout.titleBarHeight)
@@ -185,8 +203,13 @@ struct MainView: View {
 
     private func row(_ item: Item, _ group: Group) -> some View {
         ItemRow(
-            item: item, share: Double(item.freed) / Double(max(1, group.main.first?.freed ?? 1)), selected: model.isSelected(item), selectable: model.canSelect(item), focused: model.focused == item.path,
-            toggle: { model.toggle(item) }, focus: { model.focused = item.path; focus = .list }
+            item: item,
+            share: Double(item.freed) / Double(max(1, group.main.first?.freed ?? 1)),
+            selected: model.isSelected(item),
+            selectable: model.canSelect(item),
+            focused: model.focused == item.path,
+            toggle: { model.toggle(item) },
+            focus: { model.focused = item.path; focus = .list }
         )
         .equatable()
         .id(item.path)
@@ -218,6 +241,15 @@ struct MainView: View {
         if model.scanning, model.scannedAt == nil {
             ModaEmptyState(symbol: "magnifyingglass", title: tr("正在查找", "Looking"), message: tr("找到的会立刻出现在这里，不用等扫完。", "Items show up here as they’re found. No need to wait."))
                 .padding(.top, 60)
+        } else if model.scannedAt == nil {
+            ModaEmptyState(
+                symbol: "sparkle.magnifyingglass",
+                title: tr("准备就绪，开始扫描", "Ready to Scan"),
+                message: tr("扫描不会修改或删除任何文件。", "Scanning is read-only and won’t modify or delete any files."),
+                actionTitle: tr("开始扫描", "Start Scan"),
+                onAction: { model.rescan() }
+            )
+            .padding(.top, 60)
         } else if !model.query.isEmpty {
             ModaEmptyState(symbol: "magnifyingglass", title: tr("没有匹配的项目", "No matches"), message: nil,
                            actionTitle: tr("清除筛选", "Clear filter"), onAction: { model.query = "" })
@@ -229,17 +261,24 @@ struct MainView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
+        let hasTrashPermanent = model.selection.contains(where: \.isPermanentTrashDelete)
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(tr("已选 \(model.selected.count) 项", "\(model.selected.count) selected")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-                // 总览上方已经有大字，这里换成让人放心的话。
-                Text(model.page == .overview ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes") : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))"))
-                    .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
+                Text(
+                    model.page == .overview
+                        ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes")
+                        : hasTrashPermanent
+                            ? tr("包含废纸篓永久删除项 · \(Wording.size(model.selected.freed))", "Includes permanent Trash delete · \(Wording.size(model.selected.freed))")
+                            : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))")
+                )
+                .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
+                .foregroundStyle(hasTrashPermanent ? ModaTheme.danger : ModaTheme.textPrimary)
             }
             .accessibilityElement(children: .combine)
             Spacer()
             Button(tr("清理…", "Clean…")) { sheet = .clean }
-                .buttonStyle(ActionStyle(prominent: true))
+                .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
                 .disabled(model.selected.count == 0)
                 .keyboardShortcut(.return, modifiers: .command)
         }
@@ -250,10 +289,56 @@ struct MainView: View {
 
 @MainActor func reveal(_ item: Item) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)]) }
 
-// MARK: - 左侧
+@MainActor func copyPath(_ item: Item) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(item.path, forType: .string)
+    ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已拷贝路径", "Path copied"), tone: .success)
+}
+
+// MARK: - Shared Search Field
+
+struct SearchField: View {
+    @Binding var text: String
+    var placeholder: String = tr("筛选名称或路径", "Filter by name or path")
+    var width: CGFloat = 176
+    var onExit: (() -> Void)? = nil
+
+    var body: some View {
+        let searchShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(ModaTheme.textTertiary)
+                .accessibilityHidden(true)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .font(ModaTypography.caption)
+                .onExitCommand { text = ""; onExit?() }
+                .onSubmit { onExit?() }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    onExit?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ModaTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tr("清除筛选", "Clear filter"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(width: width, height: 28)
+        .background(ModaTheme.surfaceWell, in: searchShape)
+        .overlay(searchShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+    }
+}
+
+// MARK: - Sidebar
 
 private struct Sidebar: View {
-    let model: CleanModel
+    @Bindable var model: CleanModel
     @ObservedObject private var updates = UpdateCenter.shared
 
     var body: some View {
@@ -269,49 +354,55 @@ private struct Sidebar: View {
             .frame(height: ModaSettingsLayout.headingHeight)
             .padding(.horizontal, 6)
             .padding(.top, ModaSettingsLayout.titleBarHeight)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
+
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                ModaSegmentedPicker(
+                    tr("清理模式", "Cleaning mode"),
+                    selection: $model.mode,
+                    options: CleanMode.allCases,
+                    label: Wording.mode
+                )
+                .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+            .padding(.bottom, 10)
 
             VStack(alignment: .leading, spacing: 2) {
-                SidebarRow(title: tr("总览", "Overview"), symbol: "square.grid.2x2", note: tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
-                           selected: model.page == .overview) { model.page = .overview }
-                    .padding(.bottom, 4)
-                ForEach(Verdict.allCases, id: \.self) { verdict in
-                    let summary = model.summaries[verdict] ?? Summary()
-                    SidebarRow(title: verdict.title, symbol: verdict.symbol, verdict: verdict,
-                               note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
-                               selected: model.page == .verdict(verdict)) { model.section = verdict }
+                if model.mode == .devAI {
+                    devSidebarItems
+                } else {
+                    macSidebarItems
                 }
-                SidebarRow(title: tr("清理记录", "History"), symbol: "clock.arrow.circlepath", note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
-                           selected: model.page == .history) { model.page = .history }
-                    .padding(.top, 4)
 
                 Rectangle()
                     .fill(ModaTheme.separator)
                     .frame(height: 0.75)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 6)
 
-                SystemRow(title: tr("通用"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
-                SystemRow(title: tr("更新"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
+                SystemRow(title: tr("通用", "General"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
+                SystemRow(title: tr("更新", "Updates"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
             }
             .focusable()
             .focusEffectDisabled()
             .onKeyPress(.upArrow) {
-                model.page = Page.adjacent(to: model.page, delta: -1)
+                model.page = Page.adjacent(to: model.page, delta: -1, mode: model.mode)
                 return .handled
             }
             .onKeyPress(.downArrow) {
-                model.page = Page.adjacent(to: model.page, delta: 1)
+                model.page = Page.adjacent(to: model.page, delta: 1, mode: model.mode)
                 return .handled
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             Rectangle()
                 .fill(ModaTheme.separator)
                 .frame(height: 0.75)
                 .padding(.horizontal, 4)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
             status
         }
         .padding(.horizontal, 10)
@@ -325,6 +416,87 @@ private struct Sidebar: View {
             )
             .overlay(ModaTheme.sidebarTint)
         }
+    }
+
+    @ViewBuilder private var devSidebarItems: some View {
+        SidebarRow(
+            title: tr("总览", "Overview"),
+            symbol: "square.grid.2x2",
+            note: model.devScannedAt == nil ? tr("尚未扫描", "Not scanned") : tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
+            selected: model.page == .overview
+        ) { model.page = .overview }
+        .padding(.bottom, 2)
+
+        ForEach(Verdict.allCases, id: \.self) { verdict in
+            let summary = model.summaries[verdict] ?? Summary()
+            SidebarRow(
+                title: verdict.title,
+                symbol: verdict.symbol,
+                verdict: verdict,
+                note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
+                selected: model.page == .verdict(verdict)
+            ) { model.section = verdict }
+        }
+
+        Rectangle()
+            .fill(ModaTheme.separator)
+            .frame(height: 0.75)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+
+        SidebarRow(
+            title: tr("指定目录", "Custom Folder"),
+            symbol: "folder.badge.plus",
+            note: model.customResult == nil ? tr("拖入或选择", "Choose or drop") : tr("\(model.customResult!.roots.count) 个目录", "\(model.customResult!.roots.count) folder\(model.customResult!.roots.count == 1 ? "" : "s")"),
+            selected: model.page == .customFolder
+        ) { model.page = .customFolder }
+
+        SidebarRow(
+            title: tr("清理记录", "History"),
+            symbol: "clock.arrow.circlepath",
+            note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
+            selected: model.page == .history
+        ) { model.page = .history }
+    }
+
+    @ViewBuilder private var macSidebarItems: some View {
+        SidebarRow(
+            title: tr("总览", "Overview"),
+            symbol: "square.grid.2x2",
+            note: model.macScannedAt == nil ? tr("尚未扫描", "Not scanned") : tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
+            selected: model.page == .overview
+        ) { model.page = .overview }
+        .padding(.bottom, 2)
+
+        SidebarRow(
+            title: tr("系统垃圾", "System Junk"),
+            symbol: "sparkles",
+            verdict: .safe,
+            note: model.macJunkSummary.count == 0 ? tr("没有", "None") : tr("\(model.macJunkSummary.count) 项 · \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) · \(Wording.size(model.macJunkSummary.freed))"),
+            selected: model.page == .macJunk
+        ) { model.page = .macJunk }
+
+        SidebarRow(
+            title: tr("大文件", "Large & Old"),
+            symbol: "doc.badge.clock",
+            verdict: .review,
+            note: model.macLargeSummary.count == 0 ? tr("没有", "None") : tr("\(model.macLargeSummary.count) 项 · \(Wording.size(model.macLargeSummary.freed))", "\(model.macLargeSummary.count) · \(Wording.size(model.macLargeSummary.freed))"),
+            selected: model.page == .largeFiles
+        ) { model.page = .largeFiles }
+
+        SidebarRow(
+            title: tr("指定目录", "Custom Folder"),
+            symbol: "folder.badge.plus",
+            note: model.customResult == nil ? tr("拖入或选择", "Choose or drop") : tr("\(model.customResult!.roots.count) 个目录", "\(model.customResult!.roots.count) folder\(model.customResult!.roots.count == 1 ? "" : "s")"),
+            selected: model.page == .customFolder
+        ) { model.page = .customFolder }
+
+        SidebarRow(
+            title: tr("清理记录", "History"),
+            symbol: "clock.arrow.circlepath",
+            note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
+            selected: model.page == .history
+        ) { model.page = .history }
     }
 
     private var status: some View {
@@ -350,13 +522,25 @@ private struct Sidebar: View {
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(ModaTheme.textTertiary)
                         .lineLimit(1)
+                } else {
+                    Text(tr("尚未扫描", "Not scanned yet"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                        .lineLimit(1)
+                    Text(tr("按 ⌘R 或点右侧开始", "Press ⌘R to scan"))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ModaTheme.textTertiary)
+                        .lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
             if model.scanning {
-                ProgressView().controlSize(.small).accessibilityLabel(tr("正在扫描", "Scanning"))
+                IconAction(title: tr("取消扫描", "Cancel scan"), symbol: "xmark.circle") { model.cancel() }
             } else {
-                IconAction(title: tr("重新扫描（⌘R）", "Scan again (⌘R)"), symbol: "arrow.clockwise") { model.rescan() }
+                IconAction(
+                    title: model.scannedAt == nil ? tr("开始扫描（⌘R）", "Start Scan (⌘R)") : tr("重新扫描（⌘R）", "Scan again (⌘R)"),
+                    symbol: model.scannedAt == nil ? "play.circle" : "arrow.clockwise"
+                ) { model.rescan() }
             }
         }
         .padding(.leading, 8)
@@ -365,7 +549,6 @@ private struct Sidebar: View {
     }
 }
 
-/// 设置类入口与 ModaSettingsNavRow 保持同一网格和层次。
 private struct SystemRow: View {
     let title: String
     let symbol: String
@@ -379,7 +562,7 @@ private struct SystemRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textPrimary)
                     .frame(width: 18)
                     .accessibilityHidden(true)
@@ -397,7 +580,7 @@ private struct SystemRow: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(height: 30)
             .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)
             .contentShape(shape)
         }
@@ -428,18 +611,18 @@ private struct SidebarRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(iconColor)
                     .frame(width: 18)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 0.5) {
                     Text(title)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                        .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                         .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Text(note)
-                        .font(.system(size: 11).monospacedDigit())
+                        .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(selected ? ModaTheme.selectedText.opacity(0.82) : ModaTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -447,7 +630,7 @@ private struct SidebarRow: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
-            .frame(height: 42)
+            .frame(height: 38)
             .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)
             .contentShape(shape)
         }
@@ -458,9 +641,9 @@ private struct SidebarRow: View {
     }
 }
 
-// MARK: - 列表
+// MARK: - Shared List Components
 
-private struct GroupHeader: View {
+struct GroupHeader: View {
     let group: Group
     let model: CleanModel
 
@@ -469,7 +652,10 @@ private struct GroupHeader: View {
         let chosen = list.reduce(0) { $0 + (model.isSelected($1) ? 1 : 0) }
         HStack(spacing: 8) {
             if let first = list.first, model.canSelect(first) {
-                CheckMark(state: chosen == 0 ? .off : chosen == list.count ? .on : .mixed, label: tr("选中全部\(Wording.kind(group.kind))", "Select all \(Wording.kind(group.kind).lowercased())")) {
+                CheckMark(
+                    state: chosen == 0 ? .off : chosen == list.count ? .on : .mixed,
+                    label: tr("选中全部\(Wording.kind(group.kind))", "Select all \(Wording.kind(group.kind).lowercased())")
+                ) {
                     model.set(list, chosen != list.count)
                 }
             }
@@ -484,40 +670,62 @@ private struct GroupHeader: View {
     }
 }
 
-/// 只在内容、选中或焦点变化时重画，几百行滚动时不重复计算。
-private struct ItemRow: View, Equatable {
+struct ItemRow: View, Equatable {
     let item: Item
-    /// 相对本组最大一项的比例。
     let share: Double
     let selected: Bool
     let selectable: Bool
     let focused: Bool
+    var showQuickLook: Bool = false
+    var useTotalSize: Bool = false
     let toggle: () -> Void
     let focus: () -> Void
+    var onDoubleClick: (() -> Void)? = nil
+    var trailingAction: (() -> Void)? = nil
     @State private var hovered = false
 
     static func == (a: ItemRow, b: ItemRow) -> Bool {
-        a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.reasons == b.item.reasons
-            && a.selected == b.selected && a.selectable == b.selectable && a.focused == b.focused
+        a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.size == b.item.size
+            && a.item.reasons == b.item.reasons && a.selected == b.selected && a.selectable == b.selectable
+            && a.focused == b.focused && a.useTotalSize == b.useTotalSize && a.showQuickLook == b.showQuickLook
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        let bytes = useTotalSize ? item.size : item.freed
         HStack(spacing: 8) {
             if selectable {
                 CheckMark(state: selected ? .on : .off, label: Wording.title(item), action: toggle)
             } else {
-                Image(systemName: item.verdict == .inUse ? "play.circle" : "lock").font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 16).accessibilityHidden(true)
+                Image(systemName: item.verdict == .inUse ? "play.circle" : "lock")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ModaTheme.quiet)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
             }
             SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 28).padding(.leading, 2)
             VStack(alignment: .leading, spacing: 1) {
                 Text(Wording.title(item)).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Text(Wording.subtitle(item)).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet).lineLimit(1).truncationMode(.middle)
+                Text(Wording.subtitle(item))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(item.isPermanentTrashDelete ? ModaTheme.danger : ModaTheme.quiet)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 5) {
-                Text(Wording.size(item.freed)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                Text(Wording.size(bytes)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
                 SizeBar(share: share, verdict: item.verdict ?? .inUse)
+            }
+            if let trailingAction {
+                Button(action: trailingAction) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ModaTheme.textTertiary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tr("打开目录", "Open folder"))
             }
         }
         .padding(.horizontal, 10)
@@ -526,8 +734,14 @@ private struct ItemRow: View, Equatable {
         .contentShape(shape)
         .padding(.horizontal, 8)
         .onHover { hovered = $0 }
-        .onTapGesture(perform: focus)
+        .onTapGesture(count: 2) {
+            if let onDoubleClick { onDoubleClick() } else { focus() }
+        }
+        .onTapGesture(count: 1, perform: focus)
         .contextMenu {
+            if showQuickLook {
+                Button(tr("快速查看", "Quick Look")) { QuickLookCoordinator.shared.preview(item.path) }
+            }
             Button(tr("在访达中显示", "Show in Finder")) { reveal(item) }
             Button(tr("拷贝路径", "Copy path")) { copyPath(item) }
         }
@@ -536,12 +750,6 @@ private struct ItemRow: View, Equatable {
         .accessibilityAction(.default, focus)
         .accessibilityAction(named: Text(tr("选中或取消", "Toggle selection")), toggle)
     }
-}
-
-@MainActor func copyPath(_ item: Item) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(item.path, forType: .string)
-    ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已拷贝路径", "Path copied"), tone: .success)
 }
 
 struct CheckMark: View {
@@ -561,7 +769,6 @@ struct CheckMark: View {
                     }
                 }
                 .frame(width: 16, height: 16)
-                // 点击范围比图形大，不用瞄准。
                 .padding(6)
                 .contentShape(Rectangle())
         }

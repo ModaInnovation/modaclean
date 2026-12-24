@@ -1,8 +1,9 @@
 import CleanCore
 import Foundation
+import ModaAppCore
 import Observation
 
-/// 上次扫描的结果，下次打开时立刻显示，不用等。
+/// Cached Dev & AI scan result persisted for instant launch display.
 struct ScanStore {
     var url: URL?
 
@@ -23,13 +24,90 @@ struct ScanStore {
     func save(_ saved: Saved) {
         guard let url, let data = try? JSONEncoder().encode(saved) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // 里面有本机路径，只允许当前用户读取。
         guard (try? data.write(to: url, options: .atomic)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
 
-/// 列表里的一组。小项目默认收起，避免几百个零碎文件夹淹没真正占地方的。
+/// Cached Mac mode scan result (System Junk + Large & Old Files).
+struct MacScanStore {
+    var url: URL?
+
+    static let standard = MacScanStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("modaClean/last-scan-mac.json"))
+
+    struct Saved: Codable {
+        var date: Date
+        var includesProtected: Bool
+        var result: MacScanResult
+    }
+
+    func load() -> Saved? {
+        guard let url, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Saved.self, from: data)
+    }
+
+    func save(_ saved: Saved) {
+        guard let url, let data = try? JSONEncoder().encode(saved) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
+enum LargeSizeFilter: Int64, CaseIterable, Hashable {
+    case mb50 = 50_000_000
+    case mb100 = 100_000_000
+    case mb500 = 500_000_000
+    case gb1 = 1_000_000_000
+}
+
+enum LargeAgeFilter: Int, CaseIterable, Hashable {
+    case any = 0
+    case days30 = 30
+    case days90 = 90
+    case year1 = 365
+}
+
+enum LargeKindFilter: String, CaseIterable, Hashable {
+    case all
+    case video
+    case diskImage
+    case archive
+    case audioImage
+    case other
+
+    func matches(_ category: FileCategory?) -> Bool {
+        switch self {
+        case .all: true
+        case .video: category == .video
+        case .diskImage: category == .diskImage
+        case .archive: category == .archive
+        case .audioImage: category == .audioImage
+        case .other: (category ?? .other) == .other
+        }
+    }
+}
+
+enum LargeSort: String, CaseIterable, Hashable {
+    case largest
+    case oldest
+    case name
+}
+
+enum CustomFilter: String, CaseIterable, Hashable {
+    case all
+    case devGit
+    case large
+}
+
+enum CustomSort: String, CaseIterable, Hashable {
+    case largest
+    case name
+    case newest
+}
+
+/// A grouped list section. Tiny items fold under a toggle row so large items stay visible.
 struct Group: Identifiable, Equatable {
     var kind: Kind
     var main: [Item]
@@ -42,14 +120,13 @@ struct Group: Identifiable, Equatable {
     }
 }
 
-/// 面积图上的一块。太小的合成一块「其余」，否则图上全是碎屑。
+/// A tile inside `SpaceMap`. Tiny items are rolled into a single "more" tile.
 struct MapTile: Identifiable {
     var id: String
     var verdict: Verdict
     var items: [Item]
     var bytes: Int64
 
-    /// 只代表一个项目时才有。
     var item: Item? { items.count == 1 ? items[0] : nil }
 }
 
@@ -58,17 +135,31 @@ struct MapBlock: Identifiable {
     var verdict: Verdict
     var tiles: [MapTile]
     var bytes: Int64
+    var customTitle: String? = nil
+    var customSymbol: String? = nil
 
-    init(id: String, verdict: Verdict, items: [Item], limit: Int) {
-        let sorted = items.filter { $0.freed > 0 }.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
+    init(
+        id: String,
+        verdict: Verdict,
+        items: [Item],
+        limit: Int,
+        customTitle: String? = nil,
+        customSymbol: String? = nil,
+        useTotalSize: Bool = false
+    ) {
+        let metric: (Item) -> Int64 = { useTotalSize ? $0.size : $0.freed }
+        let sorted = items.filter { metric($0) > 0 }.sorted { (metric($0), $1.path) > (metric($1), $0.path) }
         let cut = sorted.count > limit + 1 ? limit : sorted.count
-        var tiles = sorted[..<cut].map { MapTile(id: $0.path, verdict: verdict, items: [$0], bytes: $0.freed) }
+        var tiles = sorted[..<cut].map { MapTile(id: $0.path, verdict: verdict, items: [$0], bytes: metric($0)) }
         let rest = Array(sorted[cut...])
-        if !rest.isEmpty { tiles.append(MapTile(id: "rest-" + id, verdict: verdict, items: rest, bytes: rest.reduce(0) { $0 + $1.freed })) }
+        if !rest.isEmpty {
+            tiles.append(MapTile(id: "rest-" + id, verdict: verdict, items: rest, bytes: rest.reduce(0) { $0 + metric($1) }))
+        }
         self.id = id
         self.verdict = verdict
-        // 「其余」也按大小排，否则面积图会挤出细条。
         self.tiles = tiles.sorted { $0.bytes > $1.bytes }
+        self.customTitle = customTitle
+        self.customSymbol = customSymbol
         bytes = tiles.reduce(0) { $0 + $1.bytes }
     }
 }
@@ -80,22 +171,35 @@ struct Disk: Equatable {
     static func current() -> Disk {
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
         guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys) else { return Disk() }
-        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: values.volumeAvailableCapacityForImportantUsage ?? 0)
+        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: Int64(values.volumeAvailableCapacityForImportantUsage ?? 0))
     }
 }
 
 enum Page: Hashable {
     case overview
     case verdict(Verdict)
+    case macJunk
+    case largeFiles
+    case customFolder
     case history
     case general
     case updates
 
-    static let all: [Page] = [.overview] + Verdict.allCases.map(Page.verdict) + [.history, .general, .updates]
+    static func all(for mode: CleanMode) -> [Page] {
+        switch mode {
+        case .devAI:
+            [.overview] + Verdict.allCases.map(Page.verdict) + [.customFolder, .history, .general, .updates]
+        case .mac:
+            [.overview, .macJunk, .largeFiles, .customFolder, .history, .general, .updates]
+        }
+    }
 
-    static func adjacent(to page: Page, delta: Int) -> Page {
-        guard let index = all.firstIndex(of: page) else { return all[0] }
-        return all[min(max(index + delta, 0), all.count - 1)]
+    static let all: [Page] = all(for: .devAI)
+
+    static func adjacent(to page: Page, delta: Int, mode: CleanMode = .devAI) -> Page {
+        let pages = all(for: mode)
+        guard let index = pages.firstIndex(of: page) else { return pages[0] }
+        return pages[min(max(index + delta, 0), pages.count - 1)]
     }
 }
 
@@ -104,17 +208,14 @@ struct Summary: Equatable {
     var freed: Int64 = 0
 }
 
-/// 正在进行的清理。
 struct Progress: Equatable {
     var total = 0
     var finished = 0
     var current = ""
-    /// 文件夹都移走了，正在释放空间。
     var erasing = false
     var stage: RescueStage?
 }
 
-/// 清理结果。跳过的每一项都要说明原因。
 struct Report {
     var rescued: CleanRecord?
     var done: [CleanRecord] = []
@@ -122,8 +223,8 @@ struct Report {
     var before = Disk()
     var after = Disk()
 
-    /// 已经腾出来的，和还要清空废纸篓才会腾出来的，分开说。
-    var erased: Int64 { done.filter { $0.method == .erased }.reduce(0) { $0 + $1.freed } }
+    var erased: Int64 { done.filter { $0.method == .erased || $0.method == .deletedFromTrash }.reduce(0) { $0 + $1.freed } }
+    var deletedFromTrash: Int64 { done.filter { $0.method == .deletedFromTrash }.reduce(0) { $0 + $1.freed } }
     var trashed: Int64 { done.filter { $0.method == .trashed }.reduce(0) { $0 + $1.freed } }
 }
 
@@ -132,137 +233,624 @@ struct Report {
 final class CleanModel {
     static let smallSize: Int64 = 20_000_000
     static let refreshInterval: TimeInterval = 600
+    static let maxRecentFolders = 5
 
-    var page = Page.overview { didSet { if page != oldValue { focused = nil; rebuild() } } }
+    static let modeKey = "cleanMode"
+    static let autoScanKey = "autoScanOnLaunch"
+    static let protectedKey = "includesProtected"
+    static let excludedKey = "excludedPaths"
+    static let recentFoldersKey = "recentCustomFolders"
+
+    // MARK: - Navigation & Shared Preferences
+
+    var mode: CleanMode = .devAI {
+        didSet {
+            guard mode != oldValue else { return }
+            defaults?.set(mode.rawValue, forKey: Self.modeKey)
+            focused = nil
+            if !Page.all(for: mode).contains(page) {
+                page = .overview
+            }
+            refreshDerived()
+        }
+    }
+
+    var page = Page.overview {
+        didSet {
+            if page != oldValue {
+                focused = nil
+                refreshDerived()
+            }
+        }
+    }
+
     var section: Verdict {
         get { if case .verdict(let verdict) = page { verdict } else { .safe } }
         set { page = .verdict(newValue) }
     }
-    var query = "" { didSet { if query != oldValue { rebuild() } } }
+
+    var query = "" { didSet { if query != oldValue { rebuildDev() } } }
+    var macJunkQuery = "" { didSet { if macJunkQuery != oldValue { rebuildMac() } } }
+    var largeQuery = "" { didSet { if largeQuery != oldValue { rebuildLargeFiles() } } }
+    var largeSizeFilter: LargeSizeFilter = .mb100 { didSet { if largeSizeFilter != oldValue { rebuildLargeFiles() } } }
+    var largeAgeFilter: LargeAgeFilter = .any { didSet { if largeAgeFilter != oldValue { rebuildLargeFiles() } } }
+    var largeKindFilter: LargeKindFilter = .all { didSet { if largeKindFilter != oldValue { rebuildLargeFiles() } } }
+    var largeSort: LargeSort = .largest { didSet { if largeSort != oldValue { rebuildLargeFiles() } } }
+
+    var customQuery = "" { didSet { if customQuery != oldValue { rebuildCustom() } } }
+    var customFilter: CustomFilter = .all { didSet { if customFilter != oldValue { rebuildCustom() } } }
+    var customSort: CustomSort = .largest { didSet { if customSort != oldValue { rebuildCustom() } } }
+
     var focused: String?
     var expanded: Set<Kind> = []
-    private(set) var groups: [Group] = []
-    private(set) var overview: [MapBlock] = []
-    private(set) var map: [MapBlock] = []
-    private(set) var disk = Disk()
-    private(set) var summaries: [Verdict: Summary] = [:]
-    private(set) var selected = Summary()
-    private(set) var stats = ScanStats()
-    private(set) var scanning = false
-    private(set) var scannedAt: Date?
+    var autoScanOnLaunch = false
     private(set) var includesProtected = false
+    private(set) var disk = Disk()
     private(set) var progress: Progress?
     private(set) var report: Report?
     private(set) var history: [CleanRecord] = []
 
-    @ObservationIgnored private var items: [String: Item] = [:]
-    /// 随所在文件夹一起清理的产物，不单独列出，也不单独计数。
-    @ObservationIgnored private var covered: Set<String> = []
-    @ObservationIgnored private var result: ScanResult?
-    /// 可清理的默认选中，这里记下用户取消的；需确认的默认不选，这里记下用户勾上的。
+    // MARK: - Dev & AI State
+
+    private(set) var groups: [Group] = []
+    private(set) var overview: [MapBlock] = []
+    private(set) var map: [MapBlock] = []
+    private(set) var summaries: [Verdict: Summary] = [:]
+    private(set) var devStats = ScanStats()
+    private(set) var devScanning = false
+    private(set) var devScannedAt: Date?
+
+    // MARK: - Mac Mode State
+
+    private(set) var macJunkGroups: [Group] = []
+    private(set) var macOverview: [MapBlock] = []
+    private(set) var macJunkSummary = Summary()
+    private(set) var macLargeSummary = Summary()
+    private(set) var macFilteredLargeSummary = Summary()
+    private(set) var filteredLargeFiles: [Item] = []
+    private(set) var macTrashUnreadable = false
+    private(set) var macSkippedDownloads = false
+    private(set) var macStats = ScanStats()
+    private(set) var macScanning = false
+    private(set) var macScannedAt: Date?
+
+    // MARK: - Custom Folder State
+
+    private(set) var customRoots: [String] = []
+    private(set) var customCurrentPath: String?
+    private(set) var customResult: CustomFolderScanResult?
+    private(set) var customScannedAt: Date?
+    private(set) var customStats = ScanStats()
+    private(set) var customScanning = false
+    private(set) var customError: String?
+    private(set) var recentCustomFolders: [String] = []
+    private(set) var customVisibleItems: [Item] = []
+    private(set) var customMap: [MapBlock] = []
+
+    // MARK: - Derived Active Summary
+
+    private(set) var selected = Summary()
+
+    // MARK: - Backing Storage
+
+    @ObservationIgnored private var devItems: [String: Item] = [:]
+    @ObservationIgnored private var devCovered: Set<String> = []
+    @ObservationIgnored private var devResult: ScanResult?
+
+    @ObservationIgnored private var macJunkItems: [String: Item] = [:]
+    @ObservationIgnored private var macLargeItems: [Item] = []
+    @ObservationIgnored private var macLargeByPath: [String: Item] = [:]
+    @ObservationIgnored private var macResult: MacScanResult?
+
+    @ObservationIgnored private var customItemsByPath: [String: Item] = [:]
+
+    /// Safe items default to selected; this records paths the user explicitly unchecked.
     private var excluded: Set<String> = []
-    private var included: Set<String> = []
+    /// Review items default to unchecked; tracked independently per mode/source.
+    private var devIncluded: Set<String> = []
+    private var macIncluded: Set<String> = []
+    private var customIncluded: Set<String> = []
+
     @ObservationIgnored private let store: ScanStore
+    @ObservationIgnored private let macStore: MacScanStore
     @ObservationIgnored private let cleaner: Cleaner
-    @ObservationIgnored private let options: ScanOptions
+    @ObservationIgnored let options: ScanOptions
     @ObservationIgnored private let support: URL
     @ObservationIgnored private let defaults: UserDefaults?
-    private static let excludedKey = "excludedPaths"
-    @ObservationIgnored private var scanner: CleanCore.Scanner?
-    @ObservationIgnored private let inbox = Inbox()
 
-    init(store: ScanStore, options: ScanOptions = ScanOptions(), support: URL = Cleaner.defaultSupport, cleaner: Cleaner? = nil, defaults: UserDefaults? = nil) {
+    @ObservationIgnored private var devScanner: CleanCore.Scanner?
+    @ObservationIgnored private var macJunkScanner: MacJunkScanner?
+    @ObservationIgnored private var largeScanner: LargeFileScanner?
+    @ObservationIgnored private var customScanner: CustomFolderScanner?
+    @ObservationIgnored private let devInbox = Inbox()
+    @ObservationIgnored private let macInbox = Inbox()
+
+    init(
+        store: ScanStore,
+        macStore: MacScanStore = MacScanStore(url: nil),
+        options: ScanOptions = ScanOptions(),
+        support: URL = Cleaner.defaultSupport,
+        cleaner: Cleaner? = nil,
+        defaults: UserDefaults? = nil
+    ) {
         self.store = store
+        self.macStore = macStore
         self.options = options
         self.support = support
         self.cleaner = cleaner ?? Cleaner(options: options, support: support)
         self.defaults = defaults
-        excluded = Set(defaults?.stringArray(forKey: Self.excludedKey) ?? [])
+
+        if let rawMode = defaults?.string(forKey: Self.modeKey), let savedMode = CleanMode(rawValue: rawMode) {
+            self.mode = savedMode
+        }
+        self.autoScanOnLaunch = defaults?.bool(forKey: Self.autoScanKey) ?? false
+        self.includesProtected = defaults?.bool(forKey: Self.protectedKey) ?? false
+        self.excluded = Set(defaults?.stringArray(forKey: Self.excludedKey) ?? [])
+        self.recentCustomFolders = Array((defaults?.stringArray(forKey: Self.recentFoldersKey) ?? []).prefix(Self.maxRecentFolders))
     }
 
-    /// 有上次的结果就先显示；隔得不久就不重扫。
+    // MARK: - Active Convenience Properties
+
+    var scanning: Bool {
+        if page == .customFolder { return customScanning }
+        return mode == .mac ? macScanning : devScanning
+    }
+
+    var scannedAt: Date? {
+        if page == .customFolder { return customScannedAt }
+        return mode == .mac ? macScannedAt : devScannedAt
+    }
+
+    var stats: ScanStats {
+        if page == .customFolder { return customStats }
+        return mode == .mac ? macStats : devStats
+    }
+
+    var found: Int64 {
+        switch mode {
+        case .devAI:
+            summaries.values.reduce(0) { $0 + $1.freed }
+        case .mac:
+            macJunkSummary.freed + macLargeSummary.freed
+        }
+    }
+
+    var macSafeJunkTotal: Int64 {
+        macJunkItems.values.filter { $0.verdict == .safe }.reduce(0) { $0 + $1.freed }
+    }
+
+    var customBreadcrumbs: [(name: String, path: String)] {
+        guard let current = customCurrentPath,
+              let root = customRoots.first(where: { current == $0 || current.hasPrefix($0 + "/") }) else {
+            return []
+        }
+        var crumbs: [(name: String, path: String)] = [(name: (root as NSString).lastPathComponent, path: root)]
+        if current != root {
+            let relative = String(current.dropFirst(root.count + 1))
+            var running = root
+            for component in relative.split(separator: "/") {
+                running += "/" + component
+                crumbs.append((name: String(component), path: running))
+            }
+        }
+        return crumbs
+    }
+
+    // MARK: - Lifecycle
+
+    /// Loads cached scan results statically. Only triggers a scan when `autoScanOnLaunch` is enabled
+    /// and the active mode's cache is missing or older than 10 minutes.
     func start() {
         disk = .current()
         history = History(support).load()
         let cleaner = cleaner
         Task.detached(priority: .utility) { cleaner.resume() }
+
         if let saved = store.load() {
-            includesProtected = saved.includesProtected
+            if defaults?.object(forKey: Self.protectedKey) == nil {
+                includesProtected = saved.includesProtected
+            }
             show(saved.result, date: saved.date)
-            if -saved.date.timeIntervalSinceNow < Self.refreshInterval { return }
         }
+        if let savedMac = macStore.load() {
+            showMac(savedMac.result, date: savedMac.date)
+        }
+        refreshDerived()
+
+        guard autoScanOnLaunch else { return }
+        let activeDate = mode == .mac ? macScannedAt : devScannedAt
+        if let activeDate, -activeDate.timeIntervalSinceNow < Self.refreshInterval { return }
         rescan()
     }
 
+    func setAutoScanOnLaunch(_ on: Bool) {
+        autoScanOnLaunch = on
+        defaults?.set(on, forKey: Self.autoScanKey)
+    }
+
+    func setIncludeProtected(_ on: Bool) {
+        includesProtected = on
+        defaults?.set(on, forKey: Self.protectedKey)
+    }
+
+    // MARK: - Scanning
+
     func rescan(includingProtected: Bool? = nil) {
-        guard !scanning, progress == nil else { return }
-        if let includingProtected { includesProtected = includingProtected }
-        scanning = true
-        stats = ScanStats()
-        // 已有结果时，新结果攒齐再一次换上，列表不会在眼前乱跳。
-        let streaming = result == nil
-        var options = options
-        options.includeProtected = includesProtected
-        let inbox = inbox
-        let scanner = CleanCore.Scanner(options: options) { inbox.add($0) }
-        self.scanner = scanner
+        if let includingProtected {
+            includesProtected = includingProtected
+            defaults?.set(includingProtected, forKey: Self.protectedKey)
+        }
+        if page == .customFolder {
+            if !customRoots.isEmpty { scanCustomFolders(customRoots) }
+            return
+        }
+        switch mode {
+        case .devAI:
+            rescanDev()
+        case .mac:
+            rescanMac()
+        }
+    }
+
+    func rescanMode(_ targetMode: CleanMode, includingProtected: Bool? = nil) {
+        if let includingProtected {
+            includesProtected = includingProtected
+            defaults?.set(includingProtected, forKey: Self.protectedKey)
+        }
+        switch targetMode {
+        case .devAI: rescanDev()
+        case .mac: rescanMac()
+        }
+    }
+
+    private func rescanDev() {
+        guard !devScanning, progress == nil else { return }
+        devScanning = true
+        devStats = ScanStats()
+        let streaming = devResult == nil
+        var scanOptions = options
+        scanOptions.includeProtected = includesProtected
+        let inbox = devInbox
+        let scanner = CleanCore.Scanner(options: scanOptions) { inbox.add($0) }
+        devScanner = scanner
         Task { [weak self] in
             async let finished = Task.detached(priority: .userInitiated) { scanner.run() }.value
             let ticker = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(120))
-                    self?.drain(streaming: streaming)
+                    self?.drainDev(streaming: streaming)
                 }
             }
             let result = await finished
             ticker.cancel()
             guard let self else { return }
             _ = inbox.take()
-            scanning = false
-            self.scanner = nil
+            devScanning = false
+            devScanner = nil
             guard let result else { return }
             let now = Date()
             show(result, date: now)
-            let saved = ScanStore.Saved(date: now, includesProtected: includesProtected, result: result), store = store
-            Task.detached(priority: .utility) { store.save(saved) }
+            let saved = ScanStore.Saved(date: now, includesProtected: includesProtected, result: result)
+            let targetStore = store
+            Task.detached(priority: .utility) { targetStore.save(saved) }
         }
     }
 
-    func cancel() { scanner?.cancel() }
+    private func rescanMac() {
+        guard !macScanning, progress == nil else { return }
+        macScanning = true
+        macStats = ScanStats()
+        var scanOptions = options
+        scanOptions.includeProtected = includesProtected
+        let supportURL = support
+        let inbox = macInbox
+        let junkScanner = MacJunkScanner(options: scanOptions, support: supportURL) { inbox.add($0) }
+        let fileScanner = LargeFileScanner(options: scanOptions, support: supportURL) { inbox.add($0) }
+        macJunkScanner = junkScanner
+        largeScanner = fileScanner
+        let started = DispatchTime.now()
+        Task { [weak self] in
+            let ticker = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    self?.drainMac()
+                }
+            }
+            let outcome: MacScanResult? = await Task.detached(priority: .userInitiated) {
+                guard let junkOut = junkScanner.run() else { return nil }
+                guard let largeOut = fileScanner.run() else { return nil }
+                var combined = ScanStats()
+                combined.files = junkOut.result.stats.files + largeOut.stats.files
+                combined.directories = junkOut.result.stats.directories + largeOut.stats.directories
+                combined.unreadable = junkOut.result.stats.unreadable + largeOut.stats.unreadable
+                combined.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+                let skipped = Array(Set(junkOut.result.skippedFolders + largeOut.skippedFolders)).sorted()
+                return MacScanResult(
+                    junk: junkOut.result,
+                    large: largeOut,
+                    trashUnreadable: junkOut.trashUnreadable,
+                    stats: combined,
+                    skippedFolders: skipped
+                )
+            }.value
+            ticker.cancel()
+            guard let self else { return }
+            _ = inbox.take()
+            macScanning = false
+            macJunkScanner = nil
+            largeScanner = nil
+            guard let outcome else { return }
+            let now = Date()
+            showMac(outcome, date: now)
+            let saved = MacScanStore.Saved(date: now, includesProtected: includesProtected, result: outcome)
+            let targetStore = macStore
+            Task.detached(priority: .utility) { targetStore.save(saved) }
+        }
+    }
+
+    func scanCustomFolders(_ rawPaths: [String]) {
+        guard !customScanning, progress == nil else { return }
+        let paths = rawPaths.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !paths.isEmpty else { return }
+
+        customError = nil
+        customScanning = true
+        customStats = ScanStats()
+        var scanOptions = options
+        scanOptions.customRoots = paths
+        let supportURL = support
+        let scanner = CustomFolderScanner(roots: paths, options: scanOptions, support: supportURL) { [weak self] event in
+            if case .progress(let stats) = event {
+                Task { @MainActor in self?.customStats = stats }
+            }
+        }
+        customScanner = scanner
+
+        Task { [weak self] in
+            let result: Result<CustomFolderScanResult?, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try scanner.run() }
+            }.value
+            guard let self else { return }
+            customScanning = false
+            customScanner = nil
+            switch result {
+            case .success(let scanned):
+                guard let scanned else { return }
+                showCustom(scanned, date: Date())
+                recordRecentCustomFolders(scanned.roots)
+            case .failure(let error):
+                if let customErr = error as? CustomFolderError {
+                    customError = Wording.customFolderError(customErr)
+                } else {
+                    customError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        if page == .customFolder {
+            customScanner?.cancel()
+            return
+        }
+        switch mode {
+        case .devAI:
+            devScanner?.cancel()
+        case .mac:
+            macJunkScanner?.cancel()
+            largeScanner?.cancel()
+        }
+    }
+
+    func cancelAllScans() {
+        devScanner?.cancel()
+        macJunkScanner?.cancel()
+        largeScanner?.cancel()
+        customScanner?.cancel()
+    }
+
+    // MARK: - Populating Results
 
     func show(_ result: ScanResult, date: Date) {
-        self.result = result
-        scannedAt = date
-        stats = result.stats
+        devResult = result
+        devScannedAt = date
+        devStats = result.stats
         disk = .current()
-        items = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
-        let paths = Set(items.keys)
-        included.formIntersection(paths)
-        rebuild()
+        devItems = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
+        devIncluded.formIntersection(Set(devItems.keys))
+        rebuildDev()
+        updateSelected()
     }
 
-    private func drain(streaming: Bool) {
-        let (found, progress) = inbox.take()
-        if let progress { stats = progress }
-        guard streaming, !found.isEmpty else { return }
-        for item in found { items[item.path] = item }
-        rebuild()
+    func showMac(_ result: MacScanResult, date: Date) {
+        macResult = result
+        macScannedAt = date
+        macStats = result.stats
+        macTrashUnreadable = result.trashUnreadable
+        macSkippedDownloads = result.skippedFolders.contains { $0.hasSuffix("/Downloads") }
+        disk = .current()
+        macJunkItems = Dictionary(result.junk.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
+        macLargeItems = result.large.items
+        macLargeByPath = Dictionary(result.large.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
+        let validKeys = Set(macJunkItems.keys).union(macLargeByPath.keys)
+        macIncluded.formIntersection(validKeys)
+        rebuildMac()
+        rebuildLargeFiles()
+        updateSelected()
     }
 
-    // MARK: - 选择
+    func showCustom(_ result: CustomFolderScanResult, date: Date) {
+        customResult = result
+        customRoots = result.roots
+        customScannedAt = date
+        customStats = result.stats
+        customCurrentPath = result.roots.count == 1 ? result.roots[0] : nil
+        disk = .current()
+        var map: [String: Item] = [:]
+        for item in result.items { map[item.path] = item }
+        for list in result.childrenByDirectory.values {
+            for item in list { map[item.path] = item }
+        }
+        customItemsByPath = map
+        customIncluded.formIntersection(Set(map.keys))
+        rebuildCustom()
+        updateSelected()
+    }
+
+    func clearCustomFolderError() { customError = nil }
+
+    func enterCustomFolder(_ path: String) {
+        guard customResult?.childrenByDirectory[path] != nil else { return }
+        customCurrentPath = path
+        focused = nil
+        rebuildCustom()
+    }
+
+    func navigateCustomBreadcrumb(_ path: String?) {
+        customCurrentPath = path
+        focused = nil
+        rebuildCustom()
+    }
+
+    func removeRecentCustomFolder(_ path: String) {
+        recentCustomFolders.removeAll { $0 == path }
+        defaults?.set(recentCustomFolders, forKey: Self.recentFoldersKey)
+    }
+
+    private func recordRecentCustomFolders(_ paths: [String]) {
+        var updated = recentCustomFolders
+        for path in paths.reversed() {
+            updated.removeAll { $0 == path }
+            updated.insert(path, at: 0)
+        }
+        recentCustomFolders = Array(updated.prefix(Self.maxRecentFolders))
+        defaults?.set(recentCustomFolders, forKey: Self.recentFoldersKey)
+    }
+
+    private func drainDev(streaming: Bool) {
+        let (itemsFound, stats) = devInbox.take()
+        if let stats { devStats = stats }
+        guard streaming, !itemsFound.isEmpty else { return }
+        for item in itemsFound { devItems[item.path] = item }
+        rebuildDev()
+        updateSelected()
+    }
+
+    private func drainMac() {
+        let (_, stats) = macInbox.take()
+        if let stats { macStats = stats }
+    }
+
+    // MARK: - Selection
 
     func isSelected(_ item: Item) -> Bool {
+        if item.kind == .largeFile || item.kind == .trashItem {
+            return includedSet(for: item).contains(item.path)
+        }
         switch item.verdict {
-        case .safe: !excluded.contains(item.path)
-        case .review: included.contains(item.path)
-        default: false
+        case .safe:
+            return !excluded.contains(item.path)
+        case .review:
+            return includedSet(for: item).contains(item.path)
+        default:
+            return false
         }
     }
 
     func isSelected(_ tile: MapTile) -> Bool { tile.items.allSatisfy(isSelected) }
 
-    /// 点图上的一块：去到它所在的页，并选中那一行。
+    func canSelect(_ item: Item) -> Bool {
+        item.verdict == .safe || item.verdict == .review
+    }
+
+    func toggle(_ item: Item) {
+        set([item], !isSelected(item))
+    }
+
+    func set(_ list: [Item], _ on: Bool) {
+        for item in list {
+            if item.kind == .largeFile || item.kind == .trashItem || item.verdict == .review {
+                if on {
+                    insertIncluded(item)
+                } else {
+                    removeIncluded(item)
+                }
+            } else if item.verdict == .safe {
+                if on { excluded.remove(item.path) } else { excluded.insert(item.path) }
+            }
+        }
+        defaults?.set(Array(excluded), forKey: Self.excludedKey)
+        updateSelected()
+    }
+
+    private func includedSet(for item: Item) -> Set<String> {
+        if page == .customFolder || item.kind == .folderItem {
+            return customIncluded
+        }
+        switch item.kind {
+        case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
+            return macIncluded
+        default:
+            return devIncluded
+        }
+    }
+
+    private func insertIncluded(_ item: Item) {
+        if page == .customFolder || item.kind == .folderItem {
+            customIncluded.insert(item.path)
+            return
+        }
+        switch item.kind {
+        case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
+            macIncluded.insert(item.path)
+        default:
+            devIncluded.insert(item.path)
+        }
+    }
+
+    private func removeIncluded(_ item: Item) {
+        if page == .customFolder || item.kind == .folderItem {
+            customIncluded.remove(item.path)
+            return
+        }
+        switch item.kind {
+        case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
+            macIncluded.remove(item.path)
+        default:
+            devIncluded.remove(item.path)
+        }
+    }
+
     func open(_ tile: MapTile) {
+        if page == .customFolder {
+            if let item = tile.item {
+                focused = item.path
+            }
+            return
+        }
+        if mode == .mac {
+            if tile.item?.kind == .largeFile || tile.id.hasPrefix("rest-mac-large") {
+                page = .largeFiles
+                if let item = tile.item {
+                    if !filteredLargeFiles.contains(where: { $0.path == item.path }) {
+                        largeSizeFilter = .mb50
+                        largeAgeFilter = .any
+                        largeKindFilter = .all
+                        largeQuery = ""
+                    }
+                    focused = item.path
+                }
+            } else {
+                page = .macJunk
+                guard let item = tile.item else {
+                    if let kind = tile.items.first?.kind { expanded.insert(kind) }
+                    return
+                }
+                if !visible.contains(where: { $0.path == item.path }) { expanded.insert(item.kind) }
+                focused = item.path
+            }
+            return
+        }
         section = tile.verdict
         guard let item = tile.item else {
             if let kind = tile.items.first?.kind { expanded.insert(kind) }
@@ -272,31 +860,10 @@ final class CleanModel {
         focused = item.path
     }
 
-    /// 四类加起来的总量。
-    var found: Int64 { summaries.values.reduce(0) { $0 + $1.freed } }
-
-    func canSelect(_ item: Item) -> Bool { item.verdict == .safe || item.verdict == .review }
-
-    func toggle(_ item: Item) { set([item], !isSelected(item)) }
-
-    func set(_ list: [Item], _ on: Bool) {
-        for item in list {
-            if item.verdict == .safe {
-                if on { excluded.remove(item.path) } else { excluded.insert(item.path) }
-            } else if item.verdict == .review {
-                if on { included.insert(item.path) } else { included.remove(item.path) }
-            }
-        }
-        // 用户说过不清的，下次打开也记得。
-        defaults?.set(Array(excluded), forKey: Self.excludedKey)
-        updateSelected()
-    }
-
-    // MARK: - 清理
+    // MARK: - Cleaning & Rescue
 
     var working: Bool { progress != nil }
 
-    /// 保全留下的备份，还没放回的才算。
     var backups: Summary {
         let archives = history.filter { !$0.restored }.compactMap(\.archive)
         let sizes = archives.compactMap { try? URL(fileURLWithPath: $0).resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize }
@@ -308,17 +875,20 @@ final class CleanModel {
     func clean() async {
         let chosen = selection
         guard !working, !chosen.isEmpty else { return }
-        await run(total: chosen.count) { cleaner, notify in
-            cleaner.clean(chosen, onEvent: notify)
+        let source: CleanSource? = page == .customFolder ? .customFolder : (mode == .devAI ? .devAI : nil)
+        let roots = page == .customFolder ? customRoots : []
+        await run(total: chosen.count, rescanAfterDev: page != .customFolder && mode == .devAI) { cleaner, notify in
+            cleaner.clean(chosen, source: source, customRoots: roots, onEvent: notify)
             return nil
         }
     }
 
     func rescue(_ item: Item) async {
         guard !working else { return }
-        await run(total: 1) { cleaner, notify in
+        let roots = page == .customFolder || item.kind == .folderItem ? customRoots : []
+        await run(total: 1, rescanAfterDev: page != .customFolder && mode == .devAI) { cleaner, notify in
             notify(.started(item))
-            let outcome = cleaner.rescue(item) { stage in Task { @MainActor in self.progress?.stage = stage } }
+            let outcome = cleaner.rescue(item, customRoots: roots) { stage in Task { @MainActor in self.progress?.stage = stage } }
             notify(.finished(item, outcome))
             if case .done(let record) = outcome { return record }
             return nil
@@ -328,11 +898,16 @@ final class CleanModel {
     func stop() { cleaner.stop() }
     func dismissReport() { report = nil }
 
-    private func run(total: Int, _ body: @escaping @Sendable (Cleaner, @escaping @Sendable (CleanEvent) -> Void) -> CleanRecord?) async {
-        // 正在后台重扫时先停下，免得两边同时读写。
+    private func run(
+        total: Int,
+        rescanAfterDev: Bool,
+        _ body: @escaping @Sendable (Cleaner, @escaping @Sendable (CleanEvent) -> Void) -> CleanRecord?
+    ) async {
         progress = Progress(total: total)
-        scanner?.cancel()
-        while scanning { try? await Task.sleep(for: .milliseconds(20)) }
+        cancelAllScans()
+        while devScanning || macScanning || customScanning {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         report = nil
         let before = Disk.current(), cleaner = cleaner
         let (events, feed) = AsyncStream.makeStream(of: CleanEvent.self)
@@ -360,36 +935,104 @@ final class CleanModel {
         report = result
         forget(Set(result.done.map(\.path)))
         history = History(support).load()
-        // 别处共享的数据可能因此变成独占，重扫一遍数字才准。
-        if !result.done.isEmpty { rescan() }
+        if rescanAfterDev && !result.done.isEmpty {
+            rescanDev()
+        }
     }
 
     private func forget(_ paths: Set<String>) {
-        guard var result, !paths.isEmpty else { return }
-        let gone = Set(result.items.filter { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }.map(\.id))
-        result.items.removeAll { gone.contains($0.id) }
-        result.bundles.removeAll { !gone.isDisjoint(with: $0.items) }
-        show(result, date: scannedAt ?? Date())
+        guard !paths.isEmpty else { return }
+        if page == .customFolder, var custom = customResult {
+            custom.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
+            for key in custom.childrenByDirectory.keys {
+                custom.childrenByDirectory[key]?.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
+            }
+            showCustom(custom, date: customScannedAt ?? Date())
+            return
+        }
+        if mode == .mac, var mac = macResult {
+            mac.junk.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
+            mac.large.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
+            let now = macScannedAt ?? Date()
+            showMac(mac, date: now)
+            let saved = MacScanStore.Saved(date: now, includesProtected: includesProtected, result: mac)
+            let targetStore = macStore
+            Task.detached(priority: .utility) { targetStore.save(saved) }
+            return
+        }
+        guard var dev = devResult else { return }
+        let gone = Set(dev.items.filter { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }.map(\.id))
+        dev.items.removeAll { gone.contains($0.id) }
+        dev.bundles.removeAll { !gone.isDisjoint(with: $0.items) }
+        show(dev, date: devScannedAt ?? Date())
     }
 
-    /// 返回空表示已经放回去，否则是给用户看的原因。
     func restore(_ record: CleanRecord) async -> String? {
         let cleaner = cleaner
         let result = await Task.detached(priority: .userInitiated) { Result { try cleaner.restore(record) } }.value
         history = History(support).load()
         switch result {
         case .success(let connected):
-            rescan()
+            if record.source == .devAI || record.source == nil {
+                rescanDev()
+            }
             return connected ? nil : Wording.disconnected
-        case .failure(let error): return Wording.restoreFailure(error)
+        case .failure(let error):
+            return Wording.restoreFailure(error)
         }
     }
 
-    /// 当前页能看到的全部项目，按显示顺序。
-    var visible: [Item] { groups.flatMap { $0.main + (expanded.contains($0.kind) ? $0.small : []) } }
-    var all: [Item] { groups.flatMap { $0.main + $0.small } }
-    var focusedItem: Item? { focused.flatMap { items[$0] } }
-    var selection: [Item] { items.values.filter { isSelected($0) && !covered.contains($0.path) }.sorted { $0.freed > $1.freed } }
+    // MARK: - List Helpers
+
+    var visible: [Item] {
+        switch page {
+        case .macJunk:
+            macJunkGroups.flatMap { $0.main + (expanded.contains($0.kind) ? $0.small : []) }
+        case .largeFiles:
+            filteredLargeFiles
+        case .customFolder:
+            customVisibleItems
+        default:
+            groups.flatMap { $0.main + (expanded.contains($0.kind) ? $0.small : []) }
+        }
+    }
+
+    var all: [Item] {
+        switch page {
+        case .macJunk:
+            macJunkGroups.flatMap { $0.main + $0.small }
+        case .largeFiles:
+            filteredLargeFiles
+        case .customFolder:
+            customVisibleItems
+        default:
+            groups.flatMap { $0.main + $0.small }
+        }
+    }
+
+    var focusedItem: Item? {
+        guard let focused else { return nil }
+        switch page {
+        case .macJunk: return macJunkItems[focused]
+        case .largeFiles: return macLargeByPath[focused]
+        case .customFolder: return customItemsByPath[focused]
+        default: return devItems[focused]
+        }
+    }
+
+    var selection: [Item] {
+        if page == .customFolder {
+            return customItemsByPath.values.filter { isSelected($0) }.sorted { $0.freed > $1.freed }
+        }
+        switch mode {
+        case .devAI:
+            return devItems.values.filter { isSelected($0) && !devCovered.contains($0.path) }.sorted { $0.freed > $1.freed }
+        case .mac:
+            let junkSelected = macJunkItems.values.filter { isSelected($0) }
+            let largeSelected = macLargeItems.filter { isSelected($0) }
+            return (junkSelected + largeSelected).sorted { $0.freed > $1.freed }
+        }
+    }
 
     func move(_ step: Int) {
         let list = visible
@@ -398,41 +1041,180 @@ final class CleanModel {
         focused = list[index].path
     }
 
-    // MARK: - 汇总
+    // MARK: - Rebuilding View State
 
-    private func rebuild() {
-        let byID = Dictionary(items.values.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
-        covered = Set(items.values.filter { $0.parent.flatMap { byID[$0] }?.verdict == .safe }.map(\.path))
-        let shown = items.values.filter { $0.verdict != nil && !covered.contains($0.path) }
-        summaries = Dictionary(grouping: shown, by: { $0.verdict! }).mapValues { Summary(count: $0.count, freed: reclaimable($0)) }
+    private func refreshDerived() {
+        switch page {
+        case .macJunk: rebuildMac()
+        case .largeFiles: rebuildLargeFiles()
+        case .customFolder: rebuildCustom()
+        default:
+            if mode == .devAI { rebuildDev() } else { rebuildMac(); rebuildLargeFiles() }
+        }
+        updateSelected()
+    }
+
+    private func rebuildDev() {
+        let byID = Dictionary(devItems.values.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        devCovered = Set(devItems.values.filter { $0.parent.flatMap { byID[$0] }?.verdict == .safe }.map(\.path))
+        let shown = devItems.values.filter { $0.verdict != nil && !devCovered.contains($0.path) }
+        summaries = Dictionary(grouping: shown, by: { $0.verdict! }).mapValues { Summary(count: $0.count, freed: reclaimableDev($0)) }
         let text = query.trimmingCharacters(in: .whitespaces)
-        let page = shown.filter { $0.verdict == section && (text.isEmpty || $0.path.localizedCaseInsensitiveContains(text)) }
-        let next = Dictionary(grouping: page, by: \.kind).map { kind, list in
+        let activeVerdict = section
+        let filtered = shown.filter { $0.verdict == activeVerdict && (text.isEmpty || $0.path.localizedCaseInsensitiveContains(text)) }
+        let next = Dictionary(grouping: filtered, by: \.kind).map { kind, list in
             let sorted = list.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
             let small = sorted.firstIndex { $0.freed < Self.smallSize } ?? sorted.count
-            // 收起一两项没有意义；整组都小时也至少露出几项。
             let cut = sorted.count - max(small, 3) < 3 || !text.isEmpty ? sorted.count : max(small, 3)
-            return Group(kind: kind, main: Array(sorted[..<cut]), small: Array(sorted[cut...]), freed: reclaimable(list))
+            return Group(kind: kind, main: Array(sorted[..<cut]), small: Array(sorted[cut...]), freed: reclaimableDev(list))
         }.sorted { $0.freed > $1.freed }
         if next != groups { groups = next }
         let byVerdict = Dictionary(grouping: shown, by: { $0.verdict! })
-        overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
-        map = [MapBlock(id: section.rawValue, verdict: section, items: page, limit: 64)].filter { $0.bytes > 0 }
-        updateSelected()
+        overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }
+            .filter { $0.bytes > 0 }
+            .sorted { $0.bytes > $1.bytes }
+        map = [MapBlock(id: activeVerdict.rawValue, verdict: activeVerdict, items: filtered, limit: 64)].filter { $0.bytes > 0 }
+    }
+
+    private func rebuildMac() {
+        let junkList = Array(macJunkItems.values)
+        macJunkSummary = Summary(count: junkList.count, freed: junkList.reduce(0) { $0 + $1.freed })
+        macLargeSummary = Summary(count: macLargeItems.count, freed: macLargeItems.reduce(0) { $0 + $1.freed })
+
+        let text = macJunkQuery.trimmingCharacters(in: .whitespaces)
+        let filtered = junkList.filter { text.isEmpty || $0.path.localizedCaseInsensitiveContains(text) || $0.label.localizedCaseInsensitiveContains(text) }
+        let kindOrder: [Kind] = [.appCache, .browserCache, .appLog, .oldInstaller, .trashItem]
+        let next = kindOrder.compactMap { kind -> Group? in
+            let list = filtered.filter { $0.kind == kind }.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
+            guard !list.isEmpty else { return nil }
+            let small = list.firstIndex { $0.freed < Self.smallSize } ?? list.count
+            let cut = list.count - max(small, 5) < 3 || !text.isEmpty ? list.count : max(small, 5)
+            return Group(kind: kind, main: Array(list[..<cut]), small: Array(list[cut...]), freed: list.reduce(0) { $0 + $1.freed })
+        }
+        if next != macJunkGroups { macJunkGroups = next }
+
+        let safeJunk = junkList.filter { $0.verdict == .safe }
+        let reviewJunk = junkList.filter { $0.verdict == .review }
+        let inUseJunk = junkList.filter { $0.verdict == .inUse }
+        macOverview = [
+            MapBlock(id: "mac-safe", verdict: .safe, items: safeJunk, limit: 48, customSymbol: "sparkles"),
+            MapBlock(id: "mac-large", verdict: .review, items: macLargeItems, limit: 48, customSymbol: "doc.badge.clock", useTotalSize: true),
+            MapBlock(id: "mac-review", verdict: .review, items: reviewJunk, limit: 24, customSymbol: "eye.circle"),
+            MapBlock(id: "mac-inuse", verdict: .inUse, items: inUseJunk, limit: 24, customSymbol: "play.circle"),
+        ].filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
+    }
+
+    private func rebuildLargeFiles() {
+        let now = Date()
+        let text = largeQuery.trimmingCharacters(in: .whitespaces)
+        let minBytes = largeSizeFilter.rawValue
+        let minAgeSeconds = TimeInterval(largeAgeFilter.rawValue) * 86400
+
+        var filtered = macLargeItems.filter { item in
+            guard item.size >= minBytes else { return false }
+            if largeAgeFilter != .any {
+                let refDate = item.modified ?? item.accessed
+                guard let refDate, now.timeIntervalSince(refDate) >= minAgeSeconds else { return false }
+            }
+            guard largeKindFilter.matches(item.fileKind) else { return false }
+            if !text.isEmpty {
+                let matchesPath = item.path.localizedCaseInsensitiveContains(text)
+                let matchesLabel = item.label.localizedCaseInsensitiveContains(text)
+                guard matchesPath || matchesLabel else { return false }
+            }
+            return true
+        }
+
+        switch largeSort {
+        case .largest:
+            filtered.sort { ($0.size, $1.path) > ($1.size, $0.path) }
+        case .oldest:
+            filtered.sort { ($0.modified ?? .distantFuture, $0.path) < ($1.modified ?? .distantFuture, $1.path) }
+        case .name:
+            filtered.sort { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+        }
+
+        filteredLargeFiles = filtered
+        macFilteredLargeSummary = Summary(count: filtered.count, freed: filtered.reduce(0) { $0 + $1.size })
+    }
+
+    private func rebuildCustom() {
+        guard let result = customResult else {
+            customVisibleItems = []
+            customMap = []
+            return
+        }
+        let base: [Item]
+        if let current = customCurrentPath {
+            base = result.childrenByDirectory[current] ?? []
+        } else if customRoots.count == 1, let only = customRoots.first {
+            base = result.childrenByDirectory[only] ?? result.items
+        } else {
+            base = result.items
+        }
+
+        let text = customQuery.trimmingCharacters(in: .whitespaces)
+        var filtered = base.filter { item in
+            switch customFilter {
+            case .all: true
+            case .devGit: item.kind == .artifact || item.kind == .worktree || !item.repositories.isEmpty
+            case .large: item.kind == .largeFile || item.size >= LargeSizeFilter.mb50.rawValue
+            }
+        }
+        if !text.isEmpty {
+            filtered = filtered.filter { $0.path.localizedCaseInsensitiveContains(text) || $0.label.localizedCaseInsensitiveContains(text) }
+        }
+        // When browsing Dev & Git across the entire scanned tree, surface nested repos/artifacts too.
+        if customFilter == .devGit {
+            let existing = Set(filtered.map(\.path))
+            let nested = result.items.filter { item in
+                guard !existing.contains(item.path) else { return false }
+                let isSpecial = item.kind == .artifact || item.kind == .worktree || !item.repositories.isEmpty
+                guard isSpecial else { return false }
+                if !text.isEmpty && !item.path.localizedCaseInsensitiveContains(text) && !item.label.localizedCaseInsensitiveContains(text) {
+                    return false
+                }
+                if let current = customCurrentPath {
+                    return item.path.hasPrefix(current + "/")
+                }
+                return true
+            }
+            filtered.append(contentsOf: nested)
+        }
+
+        switch customSort {
+        case .largest:
+            filtered.sort { ($0.size, $1.path) > ($1.size, $0.path) }
+        case .name:
+            filtered.sort { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+        case .newest:
+            filtered.sort { ($0.modified ?? .distantPast, $0.path) > ($1.modified ?? .distantPast, $1.path) }
+        }
+
+        customVisibleItems = filtered
+        let byVerdict = Dictionary(grouping: filtered, by: { $0.verdict ?? .review })
+        customMap = Verdict.allCases.map {
+            MapBlock(id: "custom-" + $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 48, useTotalSize: true)
+        }.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
     }
 
     private func updateSelected() {
         let chosen = selection
-        selected = Summary(count: chosen.count, freed: reclaimable(chosen))
+        if page == .customFolder {
+            selected = Summary(count: chosen.count, freed: chosen.reduce(0) { $0 + $1.freed })
+        } else if mode == .mac {
+            selected = Summary(count: chosen.count, freed: chosen.reduce(0) { $0 + $1.freed })
+        } else {
+            selected = Summary(count: chosen.count, freed: reclaimableDev(chosen))
+        }
     }
 
-    private func reclaimable(_ list: [Item]) -> Int64 {
-        guard let result else { return list.reduce(0) { $0 + $1.freed } }
-        return result.reclaimable(Set(list.map(\.id)))
+    private func reclaimableDev(_ list: [Item]) -> Int64 {
+        guard let devResult else { return list.reduce(0) { $0 + $1.freed } }
+        return devResult.reclaimable(Set(list.map(\.id)))
     }
 }
 
-/// 扫描线程往里放，主线程定时取走，界面不会被几千条事件淹没。
 private final class Inbox: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [Item] = []
