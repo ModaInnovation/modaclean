@@ -206,7 +206,7 @@ public final class Scanner: @unchecked Sendable {
         }
     }
 
-    private static func enclosingRepository(_ path: String) -> String? {
+    static func enclosingRepository(_ path: String) -> String? {
         var folder = (path as NSString).deletingLastPathComponent
         while folder.count > 1 {
             if Identity(folder + "/.git") != nil { return folder }

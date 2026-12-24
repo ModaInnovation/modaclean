@@ -126,6 +126,7 @@ struct MapTile: Identifiable {
     var verdict: Verdict
     var items: [Item]
     var bytes: Int64
+    var customTitle: String? = nil
 
     var item: Item? { items.count == 1 ? items[0] : nil }
 }
@@ -145,12 +146,15 @@ struct MapBlock: Identifiable {
         limit: Int,
         customTitle: String? = nil,
         customSymbol: String? = nil,
-        useTotalSize: Bool = false
+        useTotalSize: Bool = false,
+        tileTitle: ((Item) -> String)? = nil
     ) {
         let metric: (Item) -> Int64 = { useTotalSize ? $0.size : $0.freed }
         let sorted = items.filter { metric($0) > 0 }.sorted { (metric($0), $1.path) > (metric($1), $0.path) }
         let cut = sorted.count > limit + 1 ? limit : sorted.count
-        var tiles = sorted[..<cut].map { MapTile(id: $0.path, verdict: verdict, items: [$0], bytes: metric($0)) }
+        var tiles = sorted[..<cut].map {
+            MapTile(id: $0.path, verdict: $0.verdict ?? verdict, items: [$0], bytes: metric($0), customTitle: tileTitle?($0))
+        }
         let rest = Array(sorted[cut...])
         if !rest.isEmpty {
             tiles.append(MapTile(id: "rest-" + id, verdict: verdict, items: rest, bytes: rest.reduce(0) { $0 + metric($1) }))
@@ -284,6 +288,7 @@ final class CleanModel {
     var focused: String?
     var expanded: Set<Kind> = []
     var autoScanOnLaunch = false
+    var folderPickerTrigger = 0
     private(set) var includesProtected = false
     private(set) var disk = Disk()
     private(set) var progress: Progress?
@@ -362,6 +367,7 @@ final class CleanModel {
     @ObservationIgnored private var macJunkScanner: MacJunkScanner?
     @ObservationIgnored private var largeScanner: LargeFileScanner?
     @ObservationIgnored private var customScanner: CustomFolderScanner?
+    @ObservationIgnored private var customScanGeneration = 0
     @ObservationIgnored private let devInbox = Inbox()
     @ObservationIgnored private let macInbox = Inbox()
 
@@ -527,7 +533,14 @@ final class CleanModel {
             _ = inbox.take()
             devScanning = false
             devScanner = nil
-            guard let result else { return }
+            guard let result else {
+                if devResult == nil {
+                    devItems = [:]
+                    rebuildDev()
+                    updateSelected()
+                }
+                return
+            }
             let now = Date()
             show(result, date: now)
             let saved = ScanStore.Saved(date: now, includesProtected: includesProtected, result: result)
@@ -596,12 +609,17 @@ final class CleanModel {
         customError = nil
         customScanning = true
         customStats = ScanStats()
+        customScanGeneration += 1
+        let generation = customScanGeneration
         var scanOptions = options
         scanOptions.customRoots = paths
         let supportURL = support
         let scanner = CustomFolderScanner(roots: paths, options: scanOptions, support: supportURL) { [weak self] event in
             if case .progress(let stats) = event {
-                Task { @MainActor in self?.customStats = stats }
+                Task { @MainActor in
+                    guard let self, self.customScanGeneration == generation, self.customScanning else { return }
+                    self.customStats = stats
+                }
             }
         }
         customScanner = scanner
@@ -610,7 +628,7 @@ final class CleanModel {
             let result: Result<CustomFolderScanResult?, Error> = await Task.detached(priority: .userInitiated) {
                 Result { try scanner.run() }
             }.value
-            guard let self else { return }
+            guard let self, self.customScanGeneration == generation else { return }
             customScanning = false
             customScanner = nil
             switch result {
@@ -628,9 +646,16 @@ final class CleanModel {
         }
     }
 
+    func requestFolderPicker() {
+        folderPickerTrigger += 1
+    }
+
     func cancel() {
         if page == .customFolder {
+            customScanGeneration += 1
             customScanner?.cancel()
+            customScanning = false
+            customScanner = nil
             return
         }
         switch mode {
@@ -646,6 +671,7 @@ final class CleanModel {
         devScanner?.cancel()
         macJunkScanner?.cancel()
         largeScanner?.cancel()
+        customScanGeneration += 1
         customScanner?.cancel()
     }
 
@@ -744,6 +770,10 @@ final class CleanModel {
     // MARK: - Selection
 
     func isSelected(_ item: Item) -> Bool {
+        // Custom Folder items are never auto-selected (including nested safe artifacts/worktrees).
+        if page == .customFolder || item.kind == .folderItem {
+            return canSelect(item) && customIncluded.contains(item.path)
+        }
         if item.kind == .largeFile || item.kind == .trashItem {
             return includedSet(for: item).contains(item.path)
         }
@@ -769,7 +799,10 @@ final class CleanModel {
 
     func set(_ list: [Item], _ on: Bool) {
         for item in list {
-            if item.kind == .largeFile || item.kind == .trashItem || item.verdict == .review {
+            if page == .customFolder || item.kind == .folderItem {
+                guard canSelect(item) else { continue }
+                if on { customIncluded.insert(item.path) } else { customIncluded.remove(item.path) }
+            } else if item.kind == .largeFile || item.kind == .trashItem || item.verdict == .review {
                 if on {
                     insertIncluded(item)
                 } else {
@@ -872,12 +905,30 @@ final class CleanModel {
 
     var backupFolder: URL { support.appendingPathComponent("Rescued") }
 
+    enum CleanTargetScope { case devAI, mac, customFolder }
+
+    func willEraseDirectly(_ item: Item) -> Bool {
+        Cleaner.willEraseDirectly(item, support: support)
+    }
+
+    var isCleaningExternalVolume: Bool {
+        guard page == .customFolder, !customRoots.isEmpty else { return false }
+        let bootPath = NSHomeDirectory()
+        return customRoots.contains { !Cleaner.willEraseDirectly(Item(id: 0, path: $0, kind: .artifact, label: "x", reasons: [.regenerable]), support: support) && !($0 == bootPath || $0.hasPrefix(bootPath + "/")) }
+    }
+
     func clean() async {
         let chosen = selection
         guard !working, !chosen.isEmpty else { return }
-        let source: CleanSource? = page == .customFolder ? .customFolder : (mode == .devAI ? .devAI : nil)
-        let roots = page == .customFolder ? customRoots : []
-        await run(total: chosen.count, rescanAfterDev: page != .customFolder && mode == .devAI) { cleaner, notify in
+        let scope: CleanTargetScope = page == .customFolder ? .customFolder : (mode == .mac ? .mac : .devAI)
+        let source: CleanSource? = switch page {
+        case .customFolder: .customFolder
+        case .macJunk: .macJunk
+        case .largeFiles: .largeFiles
+        default: mode == .devAI ? .devAI : nil
+        }
+        let roots = scope == .customFolder ? customRoots : []
+        await run(total: chosen.count, scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
             cleaner.clean(chosen, source: source, customRoots: roots, onEvent: notify)
             return nil
         }
@@ -885,8 +936,9 @@ final class CleanModel {
 
     func rescue(_ item: Item) async {
         guard !working else { return }
-        let roots = page == .customFolder || item.kind == .folderItem ? customRoots : []
-        await run(total: 1, rescanAfterDev: page != .customFolder && mode == .devAI) { cleaner, notify in
+        let scope: CleanTargetScope = page == .customFolder || item.kind == .folderItem ? .customFolder : .devAI
+        let roots = scope == .customFolder ? customRoots : []
+        await run(total: 1, scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
             notify(.started(item))
             let outcome = cleaner.rescue(item, customRoots: roots) { stage in Task { @MainActor in self.progress?.stage = stage } }
             notify(.finished(item, outcome))
@@ -900,6 +952,7 @@ final class CleanModel {
 
     private func run(
         total: Int,
+        scope: CleanTargetScope,
         rescanAfterDev: Bool,
         _ body: @escaping @Sendable (Cleaner, @escaping @Sendable (CleanEvent) -> Void) -> CleanRecord?
     ) async {
@@ -933,24 +986,25 @@ final class CleanModel {
         result.after = .current()
         progress = nil
         report = result
-        forget(Set(result.done.map(\.path)))
+        forget(Set(result.done.map(\.path)), in: scope)
         history = History(support).load()
         if rescanAfterDev && !result.done.isEmpty {
             rescanDev()
         }
     }
 
-    private func forget(_ paths: Set<String>) {
+    private func forget(_ paths: Set<String>, in scope: CleanTargetScope) {
         guard !paths.isEmpty else { return }
-        if page == .customFolder, var custom = customResult {
+        switch scope {
+        case .customFolder:
+            guard var custom = customResult else { return }
             custom.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
             for key in custom.childrenByDirectory.keys {
                 custom.childrenByDirectory[key]?.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
             }
             showCustom(custom, date: customScannedAt ?? Date())
-            return
-        }
-        if mode == .mac, var mac = macResult {
+        case .mac:
+            guard var mac = macResult else { return }
             mac.junk.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
             mac.large.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
             let now = macScannedAt ?? Date()
@@ -958,13 +1012,13 @@ final class CleanModel {
             let saved = MacScanStore.Saved(date: now, includesProtected: includesProtected, result: mac)
             let targetStore = macStore
             Task.detached(priority: .utility) { targetStore.save(saved) }
-            return
+        case .devAI:
+            guard var dev = devResult else { return }
+            let gone = Set(dev.items.filter { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }.map(\.id))
+            dev.items.removeAll { gone.contains($0.id) }
+            dev.bundles.removeAll { !gone.isDisjoint(with: $0.items) }
+            show(dev, date: devScannedAt ?? Date())
         }
-        guard var dev = devResult else { return }
-        let gone = Set(dev.items.filter { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }.map(\.id))
-        dev.items.removeAll { gone.contains($0.id) }
-        dev.bundles.removeAll { !gone.isDisjoint(with: $0.items) }
-        show(dev, date: devScannedAt ?? Date())
     }
 
     func restore(_ record: CleanRecord) async -> String? {
@@ -1020,17 +1074,34 @@ final class CleanModel {
         }
     }
 
-    var selection: [Item] {
-        if page == .customFolder {
-            return customItemsByPath.values.filter { isSelected($0) }.sorted { $0.freed > $1.freed }
+    private static func hasAncestor(_ path: String, in folders: Set<String>) -> Bool {
+        var folder = (path as NSString).deletingLastPathComponent
+        while folder.count > 1 {
+            if folders.contains(folder) { return true }
+            folder = (folder as NSString).deletingLastPathComponent
         }
-        switch mode {
-        case .devAI:
-            return devItems.values.filter { isSelected($0) && !devCovered.contains($0.path) }.sorted { $0.freed > $1.freed }
-        case .mac:
-            let junkSelected = macJunkItems.values.filter { isSelected($0) }
-            let largeSelected = macLargeItems.filter { isSelected($0) }
-            return (junkSelected + largeSelected).sorted { $0.freed > $1.freed }
+        return false
+    }
+
+    var selection: [Item] {
+        switch page {
+        case .customFolder:
+            let selected = customItemsByPath.values.filter { isSelected($0) }
+            let paths = Set(selected.map(\.path))
+            return selected.filter { !Self.hasAncestor($0.path, in: paths) }.sorted { $0.freed > $1.freed }
+        case .macJunk:
+            return macJunkItems.values.filter { isSelected($0) }.sorted { $0.freed > $1.freed }
+        case .largeFiles:
+            return filteredLargeFiles.filter { isSelected($0) }.sorted { $0.size > $1.size }
+        default:
+            switch mode {
+            case .devAI:
+                return devItems.values.filter { isSelected($0) && !devCovered.contains($0.path) }.sorted { $0.freed > $1.freed }
+            case .mac:
+                let junkSelected = macJunkItems.values.filter { isSelected($0) }
+                let largeSelected = macLargeItems.filter { isSelected($0) }
+                return (junkSelected + largeSelected).sorted { $0.freed > $1.freed }
+            }
         }
     }
 
@@ -1079,7 +1150,7 @@ final class CleanModel {
     private func rebuildMac() {
         let junkList = Array(macJunkItems.values)
         macJunkSummary = Summary(count: junkList.count, freed: junkList.reduce(0) { $0 + $1.freed })
-        macLargeSummary = Summary(count: macLargeItems.count, freed: macLargeItems.reduce(0) { $0 + $1.freed })
+        macLargeSummary = Summary(count: macLargeItems.count, freed: macLargeItems.reduce(0) { $0 + $1.size })
 
         let text = macJunkQuery.trimmingCharacters(in: .whitespaces)
         let filtered = junkList.filter { text.isEmpty || $0.path.localizedCaseInsensitiveContains(text) || $0.label.localizedCaseInsensitiveContains(text) }
@@ -1093,14 +1164,9 @@ final class CleanModel {
         }
         if next != macJunkGroups { macJunkGroups = next }
 
-        let safeJunk = junkList.filter { $0.verdict == .safe }
-        let reviewJunk = junkList.filter { $0.verdict == .review }
-        let inUseJunk = junkList.filter { $0.verdict == .inUse }
         macOverview = [
-            MapBlock(id: "mac-safe", verdict: .safe, items: safeJunk, limit: 48, customSymbol: "sparkles"),
+            MapBlock(id: "mac-junk", verdict: .safe, items: junkList, limit: 64, customSymbol: "sparkles"),
             MapBlock(id: "mac-large", verdict: .review, items: macLargeItems, limit: 48, customSymbol: "doc.badge.clock", useTotalSize: true),
-            MapBlock(id: "mac-review", verdict: .review, items: reviewJunk, limit: 24, customSymbol: "eye.circle"),
-            MapBlock(id: "mac-inuse", verdict: .inUse, items: inUseJunk, limit: 24, customSymbol: "play.circle"),
         ].filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
     }
 
@@ -1136,6 +1202,7 @@ final class CleanModel {
 
         filteredLargeFiles = filtered
         macFilteredLargeSummary = Summary(count: filtered.count, freed: filtered.reduce(0) { $0 + $1.size })
+        updateSelected()
     }
 
     private func rebuildCustom() {
@@ -1194,7 +1261,7 @@ final class CleanModel {
         customVisibleItems = filtered
         let byVerdict = Dictionary(grouping: filtered, by: { $0.verdict ?? .review })
         customMap = Verdict.allCases.map {
-            MapBlock(id: "custom-" + $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 48, useTotalSize: true)
+            MapBlock(id: "custom-" + $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 48, useTotalSize: true, tileTitle: Wording.customTitle)
         }.filter { $0.bytes > 0 }.sorted { $0.bytes > $1.bytes }
     }
 
@@ -1202,8 +1269,8 @@ final class CleanModel {
         let chosen = selection
         if page == .customFolder {
             selected = Summary(count: chosen.count, freed: chosen.reduce(0) { $0 + $1.freed })
-        } else if mode == .mac {
-            selected = Summary(count: chosen.count, freed: chosen.reduce(0) { $0 + $1.freed })
+        } else if page == .largeFiles || mode == .mac {
+            selected = Summary(count: chosen.count, freed: chosen.reduce(0) { $0 + ($1.kind == .largeFile ? $1.size : $1.freed) })
         } else {
             selected = Summary(count: chosen.count, freed: reclaimableDev(chosen))
         }

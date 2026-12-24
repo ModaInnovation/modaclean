@@ -106,7 +106,13 @@ struct MainView: View {
                         }
                     }
                 }.keyboardShortcut("f")
-                Button("") { model.rescan() }.keyboardShortcut("r")
+                Button("") {
+                    if model.page == .customFolder && model.customResult == nil {
+                        model.requestFolderPicker()
+                    } else {
+                        model.rescan()
+                    }
+                }.keyboardShortcut("r")
             }
             .opacity(0)
             .accessibilityHidden(true)
@@ -356,18 +362,8 @@ private struct Sidebar: View {
             .padding(.top, ModaSettingsLayout.titleBarHeight)
             .padding(.bottom, 6)
 
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
-                ModaSegmentedPicker(
-                    tr("清理模式", "Cleaning mode"),
-                    selection: $model.mode,
-                    options: CleanMode.allCases,
-                    label: Wording.mode
-                )
-                .controlSize(.small)
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, 10)
+            ModeSwitcher(selection: $model.mode)
+                .padding(.bottom, 10)
 
             VStack(alignment: .leading, spacing: 2) {
                 if model.mode == .devAI {
@@ -518,8 +514,21 @@ private struct Sidebar: View {
                             .foregroundStyle(ModaTheme.textSecondary)
                             .lineLimit(1)
                     }
-                    Text(tr("\(Wording.count(model.stats.files)) 个文件 · \(Int(model.stats.seconds.rounded())) 秒", "\(Wording.count(model.stats.files)) files in \(Int(model.stats.seconds.rounded())) s"))
+                    Text(
+                        model.stats.seconds < 1
+                            ? tr("\(Wording.count(model.stats.files)) 个文件 · < 1 秒", "\(Wording.count(model.stats.files)) files in < 1 s")
+                            : tr("\(Wording.count(model.stats.files)) 个文件 · \(Int(model.stats.seconds.rounded())) 秒", "\(Wording.count(model.stats.files)) files in \(Int(model.stats.seconds.rounded())) s")
+                    )
                         .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(ModaTheme.textTertiary)
+                        .lineLimit(1)
+                } else if model.page == .customFolder {
+                    Text(tr("未选择目录", "No folder selected"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                        .lineLimit(1)
+                    Text(tr("拖入或点击右侧选择", "Drop or choose a folder"))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(ModaTheme.textTertiary)
                         .lineLimit(1)
                 } else {
@@ -536,6 +545,8 @@ private struct Sidebar: View {
             Spacer(minLength: 0)
             if model.scanning {
                 IconAction(title: tr("取消扫描", "Cancel scan"), symbol: "xmark.circle") { model.cancel() }
+            } else if model.page == .customFolder && model.customResult == nil {
+                IconAction(title: tr("选择目录…（⌘R）", "Choose Folder… (⌘R)"), symbol: "folder.badge.plus") { model.requestFolderPicker() }
             } else {
                 IconAction(
                     title: model.scannedAt == nil ? tr("开始扫描（⌘R）", "Start Scan (⌘R)") : tr("重新扫描（⌘R）", "Scan again (⌘R)"),
@@ -546,6 +557,67 @@ private struct Sidebar: View {
         .padding(.leading, 8)
         .padding(.trailing, 2)
         .frame(minHeight: 34)
+    }
+}
+
+/// Full-width equal-segment mode switcher matching ModaKit design tokens and sidebar row width.
+private struct ModeSwitcher: View {
+    @Binding var selection: CleanMode
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    @State private var hovered: CleanMode?
+
+    var body: some View {
+        let outerShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        let innerShape = RoundedRectangle(cornerRadius: ModaRadius.control - 2, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(CleanMode.allCases, id: \.self) { option in
+                let isSelected = option == selection
+                Button { selection = option } label: {
+                    Text(Wording.mode(option))
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .white : hovered == option ? ModaTheme.textPrimary : ModaTheme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
+                        .background {
+                            if isSelected {
+                                innerShape.fill(ModaTheme.accentFill)
+                            } else if hovered == option {
+                                innerShape.fill(ModaTheme.surfaceElevated.opacity(0.65))
+                            }
+                        }
+                        .contentShape(innerShape)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { inside in
+                    if inside { hovered = option } else if hovered == option { hovered = nil }
+                }
+            }
+        }
+        .padding(2)
+        .frame(maxWidth: .infinity)
+        .background(ModaTheme.surfaceWell, in: outerShape)
+        .overlay(outerShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+        .focusable(true, interactions: .activate)
+        .onKeyPress(.leftArrow) {
+            guard let idx = CleanMode.allCases.firstIndex(of: selection), idx > 0 else { return .ignored }
+            selection = CleanMode.allCases[idx - 1]
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard let idx = CleanMode.allCases.firstIndex(of: selection), idx + 1 < CleanMode.allCases.count else { return .ignored }
+            selection = CleanMode.allCases[idx + 1]
+            return .handled
+        }
+        .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: selection)
+        .accessibilityRepresentation {
+            Picker(tr("清理模式", "Cleaning mode"), selection: $selection) {
+                ForEach(CleanMode.allCases, id: \.self) { Text(Wording.mode($0)).tag($0) }
+            }
+            .pickerStyle(.radioGroup)
+        }
     }
 }
 
@@ -649,14 +721,15 @@ struct GroupHeader: View {
 
     var body: some View {
         let list = group.main + group.small
-        let chosen = list.reduce(0) { $0 + (model.isSelected($1) ? 1 : 0) }
+        let selectable = list.filter(model.canSelect)
+        let chosen = selectable.reduce(0) { $0 + (model.isSelected($1) ? 1 : 0) }
         HStack(spacing: 8) {
-            if let first = list.first, model.canSelect(first) {
+            if !selectable.isEmpty {
                 CheckMark(
-                    state: chosen == 0 ? .off : chosen == list.count ? .on : .mixed,
+                    state: chosen == 0 ? .off : chosen == selectable.count ? .on : .mixed,
                     label: tr("选中全部\(Wording.kind(group.kind))", "Select all \(Wording.kind(group.kind).lowercased())")
                 ) {
-                    model.set(list, chosen != list.count)
+                    model.set(selectable, chosen != selectable.count)
                 }
             }
             Text(Wording.kind(group.kind)).font(.system(size: 12, weight: .semibold))
@@ -678,6 +751,7 @@ struct ItemRow: View, Equatable {
     let focused: Bool
     var showQuickLook: Bool = false
     var useTotalSize: Bool = false
+    var titleOverride: String? = nil
     let toggle: () -> Void
     let focus: () -> Void
     var onDoubleClick: (() -> Void)? = nil
@@ -688,14 +762,16 @@ struct ItemRow: View, Equatable {
         a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.size == b.item.size
             && a.item.reasons == b.item.reasons && a.selected == b.selected && a.selectable == b.selectable
             && a.focused == b.focused && a.useTotalSize == b.useTotalSize && a.showQuickLook == b.showQuickLook
+            && a.titleOverride == b.titleOverride
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         let bytes = useTotalSize ? item.size : item.freed
+        let displayTitle = titleOverride ?? Wording.title(item)
         HStack(spacing: 8) {
             if selectable {
-                CheckMark(state: selected ? .on : .off, label: Wording.title(item), action: toggle)
+                CheckMark(state: selected ? .on : .off, label: displayTitle, action: toggle)
             } else {
                 Image(systemName: item.verdict == .inUse ? "play.circle" : "lock")
                     .font(.system(size: 12))
@@ -705,7 +781,7 @@ struct ItemRow: View, Equatable {
             }
             SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 28).padding(.leading, 2)
             VStack(alignment: .leading, spacing: 1) {
-                Text(Wording.title(item)).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Text(displayTitle).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Text(Wording.subtitle(item))
                     .font(.system(size: 11.5))
                     .foregroundStyle(item.isPermanentTrashDelete ? ModaTheme.danger : ModaTheme.quiet)

@@ -10,6 +10,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
     private static let maxChildrenPerDir = 200
 
     private final class DirNode {
+        let id: Int
+        let parentID: Int?
         let path: String
         let parentPath: String?
         let isRoot: Bool
@@ -26,8 +28,11 @@ public final class CustomFolderScanner: @unchecked Sendable {
         var unreadable: Int = 0
         var childDirs: [DirNode] = []
         var directFiles: [Item] = []
+        var builtItem: Item?
 
         init(
+            id: Int,
+            parentID: Int?,
             path: String,
             parentPath: String?,
             isRoot: Bool = false,
@@ -38,6 +43,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
             repoStyle: Repository.Style? = nil,
             isLinkedWorktree: Bool = false
         ) {
+            self.id = id
+            self.parentID = parentID
             self.path = path
             self.parentPath = parentPath
             self.isRoot = isRoot
@@ -79,7 +86,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
     public static func validateRoot(_ rawPath: String, home: String, support: String) throws -> String {
         guard Identity(rawPath) != nil else { throw CustomFolderError.notFound(rawPath) }
         let canonical = Scanner.canonical(rawPath)
-        guard !canonical.isEmpty else { throw CustomFolderError.notFound(rawPath) }
+        guard !canonical.isEmpty else { throw CustomFolderError.notFound(canonical) }
         if SafetyPolicy.isForbiddenCustomFolder(canonical, home: home, support: support) {
             throw CustomFolderError.systemProtected(canonical)
         }
@@ -108,17 +115,20 @@ public final class CustomFolderScanner: @unchecked Sendable {
         var allItems: [Item] = []
         var childrenByDirectory: [String: [Item]] = [:]
         var specialItemsByPath: [String: Item] = [:]
-        var dirItemsByPath: [String: Item] = [:]
+        var repoCache: [String: Repository] = [:]
 
         for rootPath in validatedRoots {
             if isCancelled { return nil }
             guard let rootDevice = Identity(rootPath)?.device else { continue }
+            let enclosingRepo = Scanner.enclosingRepository(rootPath)
             guard let rootNode = scanDirectory(
                 path: rootPath,
                 parentPath: nil,
+                parentID: nil,
                 isRoot: true,
+                home: home,
                 rootDevice: rootDevice,
-                enclosingRepo: nil,
+                enclosingRepo: enclosingRepo,
                 isArtifact: false,
                 artifactLabel: nil,
                 reader: reader
@@ -129,17 +139,17 @@ public final class CustomFolderScanner: @unchecked Sendable {
             buildItems(
                 from: rootNode,
                 activity: activity,
+                repoCache: &repoCache,
                 childrenByDirectory: &childrenByDirectory,
-                specialItemsByPath: &specialItemsByPath,
-                dirItemsByPath: &dirItemsByPath
+                specialItemsByPath: &specialItemsByPath
             )
+            if isCancelled { return nil }
             if let rootChildren = childrenByDirectory[rootPath] {
                 allItems.append(contentsOf: rootChildren)
             }
         }
         guard !isCancelled else { return nil }
 
-        // Ensure all detected Git repos, worktrees, and dev artifacts are included in `items` (deduplicated by path).
         var itemPaths = Set(allItems.map(\.path))
         for (path, special) in specialItemsByPath.sorted(by: { $0.value.size > $1.value.size }) {
             if itemPaths.insert(path).inserted {
@@ -179,7 +189,9 @@ public final class CustomFolderScanner: @unchecked Sendable {
     private func scanDirectory(
         path: String,
         parentPath: String?,
+        parentID: Int?,
         isRoot: Bool,
+        home: String,
         rootDevice: dev_t,
         enclosingRepo: String?,
         isArtifact: Bool,
@@ -192,6 +204,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
         let dirName = (path as NSString).lastPathComponent
         let isPackage = !isRoot && SafetyPolicy.isPackageName(dirName)
+        let nodeID = allocID()
         stats.directories += 1
         if stats.directories % 256 == 0 {
             onEvent(.progress(snapshot()))
@@ -203,7 +216,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
             stats.files += measured.files
             stats.directories += max(0, measured.directories - 1)
             stats.unreadable += measured.unreadable
-            let node = DirNode(path: path, parentPath: parentPath, isPackage: true)
+            let node = DirNode(id: nodeID, parentID: parentID, path: path, parentPath: parentPath, isPackage: true, repositoryRoot: enclosingRepo)
             node.size = measured.size
             node.freed = measured.freed
             node.files = measured.files
@@ -263,6 +276,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
                                 path: filePath,
                                 kind: isLarge ? .largeFile : .folderItem,
                                 label: name,
+                                parent: isRoot ? nil : nodeID,
                                 freed: fileFreed,
                                 size: entry.allocated,
                                 files: 1,
@@ -304,6 +318,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
 
         let node = DirNode(
+            id: nodeID,
+            parentID: parentID,
             path: path,
             parentPath: parentPath,
             isRoot: isRoot,
@@ -320,15 +336,18 @@ public final class CustomFolderScanner: @unchecked Sendable {
         if !complete { node.unreadable += 1 }
         node.directFiles = directFileItems
 
+        let childParentID: Int? = isRoot ? nil : nodeID
         for (name, _) in subdirs {
             if isCancelled { return nil }
             let childPath = path + "/" + name
-            // Never cross nested mount points or follow symlinks.
+            // Never cross nested mount points, follow symlinks, or enter hard-denied paths.
             guard let childID = Identity(childPath), !childID.isSymlink, childID.isDirectory, childID.device == rootDevice else {
                 continue
             }
+            if SafetyPolicy.isDeniedPath(childPath, home: home, support: support) {
+                continue
+            }
             if name == ".git" || isArtifact || isBare {
-                // Measure .git internals, artifact contents, and bare repo contents as opaque size-only.
                 let measured = MacJunkScanner.measureTree(childPath, rootDevice: rootDevice, reader: reader) { isCancelled }
                 node.size += measured.size
                 node.freed += measured.freed
@@ -345,7 +364,9 @@ public final class CustomFolderScanner: @unchecked Sendable {
             if let child = scanDirectory(
                 path: childPath,
                 parentPath: path,
+                parentID: childParentID,
                 isRoot: false,
+                home: home,
                 rootDevice: rootDevice,
                 enclosingRepo: activeRepo,
                 isArtifact: childIsArtifact,
@@ -372,35 +393,40 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
     }
 
-    // MARK: - Item Construction
+    // MARK: - Bottom-Up Item Construction
 
     private func buildItems(
         from node: DirNode,
         activity: Activity,
+        repoCache: inout [String: Repository],
         childrenByDirectory: inout [String: [Item]],
-        specialItemsByPath: inout [String: Item],
-        dirItemsByPath: inout [String: Item]
+        specialItemsByPath: inout [String: Item]
     ) {
+        if isCancelled { return }
         var directChildren: [Item] = node.directFiles
 
         for child in node.childDirs {
-            let item = makeItem(for: child, activity: activity)
-            dirItemsByPath[child.path] = item
-            if child.isArtifact || child.repoStyle != nil {
-                specialItemsByPath[child.path] = item
-                onEvent(.item(item))
-            }
-            if child.size > 0 || child.isArtifact || child.repoStyle != nil || child.unreadable > 0 {
-                directChildren.append(item)
-            }
+            if isCancelled { return }
             if !child.isPackage && !child.isArtifact {
                 buildItems(
                     from: child,
                     activity: activity,
+                    repoCache: &repoCache,
                     childrenByDirectory: &childrenByDirectory,
-                    specialItemsByPath: &specialItemsByPath,
-                    dirItemsByPath: &dirItemsByPath
+                    specialItemsByPath: &specialItemsByPath
                 )
+            }
+            if isCancelled { return }
+            let item = makeItem(for: child, activity: activity, repoCache: &repoCache)
+            child.builtItem = item
+            if child.isArtifact || child.repoStyle != nil || !item.repositories.isEmpty {
+                specialItemsByPath[child.path] = item
+                if child.isArtifact || child.repoStyle != nil {
+                    onEvent(.item(item))
+                }
+            }
+            if child.size > 0 || child.isArtifact || child.repoStyle != nil || child.unreadable > 0 || !item.repositories.isEmpty {
+                directChildren.append(item)
             }
         }
 
@@ -412,10 +438,27 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 kept.append(child)
             }
         }
-        childrenByDirectory[node.path] = kept
+        // Only populate childrenByDirectory for roots and non-empty subdirectories so empty folders never show a drill-down chevron.
+        if node.isRoot || !kept.isEmpty {
+            childrenByDirectory[node.path] = kept
+        }
     }
 
-    private func makeItem(for node: DirNode, activity: Activity) -> Item {
+    private func inspectCached(_ repoPath: String, style: Repository.Style, cache: inout [String: Repository]) -> Repository {
+        if let existing = cache[repoPath] { return existing }
+        let inspected: Repository
+        if let git = GitInspector.shared {
+            inspected = git.inspect(repoPath, style)
+        } else {
+            var failed = Repository(path: repoPath)
+            failed.failed = true
+            inspected = failed
+        }
+        cache[repoPath] = inspected
+        return inspected
+    }
+
+    private func makeItem(for node: DirNode, activity: Activity, repoCache: inout [String: Repository]) -> Item {
         let idInfo = Identity(node.path)
         let name = (node.path as NSString).lastPathComponent
         let modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : idInfo?.modified
@@ -438,10 +481,11 @@ public final class CustomFolderScanner: @unchecked Sendable {
             let reasons = Judge.reasons(facts)
             let verdict = Judge.verdict(reasons)
             return Item(
-                id: allocID(),
+                id: node.id,
                 path: node.path,
                 kind: .artifact,
                 label: node.artifactLabel ?? name,
+                parent: node.parentID,
                 freed: node.freed,
                 size: node.size,
                 files: node.files,
@@ -453,13 +497,42 @@ public final class CustomFolderScanner: @unchecked Sendable {
             )
         }
 
-        if let repoStyle = node.repoStyle {
-            var repo: Repository
-            if let git = GitInspector.shared {
-                repo = git.inspect(node.path, repoStyle)
+        // Gather descendant repositories and severe child reasons (propagated up bottom-up).
+        var descendantRepos: [Repository] = []
+        var seenRepoPaths: Set<String> = []
+        var propagatedReasons: [Reason] = []
+        for child in node.childDirs {
+            guard let built = child.builtItem else { continue }
+            for repo in built.repositories where seenRepoPaths.insert(repo.path).inserted {
+                descendantRepos.append(repo)
+            }
+            if built.kind == .artifact {
+                propagatedReasons.append(contentsOf: built.reasons.filter(\.mattersOutside))
             } else {
-                repo = Repository(path: node.path)
-                repo.failed = true
+                for reason in built.reasons {
+                    switch reason.verdict {
+                    case .inUse, .keep:
+                        propagatedReasons.append(reason)
+                    case .review:
+                        switch reason {
+                        case .unreadable, .locked, .ignoredFiles:
+                            propagatedReasons.append(reason)
+                        default:
+                            break
+                        }
+                    case .safe:
+                        break
+                    }
+                }
+            }
+        }
+
+        if let repoStyle = node.repoStyle {
+            let repo = inspectCached(node.path, style: repoStyle, cache: &repoCache)
+            var allRepos = [repo]
+            var localSeen = Set([repo.path])
+            for desc in descendantRepos where localSeen.insert(desc.path).inserted {
+                allRepos.append(desc)
             }
 
             if repoStyle == .linked {
@@ -468,20 +541,21 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 facts.unreadable = node.unreadable
                 facts.usedBy = activity.user(of: node.path)
                 if let modified { facts.age = -modified.timeIntervalSinceNow }
-                let reasons = Judge.reasons(facts)
+                let reasons = Judge.merge(Judge.reasons(facts) + propagatedReasons)
                 let verdict = Judge.verdict(reasons)
                 return Item(
-                    id: allocID(),
+                    id: node.id,
                     path: node.path,
                     kind: .worktree,
                     label: name,
+                    parent: node.parentID,
                     freed: node.freed,
                     size: node.size,
                     files: node.files,
                     inode: idInfo?.inode ?? 0,
                     device: idInfo.map { Int32($0.device) },
                     modified: modified,
-                    repositories: [repo],
+                    repositories: allRepos,
                     verdict: verdict,
                     reasons: reasons
                 )
@@ -491,51 +565,101 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 facts.unreadable = node.unreadable
                 facts.usedBy = activity.user(of: node.path)
                 if let modified { facts.age = -modified.timeIntervalSinceNow }
-                let gitReasons = Judge.reasons(facts)
-                let gitVerdict = Judge.verdict(gitReasons)
-                // Standalone repos in Custom Folder with unsaved work get `.keep` so Rescue-before-Clean is offered;
-                // clean repos are `.review` (never auto-selected).
+                let combined = Judge.merge(Judge.reasons(facts) + propagatedReasons)
+                let combinedVerdict = Judge.verdict(combined)
                 let finalVerdict: Verdict
                 let finalReasons: [Reason]
-                if gitVerdict == .inUse || gitVerdict == .keep {
-                    finalVerdict = gitVerdict
-                    finalReasons = gitReasons
+                if combinedVerdict == .inUse || combinedVerdict == .keep {
+                    finalVerdict = combinedVerdict
+                    finalReasons = combined
                 } else {
                     finalVerdict = .review
-                    finalReasons = Judge.merge(gitReasons + [.customFolderEntry])
+                    finalReasons = Judge.merge(combined + [.customFolderEntry])
                 }
                 return Item(
-                    id: allocID(),
+                    id: node.id,
                     path: node.path,
                     kind: .folderItem,
                     label: name,
+                    parent: node.parentID,
                     freed: node.freed,
                     size: node.size,
                     files: node.files,
                     inode: idInfo?.inode ?? 0,
                     device: idInfo.map { Int32($0.device) },
                     modified: modified,
-                    repositories: [repo],
+                    repositories: allRepos,
                     verdict: finalVerdict,
                     reasons: finalReasons
                 )
             }
         }
 
-        // Plain subdirectory or package bundle.
+        // Plain subdirectory or package bundle: propagate descendant Git state and check enclosing parent repo.
+        var reasons: [Reason] = propagatedReasons
+        if let proc = activity.user(of: node.path) {
+            reasons.append(.usedBy(proc))
+        }
+        if node.unreadable > 0 {
+            reasons.append(.unreadable(node.unreadable))
+        }
+        if let enclosing = node.repositoryRoot, enclosing != node.path {
+            if let git = GitInspector.shared {
+                let subtree = git.inspectSubtree(node.path, in: enclosing)
+                if subtree.failed {
+                    reasons.append(.unchecked)
+                } else {
+                    if subtree.modified > 0 { reasons.append(.uncommitted(subtree.modified)) }
+                    if subtree.untracked > 0 { reasons.append(.untracked(subtree.untracked)) }
+                    if subtree.tracked {
+                        let parentRepo = inspectCached(enclosing, style: Scanner.isLinkedWorktree(enclosing) ? .linked : .standalone, cache: &repoCache)
+                        if parentRepo.failed { reasons.append(.unchecked) }
+                        if parentRepo.missingOrigin != nil, let missing = parentRepo.missingOrigin {
+                            reasons.append(.originMissing(missing))
+                        } else if parentRepo.remote == nil && !parentRepo.linked {
+                            reasons.append(.noRemote)
+                        }
+                        if parentRepo.stashes > 0 { reasons.append(.stashes(parentRepo.stashes)) }
+                        if parentRepo.hidden > 0 { reasons.append(.hiddenChanges(parentRepo.hidden)) }
+                        if parentRepo.localCommits > 0 && !parentRepo.merged {
+                            reasons.append(.localCommits(parentRepo.localCommits))
+                        }
+                    }
+                }
+            } else {
+                reasons.append(.unchecked)
+            }
+        }
+
+        let merged = Judge.merge(reasons)
+        let verdict: Verdict
+        let finalReasons: [Reason]
+        if merged.contains(where: { $0.verdict == .inUse }) {
+            verdict = .inUse
+            finalReasons = merged
+        } else if merged.contains(where: { $0.verdict == .keep }) {
+            verdict = .keep
+            finalReasons = merged
+        } else {
+            verdict = .review
+            finalReasons = Judge.merge(merged + [.customFolderEntry])
+        }
+
         return Item(
-            id: allocID(),
+            id: node.id,
             path: node.path,
             kind: .folderItem,
             label: name,
+            parent: node.parentID,
             freed: node.freed,
             size: node.size,
             files: node.files,
             inode: idInfo?.inode ?? 0,
             device: idInfo.map { Int32($0.device) },
             modified: modified,
-            verdict: .review,
-            reasons: [.customFolderEntry]
+            repositories: descendantRepos,
+            verdict: verdict,
+            reasons: finalReasons
         )
     }
 }

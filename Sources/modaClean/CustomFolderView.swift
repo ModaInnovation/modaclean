@@ -36,7 +36,9 @@ struct CustomFolderView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
+        .onAppear { focus = .list }
         .onChange(of: searchTrigger) { focus = .search }
+        .onChange(of: model.folderPickerTrigger) { pickFolders() }
     }
 
     // MARK: - Idle Drop Zone & Recent Folders
@@ -186,14 +188,14 @@ struct CustomFolderView: View {
             SymbolTile(symbol: "folder.badge.plus", color: ModaTheme.accentText, size: ModaSettingsLayout.headingHeight)
             VStack(alignment: .leading, spacing: 2) {
                 Text(titleText).font(ModaTypography.pageTitle).lineLimit(1).accessibilityAddTraits(.isHeader)
-                Text(tr("含未保存改动可保全，其余移至废纸篓。", "Unsaved repos offer Rescue; others go to Trash."))
+                Text(tr("含未保存改动可保全，其余清理前会再确认", "Unsaved repos offer Rescue; other items stay safe"))
                     .font(ModaTypography.caption)
                     .foregroundStyle(ModaTheme.quiet)
+                    .lineLimit(1)
             }
             Spacer(minLength: 8)
             Button(tr("选择目录…", "Choose Folder…")) { pickFolders() }
                 .buttonStyle(ActionStyle(size: .small))
-            IconAction(title: tr("重新扫描", "Rescan"), symbol: "arrow.clockwise") { model.rescan() }
             SearchField(text: $model.customQuery, width: 152, onExit: { focus = .list })
                 .focused($focus, equals: .search)
         }
@@ -204,7 +206,7 @@ struct CustomFolderView: View {
 
     private var breadcrumbsAndFilters: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !model.customBreadcrumbs.isEmpty {
+            if model.customBreadcrumbs.count > 1 || model.customRoots.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 4) {
                         if model.customRoots.count > 1 {
@@ -257,7 +259,7 @@ struct CustomFolderView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(items, id: \.path) { item in
-                        let canDrill = model.customResult?.childrenByDirectory[item.path] != nil
+                        let canDrill = !(model.customResult?.childrenByDirectory[item.path]?.isEmpty ?? true)
                         ItemRow(
                             item: item,
                             share: Double(item.size) / Double(maxSize),
@@ -266,6 +268,7 @@ struct CustomFolderView: View {
                             focused: model.focused == item.path,
                             showQuickLook: item.kind == .largeFile,
                             useTotalSize: true,
+                            titleOverride: Wording.customTitle(item),
                             toggle: { model.toggle(item) },
                             focus: { model.focused = item.path; focus = .list },
                             onDoubleClick: canDrill ? { model.enterCustomFolder(item.path) } : nil,

@@ -74,8 +74,23 @@ extension Cleaner {
         result.items.filter { $0.path == path || $0.kind == .artifact && $0.verdict != .safe }.sorted { $0.path < $1.path }
     }
 
+    /// Forces restore unpacking into a sibling staging folder on the destination volume (for testing).
+    var forceSiblingStageForRestore: Bool {
+        get { siblingStageOverride }
+        set { siblingStageOverride = newValue }
+    }
+
     func unpack(_ archive: String, to path: String) throws {
-        let work = support.appendingPathComponent("Working/" + UUID().uuidString)
+        let destinationParent = (path as NSString).deletingLastPathComponent
+        let destDevice = Identity(destinationParent)?.device
+        let supportDevice = Identity(support.path)?.device ?? Identity(support.deletingLastPathComponent().path)?.device
+        let useSiblingStage = forceSiblingStageForRestore || (destDevice != nil && supportDevice != nil && destDevice != supportDevice)
+        let work: URL
+        if useSiblingStage {
+            work = URL(fileURLWithPath: destinationParent).appendingPathComponent(".modaclean-restore-" + UUID().uuidString)
+        } else {
+            work = support.appendingPathComponent("Working/" + UUID().uuidString)
+        }
         defer { try? FileManager.default.removeItem(at: work) }
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let copy = work.appendingPathComponent("copy").path

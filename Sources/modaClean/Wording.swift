@@ -124,6 +124,12 @@ enum Wording {
 
     static func title(_ item: Item) -> String { title(item.kind, item.path, item.label) }
     static func title(_ record: CleanRecord) -> String { title(record.kind, record.path, record.label) }
+    static func customTitle(_ item: Item) -> String {
+        if item.kind == .artifact {
+            return "\(title(item))/\(item.label)"
+        }
+        return title(item)
+    }
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
@@ -389,17 +395,15 @@ enum Wording {
 extension MapBlock {
     var displayTitle: String {
         switch id {
-        case "mac-safe": tr("系统垃圾（可清理）", "System Junk (Safe)")
+        case "mac-junk": tr("系统垃圾", "System Junk")
         case "mac-large": tr("大文件", "Large & Old")
-        case "mac-review": tr("需确认", "Needs a look")
-        case "mac-inuse": tr("正在使用", "In use")
         default: customTitle ?? verdict.title
         }
     }
 }
 
 extension MapTile {
-    var title: String { item.map(Wording.title) ?? tr("其余 \(items.count) 项", "\(items.count) more") }
+    var title: String { customTitle ?? item.map(Wording.title) ?? tr("其余 \(items.count) 项", "\(items.count) more") }
     var symbol: String { item.map(Wording.symbol) ?? "square.stack.3d.up" }
 }
 

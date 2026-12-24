@@ -34,93 +34,23 @@ public enum SafetyPolicy {
         "Library/Application Support/modaClean",
     ]
 
-    /// Exact cache folder names inside `~/Library/Caches` that must never be touched (stored lowercase).
+    /// Narrow allowlist of Apple caches routed exclusively via `.browserCache` after readability checks.
+    public static let allowedAppleCaches: Set<String> = [
+        "com.apple.safari",
+    ]
+
+    /// Non-`com.apple.*` cache folder names inside `~/Library/Caches` that must never be touched (stored lowercase).
     public static let deniedCacheExact: Set<String> = [
-        "com.apple.bird",
-        "com.apple.cloudd",
-        "com.apple.nsurlsessiond",
         "cloudkit",
         "geoservices",
         "passkit",
-        "com.apple.accountsd",
-        "com.apple.akd",
-        "com.apple.apsd",
-        "com.apple.assistantd",
-        "com.apple.containermanagerd",
-        "com.apple.finder",
-        "com.apple.helpd",
-        "com.apple.homed",
-        "com.apple.photolibraryd",
-        "com.apple.protectedcloudstorage",
-        "com.apple.safari.safebrowsing",
-        "com.apple.spotlight",
-        "com.apple.syncdefaultsd",
         "familycircle",
         "com.modainnovation.modaclean",
         "modaclean",
     ]
 
-    /// Cache folder name prefixes inside `~/Library/Caches` that must never be touched (stored lowercase).
+    /// Non-`com.apple.*` cache folder name prefixes inside `~/Library/Caches` that must never be touched (stored lowercase).
     public static let deniedCachePrefixes: [String] = [
-        "com.apple.launchservices",
-        "com.apple.cloudkit",
-        "com.apple.geoservices",
-        "com.apple.passkit",
-        "com.apple.iconservices",
-        "com.apple.homekit",
-        "com.apple.icloud",
-        "com.apple.security",
-        "com.apple.tcc",
-        "com.apple.biome",
-        "com.apple.metadata",
-        "com.apple.proactive",
-        "com.apple.siri",
-        "com.apple.triald",
-        "com.apple.addressbook",
-        "com.apple.calendar",
-        "com.apple.mail",
-        "com.apple.messages",
-        "com.apple.mobilesms",
-        "com.apple.notes",
-        "com.apple.ams",
-        "com.apple.applemediaservices",
-        "com.apple.amplibrary",
-        "com.apple.ap.",
-        "com.apple.appleaccount",
-        "com.apple.appstore",
-        "com.apple.askpermission",
-        "com.apple.assistant_",
-        "com.apple.authenticationservices",
-        "com.apple.betaenrollment",
-        "com.apple.cache_delete",
-        "com.apple.cloudtelemetry",
-        "com.apple.commerce",
-        "com.apple.ctcategories",
-        "com.apple.devicecheck",
-        "com.apple.dictionaryservices",
-        "com.apple.duetexpert",
-        "com.apple.e5rt",
-        "com.apple.family",
-        "com.apple.featureaccess",
-        "com.apple.feedbacklogger",
-        "com.apple.fileprovider",
-        "com.apple.findmy",
-        "com.apple.frauddefense",
-        "com.apple.gamed",
-        "com.apple.geoanalytics",
-        "com.apple.itunes",
-        "com.apple.managedappdistribution",
-        "com.apple.nbagent",
-        "com.apple.newdeviceoutreach",
-        "com.apple.parsecd",
-        "com.apple.setupassistant",
-        "com.apple.softwareupdate",
-        "com.apple.storekit",
-        "com.apple.systemprofiler",
-        "com.apple.tipsd",
-        "com.apple.videoconference",
-        "com.apple.visualintelligence",
-        "com.apple.xprotect",
         "com.modainnovation.modaclean",
     ]
 
@@ -176,6 +106,9 @@ public enum SafetyPolicy {
 
     public static func isDeniedCacheName(_ name: String) -> Bool {
         let lower = name.lowercased()
+        if lower.hasPrefix("com.apple.") {
+            return !allowedAppleCaches.contains(lower)
+        }
         if deniedCacheExact.contains(lower) { return true }
         return deniedCachePrefixes.contains { lower.hasPrefix($0) }
     }
@@ -191,7 +124,7 @@ public enum SafetyPolicy {
         let cleanHome = Scanner.canonical(home)
         let cleanSupport = Scanner.canonical(support)
 
-        if canonicalPath == "/" { return true }
+        if canonicalPath == "/" || canonicalPath == "/Users" || canonicalPath == "/private/var" { return true }
         if canonicalPath == cleanSupport || isInsideRoot(canonicalPath, root: cleanSupport) {
             return true
         }
@@ -229,7 +162,7 @@ public enum SafetyPolicy {
     public static func isForbiddenCustomFolder(_ canonicalPath: String, home: String, support: String) -> Bool {
         let cleanHome = Scanner.canonical(home)
         let cleanSupport = Scanner.canonical(support)
-        if canonicalPath.isEmpty || canonicalPath == "/" { return true }
+        if canonicalPath.isEmpty || canonicalPath == "/" || canonicalPath == "/Users" || canonicalPath == cleanHome || canonicalPath == "/private/var" { return true }
         for root in forbiddenSystemRoots where root != "/" {
             if canonicalPath == root { return true }
             if root != "/Volumes", isInsideRoot(canonicalPath, root: root) {

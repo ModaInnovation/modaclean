@@ -234,4 +234,104 @@ final class MacJunkTests: Fixture {
         try writeDated("home/Library/Caches/com.example.swap/data", payload)
         XCTAssertEqual(cleaner().clean([cache]), [.skipped(.changed)])
     }
+
+    func testAppleCachesDefaultDenyAndAppCacheContainerGuards() throws {
+        let payload = Data(repeating: 0x66, count: 8_000)
+        for name in [
+            "com.apple.Software-Update-Settings.extension",
+            "com.apple.python",
+            "com.apple.Safari.SafeBrowsing",
+            "com.apple.UnknownFutureDaemon",
+        ] {
+            try writeDated("home/Library/Caches/\(name)/data", payload)
+        }
+        try writeDated("home/Library/Caches/Firefox/Profiles/abc/cache2/data", payload)
+        try writeDated("home/Library/Caches/Google/Chrome/data", payload)
+        try writeDated("home/Library/Caches/BraveSoftware/Brave-Browser/data", payload)
+        try writeDated("home/Library/Caches/com.apple.Safari/Cache.db", payload)
+
+        let (result, _) = try scanJunk()
+        XCTAssertFalse(result.items.contains { $0.kind == .appCache && $0.label.lowercased().hasPrefix("com.apple.") })
+        XCTAssertTrue(SafetyPolicy.isDeniedCacheName("com.apple.UnknownFutureDaemon"))
+        XCTAssertFalse(SafetyPolicy.isDeniedCacheName("com.apple.Safari"))
+
+        let c = cleaner()
+        for forgedPath in [
+            "home/Library/Caches/Firefox",
+            "home/Library/Caches/Firefox/Profiles/abc/cache2",
+            "home/Library/Caches/Google",
+            "home/Library/Caches/BraveSoftware",
+            "home/Library/Caches/com.apple.Safari",
+            "home/Library/Caches/com.apple.UnknownFutureDaemon",
+        ] {
+            let full = url(forgedPath).path
+            var forged = Item(id: 0, path: full, kind: .appCache, label: "x")
+            forged.verdict = .safe
+            forged.reasons = [.appCache]
+            forged.inode = Identity(full)?.inode ?? 0
+            XCTAssertEqual(c.clean([forged]), [.skipped(.notAllowed)], forgedPath)
+        }
+    }
+
+    func testActivityMatchingAvoidsShortTokenFalsePositivesAndProtectsLogDirs() throws {
+        let payload = Data(repeating: 0x77, count: 8_000)
+        try writeDated("home/Library/Caches/com/data", payload)
+        try writeDated("home/Library/Caches/com.example.tool.helper/data", payload)
+        try writeDated("home/Library/Caches/com.example.tool-cache/data", payload)
+        try writeDated("home/Library/Logs/ExampleTool/app.log", payload, daysAgo: 2)
+
+        let running = [
+            RunningAppInfo(name: "ExampleTool", bundleIdentifier: "com.example.tool", executableName: "ExampleTool"),
+        ]
+        let (result, _) = try scanJunk(runningApps: running)
+        XCTAssertEqual(result.items.first { $0.label == "com" }?.verdict, .safe, "Single token 'com' must not match 'com.example.tool'")
+        XCTAssertEqual(result.items.first { $0.label == "com.example.tool.helper" }?.verdict, .inUse)
+        XCTAssertEqual(result.items.first { $0.label == "com.example.tool-cache" }?.verdict, .inUse)
+        XCTAssertEqual(result.items.first { $0.kind == .appLog && $0.label == "ExampleTool" }?.verdict, .inUse)
+
+        // Pre-clean re-verification blocks log dir when app starts afterward.
+        let (idleResult, _) = try scanJunk(runningApps: [])
+        let logDir = try XCTUnwrap(idleResult.items.first { $0.kind == .appLog && $0.label == "ExampleTool" })
+        var opts = options
+        opts.runningAppsOverride = running
+        XCTAssertEqual(Cleaner(options: opts, support: support).clean([logDir]), [.skipped(.usedBy("ExampleTool"))])
+    }
+
+    func testUnreadableTrashSetsFlagAndSafeCacheGainingUnreadableSubdirIsSkipped() throws {
+        let trashDir = url("home/.Trash")
+        try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
+        chmod(trashDir.path, 0)
+        defer { chmod(trashDir.path, 0o700) }
+        let (_, unreadable) = try scanJunk()
+        if geteuid() != 0 {
+            XCTAssertTrue(unreadable)
+        }
+        chmod(trashDir.path, 0o700)
+
+        let payload = Data(repeating: 0x88, count: 16_000)
+        try writeDated("home/Library/Caches/com.example.perm/sub/data", payload)
+        let (result, _) = try scanJunk()
+        let cache = try XCTUnwrap(result.items.first { $0.label == "com.example.perm" })
+        XCTAssertEqual(cache.verdict, .safe)
+
+        let sub = url("home/Library/Caches/com.example.perm/sub")
+        chmod(sub.path, 0)
+        defer { chmod(sub.path, 0o755) }
+        if geteuid() != 0 {
+            XCTAssertEqual(cleaner().clean([cache]), [.skipped(.changed)])
+        }
+    }
+
+    func testDiscardTOCTOUGuardsAgainstSwapBeforeTrash() throws {
+        let payload = Data(repeating: 0x99, count: 16_000)
+        try writeDated("home/Downloads/old.dmg", payload, daysAgo: 20)
+        let (result, _) = try scanJunk(protected: true)
+        let dmg = try XCTUnwrap(result.items.first { $0.label == "old.dmg" })
+        var swapped = dmg
+        swapped.inode = dmg.inode + 9999
+        XCTAssertThrowsError(try cleaner().discard(swapped, source: .macJunk)) { error in
+            XCTAssertEqual((error as? CleanFailure)?.message, "changed")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dmg.path))
+    }
 }

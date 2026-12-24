@@ -122,6 +122,7 @@ public final class Cleaner: @unchecked Sendable {
     let support: URL
     private let trash: @Sendable (URL) throws -> URL
     var archiver = "/usr/bin/aa"
+    var siblingStageOverride = false
     private let eraser = OperationQueue()
     private let stopped = Atomic(false)
     private let leftovers: [URL]
@@ -259,10 +260,17 @@ public final class Cleaner: @unchecked Sendable {
                 if freshMod.timeIntervalSince(prevMod) > 1 { return .changed }
             }
             if fresh.files != item.files || fresh.size != item.size { return .changed }
+            if item.verdict == .safe, fresh.unreadable > 0 { return .changed }
             if item.verdict == .review, fresh.unreadable == 0 { return .changed }
             return nil
         case .appLog:
-            if let proc = Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path) { return .usedBy(proc) }
+            let activeLog: String? = identity.isDirectory
+                ? Activity.recent(runningAppsOverride: options.runningAppsOverride).runningApp(
+                    forCacheName: (item.path as NSString).lastPathComponent,
+                    path: item.path
+                )
+                : Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path)
+            if let proc = activeLog { return .usedBy(proc) }
             if identity.isLocked { return .changed }
             let now = Date()
             if identity.isDirectory {
@@ -311,18 +319,42 @@ public final class Cleaner: @unchecked Sendable {
             if identity.isDirectory {
                 let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader)
                 guard !fresh.hasSymlinkEscape else { return .notAllowed }
+                if fresh.unreadable > 0, !item.reasons.contains(.unreadable(fresh.unreadable)) { return .changed }
                 let freshMod = fresh.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(fresh.newest)) : identity.modified
                 if let prevMod = item.modified, abs(freshMod.timeIntervalSince(prevMod)) > 1 { return .changed }
                 if fresh.files != item.files || fresh.size != item.size { return .changed }
-                if !item.repositories.isEmpty {
+
+                let discovered = Self.discoverRepositories(in: item.path, rootDevice: identity.device, reader: reader)
+                if !discovered.isEmpty || !item.repositories.isEmpty {
                     guard let git = GitInspector.shared else { return .changed }
-                    for repo in item.repositories {
-                        let style: Repository.Style = repo.linked ? .linked : (access(repo.path + "/HEAD", F_OK) == 0 && access(repo.path + "/objects", F_OK) == 0 ? .bare : .standalone)
-                        let inspected = git.inspect(repo.path, style)
+                    let knownPaths = Set(item.repositories.map(\.path))
+                    for repo in discovered {
+                        if !knownPaths.contains(repo.path) { return .changed }
+                        let inspected = git.inspect(repo.path, repo.style)
                         if inspected.failed { return .changed }
                         let reasons = Judge.reasons(Judge.Facts(kind: .temporary, repositories: [inspected]))
                         let verdict = Judge.verdict(reasons)
                         if verdict == .keep || verdict == .inUse { return .changed }
+                    }
+                    // Also re-verify any repository recorded at scan time that wasn't rediscovered (e.g. deleted .git).
+                    let discoveredPaths = Set(discovered.map(\.path))
+                    for recorded in item.repositories where !discoveredPaths.contains(recorded.path) {
+                        return .changed
+                    }
+                }
+                if let enclosing = Scanner.enclosingRepository(item.path) {
+                    guard let git = GitInspector.shared else { return .changed }
+                    let subtree = git.inspectSubtree(item.path, in: enclosing)
+                    if subtree.failed || subtree.modified > 0 || subtree.untracked > 0 { return .changed }
+                    if subtree.tracked {
+                        let style: Repository.Style = Scanner.isLinkedWorktree(enclosing) ? .linked : .standalone
+                        let parentRepo = git.inspect(enclosing, style)
+                        if parentRepo.failed || parentRepo.missingOrigin != nil
+                            || (parentRepo.remote == nil && !parentRepo.linked)
+                            || parentRepo.stashes > 0 || parentRepo.hidden > 0
+                            || (parentRepo.localCommits > 0 && !parentRepo.merged) {
+                            return .changed
+                        }
                     }
                 }
             } else {
@@ -414,7 +446,13 @@ public final class Cleaner: @unchecked Sendable {
             let cachesRoot = Scanner.canonical(home + "/Library/Caches")
             guard sameDeviceAsHome, identity.isDirectory, SafetyPolicy.isInsideRoot(path, root: cachesRoot) else { return false }
             let relative = String(path.dropFirst(cachesRoot.count + 1))
-            guard let top = relative.split(separator: "/").first, !SafetyPolicy.isDeniedCacheName(String(top)) else { return false }
+            let components = relative.split(separator: "/")
+            guard let first = components.first else { return false }
+            let top = String(first)
+            if top.lowercased() == "firefox" { return false }
+            if components.count == 1, SafetyPolicy.browserContainerNames.contains(top) { return false }
+            if SafetyPolicy.isAllowedBrowserCachePath(path, cachesRoot: cachesRoot) { return false }
+            guard !SafetyPolicy.isDeniedCacheName(top) else { return false }
             return !SafetyPolicy.isDeniedCacheName(name)
         case .browserCache:
             let cachesRoot = Scanner.canonical(home + "/Library/Caches")
@@ -482,11 +520,66 @@ public final class Cleaner: @unchecked Sendable {
         }
     }
 
+    /// Returns true when `item` will be erased directly rather than moved to Trash.
+    public static func willEraseDirectly(_ item: Item, support: URL = Cleaner.defaultSupport) -> Bool {
+        if item.isPermanentTrashDelete { return true }
+        guard item.isDisposable,
+              let supportDevice = Identity(support.deletingLastPathComponent().path)?.device,
+              let itemDevice = item.device ?? Identity(item.path)?.device else {
+            return false
+        }
+        return itemDevice == supportDevice
+    }
+
+    /// Lightweight recursive search for Git repositories/worktrees at or beneath `root` on `rootDevice`.
+    private static func discoverRepositories(in root: String, rootDevice: dev_t, reader: DirectoryReader) -> [(path: String, style: Repository.Style)] {
+        var found: [(path: String, style: Repository.Style)] = []
+        var stack: [String] = [root]
+        while let current = stack.popLast() {
+            guard let id = Identity(current), !id.isSymlink, id.isDirectory, id.device == rootDevice else { continue }
+            var gitFolder = false
+            var gitFile = false
+            var hasHead = false
+            var bareFolders = 0
+            var subdirs: [String] = []
+            _ = reader.read(current) { ptr, entry in
+                switch entry.kind {
+                case .directory:
+                    let name = String(cString: ptr)
+                    if name == "." || name == ".." { return }
+                    if name == ".git" {
+                        gitFolder = true
+                    } else {
+                        if name == "objects" || name == "refs" { bareFolders += 1 }
+                        subdirs.append(name)
+                    }
+                case .file:
+                    if strcmp(ptr, ".git") == 0 { gitFile = true } else if strcmp(ptr, "HEAD") == 0 { hasHead = true }
+                case .other:
+                    if strcmp(ptr, ".git") == 0 { gitFile = true }
+                }
+            }
+            if gitFolder {
+                found.append((current, .standalone))
+            } else if gitFile && Scanner.isLinkedWorktree(current) {
+                found.append((current, .linked))
+            } else if hasHead && bareFolders == 2 && !gitFile {
+                found.append((current, .bare))
+                continue
+            }
+            for name in subdirs where !SafetyPolicy.isPackageName(name) {
+                stack.append(current + "/" + name)
+            }
+        }
+        return found
+    }
+
     /// Renames without following symlinks and without overwriting any destination.
     static func move(_ source: String, _ target: String) throws {
         let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)
         if renamex_np(source, target, flags) == 0 { return }
-        if errno == EACCES, let mode = Identity(source)?.mode {
+        if errno == EACCES, let id = Identity(source), !id.isSymlink {
+            let mode = id.mode
             chmod(source, mode | S_IWUSR)
             if renamex_np(source, target, flags) == 0 { return }
             let code = errno
@@ -559,6 +652,13 @@ public final class Cleaner: @unchecked Sendable {
             archive: archive,
             source: source ?? Self.inferSource(for: item)
         )
+        guard let live = Identity(item.path),
+              !live.isSymlink,
+              live.inode == item.inode,
+              item.device.map({ dev_t($0) == live.device }) ?? true else {
+            GitInspector.shared?.reconnect(links, in: item.path)
+            throw CleanFailure(message: "changed")
+        }
         do {
             if archive != nil { History(support).append(record) }
             record.trashPath = try trash(URL(fileURLWithPath: item.path)).path

@@ -183,7 +183,7 @@ struct PlanSheet: View {
             Text(Wording.size(model.selected.freed)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(trashPermanent.isEmpty ? Verdict.safe.color : ModaTheme.danger)
             Text(tr("动手前每一项都会再检查一遍，有变化的自动跳过。", "Each item is checked again right before it goes. Anything that changed is skipped.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
         }
-        if model.disk.total > 0 { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
+        if model.disk.total > 0 && !model.isCleaningExternalVolume { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
 
         if !trashPermanent.isEmpty {
             ModaInlineBanner(
@@ -203,7 +203,7 @@ struct PlanSheet: View {
                         if kind == .trashItem {
                             return tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
                         }
-                        if list.allSatisfy(\.isDisposable) {
+                        if list.allSatisfy(model.willEraseDirectly) {
                             return tr("直接删除，可重新生成", "Deleted. Can be rebuilt")
                         }
                         return tr("移到废纸篓，可恢复", "Moved to the Trash")
@@ -212,7 +212,7 @@ struct PlanSheet: View {
                 }
             }
         }
-        if normalChosen.contains(where: { !$0.isDisposable }) {
+        if normalChosen.contains(where: { !model.willEraseDirectly($0) }) {
             Text(tr("移到废纸篓的部分，清空废纸篓后才会腾出空间。", "Space from items moved to the Trash is freed once you empty it.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
         }
         if review > 0 {

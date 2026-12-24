@@ -96,8 +96,9 @@ struct MacJunkView: View {
             }
             .onKeyPress(keys: ["a"]) { press in
                 guard press.modifiers == .command else { return .ignored }
-                let all = model.all
-                model.set(all, !all.allSatisfy(model.isSelected))
+                let targets = model.all.filter { model.canSelect($0) && !$0.isPermanentTrashDelete }
+                guard !targets.isEmpty else { return .handled }
+                model.set(targets, !targets.allSatisfy(model.isSelected))
                 return .handled
             }
             .onChange(of: model.focused) { _, path in if let path { proxy.scrollTo(path) } }

@@ -30,7 +30,7 @@ struct DetailView: View {
             } else {
                 VStack(spacing: 6) {
                     Text(tr("选一项查看依据", "Pick an item to see why")).font(ModaTypography.body)
-                    Text(tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")).font(.system(size: 11)).multilineTextAlignment(.center)
+                    Text(returnHint).font(.system(size: 11)).multilineTextAlignment(.center)
                 }
                 .foregroundStyle(ModaTheme.quiet)
                 .padding(20)
@@ -39,6 +39,17 @@ struct DetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ModaTheme.surfaceWindow)
+    }
+
+    private var returnHint: String {
+        switch model.page {
+        case .largeFiles:
+            tr("↑ ↓ 移动，空格选中，回车快速查看", "↑ ↓ to move, Space to select, Return to Quick Look")
+        case .customFolder:
+            tr("↑ ↓ 移动，空格选中，回车打开目录或在访达中显示", "↑ ↓ to move, Space to select, Return to open folder or show in Finder")
+        default:
+            tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")
+        }
     }
 
     private var permanentTrashWarning: some View {

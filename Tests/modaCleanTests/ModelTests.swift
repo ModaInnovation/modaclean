@@ -343,6 +343,7 @@ final class ModelTests: XCTestCase {
             }
         }
         ModaTheme.registerBrandFont()
+        defer { ModaLocale.shared.preference = .system }
 
         let demo = CleanModel(store: ScanStore(url: nil))
         let now = Date()
@@ -379,12 +380,17 @@ final class ModelTests: XCTestCase {
             Item(id: 22, path: "/Volumes/SSD/Work/promo-renders", kind: .folderItem, label: "promo-renders", freed: 5_200_000_000, size: 5_200_000_000, files: 42, modified: now.addingTimeInterval(-120 * 86400), verdict: .review, reasons: [.customFolderEntry]),
             Item(id: 23, path: "/Volumes/SSD/Work/demo-reel.mov", kind: .largeFile, label: "demo-reel.mov", freed: 2_100_000_000, size: 2_100_000_000, files: 1, modified: now.addingTimeInterval(-95 * 86400), mainType: "mov", fileKind: .video, verdict: .review, reasons: [.largeFile]),
         ]
+        var customStats = ScanStats()
+        customStats.files = 32563
+        customStats.directories = 1840
+        customStats.projects = 1
+        customStats.seconds = 1.6
         demo.showCustom(CustomFolderScanResult(
             roots: ["/Volumes/SSD/Work"],
             items: customItems,
             childrenByDirectory: ["/Volumes/SSD/Work": customItems],
             bundles: [],
-            stats: ScanStats()
+            stats: customStats
         ), date: now)
 
         // 1. Dev & AI idle landing (EN Light)
@@ -431,6 +437,70 @@ final class ModelTests: XCTestCase {
         }
 
         ModaLocale.shared.preference = .system
+    }
+
+    func testCustomFolderNeverAutoSelectsAndDeduplicatesParentChild() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let parent = Item(id: 1, path: "/ext/app", kind: .folderItem, label: "app", freed: 200, size: 200, verdict: .review, reasons: [.customFolderEntry])
+        let nestedArtifact = Item(id: 2, path: "/ext/app/node_modules", kind: .artifact, label: "node_modules", parent: 1, freed: 120, size: 120, verdict: .safe, reasons: [.regenerable])
+        model.page = .customFolder
+        model.showCustom(CustomFolderScanResult(
+            roots: ["/ext"],
+            items: [parent, nestedArtifact],
+            childrenByDirectory: ["/ext": [parent], "/ext/app": [nestedArtifact]],
+            bundles: [],
+            stats: ScanStats()
+        ), date: Date())
+
+        XCTAssertTrue(model.selection.isEmpty, "Nested safe artifacts inside Custom Folder must never be auto-selected")
+        model.toggle(nestedArtifact)
+        XCTAssertEqual(model.selection.map(\.path), ["/ext/app/node_modules"])
+        XCTAssertEqual(model.selected.freed, 120)
+
+        model.toggle(parent)
+        XCTAssertEqual(model.selection.map(\.path), ["/ext/app"], "Parent selection must subsume nested child to prevent double counting")
+        XCTAssertEqual(model.selected.freed, 200)
+    }
+
+    func testMacSectionSelectionsAreIsolatedAcrossPages() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let cache = Item(id: 0, path: "/tmp/cache", kind: .appCache, label: "DemoCache", freed: 40_000_000, size: 40_000_000, verdict: .safe, reasons: [.appCache])
+        let trash = Item(id: 1, path: "/tmp/trash-item", kind: .trashItem, label: "old.zip", freed: 10_000_000, size: 10_000_000, verdict: .review, reasons: [.inTrash])
+        let big = Item(id: 2, path: "/tmp/video.mp4", kind: .largeFile, label: "video.mp4", freed: 200_000_000, size: 200_000_000, fileKind: .video, verdict: .review, reasons: [.largeFile])
+        model.mode = .mac
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [cache, trash], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [big], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: ScanStats(),
+            skippedFolders: []
+        ), date: Date())
+
+        model.page = .macJunk
+        XCTAssertEqual(model.selection.map(\.path), ["/tmp/cache"])
+
+        model.page = .largeFiles
+        XCTAssertTrue(model.selection.isEmpty, "Large & Old must not inherit System Junk selections")
+        model.toggle(big)
+        XCTAssertEqual(model.selection.map(\.path), ["/tmp/video.mp4"])
+        XCTAssertEqual(model.selected.freed, 200_000_000)
+
+        // Filtering out the selected file hides it from Large & Old selection.
+        model.largeSizeFilter = .mb500
+        XCTAssertTrue(model.selection.isEmpty)
+        model.largeSizeFilter = .mb100
+
+        model.page = .overview
+        XCTAssertEqual(Set(model.selection.map(\.path)), ["/tmp/cache", "/tmp/video.mp4"])
+    }
+
+    func testCancelledInitialDevScanClearsPartialItems() async {
+        let model = CleanModel(store: ScanStore(url: nil))
+        model.rescan()
+        model.cancel()
+        while model.devScanning { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.all.isEmpty)
+        XCTAssertEqual(model.selected.count, 0)
     }
 
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {

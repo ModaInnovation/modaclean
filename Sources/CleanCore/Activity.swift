@@ -26,6 +26,8 @@ struct Activity {
     var runningApps: Set<String> = []
     /// Running apps with bundle IDs and executable names.
     var runningAppInfos: [RunningAppInfo] = []
+    /// Non-`.app` running executable basenames (length >= 3) for exact cache/log matching.
+    var runningExecutables: Set<String> = []
 
     static func current(runningAppsOverride: [RunningAppInfo]? = nil) -> Activity {
         var activity = Activity()
@@ -58,8 +60,12 @@ struct Activity {
             let executable = String(cString: buffer)
             let parts = executable.split(separator: "/")
             let app = parts.first { $0.hasSuffix(".app") }
-            if runningAppsOverride == nil, let app {
-                activity.runningApps.insert(String(app))
+            if runningAppsOverride == nil {
+                if let app {
+                    activity.runningApps.insert(String(app))
+                } else if let exec = parts.last, exec.count >= 3 {
+                    activity.runningExecutables.insert(String(exec))
+                }
             }
             let name = app.map { String($0.dropLast(4)) } ?? parts.last.map(String.init) ?? "?"
 
@@ -119,17 +125,23 @@ struct Activity {
             }
         }
 
-        // 2. Bundle ID match (exact, helper suffix like .ShipIt / -updater, or prefix).
+        // 2. Bundle ID match (exact, helper suffix stripped, or dotted prefix).
         var cleaned = name
-        if cleaned.lowercased().hasSuffix(".shipit") {
-            cleaned = String(cleaned.dropLast(7))
-        } else if cleaned.lowercased().hasSuffix("-updater") {
-            cleaned = String(cleaned.dropLast(8))
+        let helperSuffixes = [".shipit", "-updater", ".helper", "-helper", ".cache", "-cache", "_cache"]
+        for _ in 0..<2 {
+            let lower = cleaned.lowercased()
+            if let suffix = helperSuffixes.first(where: { lower.hasSuffix($0) }) {
+                cleaned = String(cleaned.dropLast(suffix.count))
+            } else {
+                break
+            }
         }
         let lowerCleaned = cleaned.lowercased()
         for info in runningAppInfos {
             guard let bid = info.bundleIdentifier?.lowercased(), !bid.isEmpty else { continue }
-            if lowerCleaned == bid || lowerCleaned.hasPrefix(bid + ".") || bid.hasPrefix(lowerCleaned + ".") {
+            if lowerCleaned == bid
+                || lowerCleaned.hasPrefix(bid + ".")
+                || (lowerCleaned.contains(".") && bid.hasPrefix(lowerCleaned + ".")) {
                 return info.name.isEmpty ? (info.bundleIdentifier ?? cleaned) : info.name
             }
         }
@@ -155,6 +167,9 @@ struct Activity {
                 if normApp.count >= 3, normalizedCache == normApp {
                     return stripped
                 }
+            }
+            for exec in runningExecutables where exec.lowercased() == lowerCleaned {
+                return exec
             }
         }
 

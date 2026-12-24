@@ -426,7 +426,10 @@ public final class MacJunkScanner: @unchecked Sendable {
 
             let reasons: [Reason]
             let verdict: Verdict
-            if let proc = activity.user(of: canonical) {
+            let activeOwner: String? = entry.isDir
+                ? activity.runningApp(forCacheName: entry.name, path: canonical)
+                : activity.user(of: canonical)
+            if let proc = activeOwner {
                 reasons = [.appRunning(proc)]
                 verdict = .inUse
             } else {
@@ -561,7 +564,7 @@ public final class MacJunkScanner: @unchecked Sendable {
             if name == "." || name == ".." || name == ".DS_Store" || name == ".localized" { return }
             entries.append((name, entry.kind == .directory, entry.allocated, entry.modified))
         }) || !entries.isEmpty else {
-            return true
+            return false
         }
 
         for entry in entries.sorted(by: { $0.name < $1.name }) {
