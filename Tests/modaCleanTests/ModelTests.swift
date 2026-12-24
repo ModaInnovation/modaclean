@@ -187,12 +187,12 @@ final class ModelTests: XCTestCase {
         _ = NSApplication.shared
         ModaTheme.registerBrandFont()
         ModaLocale.shared.preference = .chinese
-        // MODACLEAN_CACHED=1 直接用上次扫描的结果，只看界面时不用等重扫。
-        let cached = ProcessInfo.processInfo.environment["MODACLEAN_CACHED"] != nil
+        // MODACLEAN_RESULT=<存档> 直接用已有的扫描结果，不重扫。官网截图用编造的数据，不能露出真实项目。
+        let saved = try ProcessInfo.processInfo.environment["MODACLEAN_RESULT"].map { try XCTUnwrap(ScanStore(url: URL(fileURLWithPath: $0)).load()) }
         let cache = URL(fileURLWithPath: directory).appendingPathComponent("scan.json")
         let model = CleanModel(store: ScanStore(url: cache))
         let clock = ContinuousClock(), start = clock.now
-        if cached { model.show(try XCTUnwrap(ScanStore.standard.load()).result, date: Date()) } else { model.rescan() }
+        if let saved { model.show(saved.result, date: Date()) } else { model.rescan() }
         var first: Duration?, half: Duration?, timeline: [(Duration, Int64)] = [], longest = Duration.zero, last = clock.now, shot = false
         while model.scanning {
             try await Task.sleep(for: .milliseconds(16))
@@ -212,23 +212,28 @@ final class ModelTests: XCTestCase {
         let rebuild = clock.measure { model.query = "a"; model.query = "" }
         print("重建列表两次", rebuild, "项目数", model.all.count)
 
-        for (language, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
+        for (language, dark) in [(ModaLanguage.chinese, false), (.english, true), (.english, false)] {
+            let look = (language == .chinese ? "zh" : "en") + (dark ? "-dark" : "-light")
             ModaLocale.shared.preference = language
             model.page = .overview
-            try await render(MainView(model: model), dark, "\(directory)/overview-\(dark ? "en-dark" : "zh-light").png")
+            try await render(MainView(model: model), dark, "\(directory)/overview-\(look).png")
+            for (page, name) in [(Page.history, "history"), (.general, "general"), (.updates, "updates")] {
+                model.page = page
+                try await render(MainView(model: model), dark, "\(directory)/\(name)-\(look).png")
+            }
             for verdict in Verdict.allCases {
                 model.section = verdict
                 model.move(1)
                 if verdict == .safe { model.move(1) }
-                try await render(MainView(model: model), dark, "\(directory)/\(verdict.rawValue)-\(dark ? "en-dark" : "zh-light").png")
+                try await render(MainView(model: model), dark, "\(directory)/\(verdict.rawValue)-\(look).png")
             }
             model.section = .keep
             model.move(1)
             let held = try XCTUnwrap(model.all.first { $0.reasons.count > 2 } ?? model.focusedItem)
             model.focused = held.path
-            try await render(MainView(model: model), dark, "\(directory)/unsaved-\(dark ? "en-dark" : "zh-light").png")
-            try await render(PlanSheet(plan: .clean, model: model), dark, "\(directory)/plan-\(dark ? "en-dark" : "zh-light").png", nil)
-            try await render(PlanSheet(plan: .rescue(held), model: model), dark, "\(directory)/rescue-\(dark ? "en-dark" : "zh-light").png", nil)
+            try await render(MainView(model: model), dark, "\(directory)/unsaved-\(look).png")
+            try await render(PlanSheet(plan: .clean, model: model), dark, "\(directory)/plan-\(look).png", nil)
+            try await render(PlanSheet(plan: .rescue(held), model: model), dark, "\(directory)/rescue-\(look).png", nil)
         }
         ModaLocale.shared.preference = .system
     }

@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "modaClean";
+"NSDesktopFolderUsageDescription" = "modaClean 会在这里查找项目副本和构建产物。在你确认清理之前，只查看，不改动。";
+"NSDocumentsFolderUsageDescription" = "modaClean 会在这里查找项目副本和构建产物。在你确认清理之前，只查看，不改动。";
+"NSDownloadsFolderUsageDescription" = "modaClean 会在这里查找项目副本和构建产物。在你确认清理之前，只查看，不改动。";

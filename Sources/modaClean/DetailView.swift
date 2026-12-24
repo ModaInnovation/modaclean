@@ -81,7 +81,7 @@ struct DetailView: View {
             HStack(spacing: 6) {
                 ForEach(counts, id: \.0) { reason, count, name in
                     VStack(spacing: 3) {
-                        Image(systemName: Wording.symbol(reason)).font(.system(size: 11, weight: .semibold)).foregroundStyle(Verdict.keep.color)
+                        Image(systemName: Wording.symbol(reason)).font(.system(size: 11, weight: .semibold)).foregroundStyle(Verdict.keep.color).frame(height: 14)
                         Text(count.formatted()).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
                         Text(name).font(.system(size: 10.5)).foregroundStyle(ModaTheme.quiet).lineLimit(1).minimumScaleFactor(0.85)
                     }
@@ -125,7 +125,7 @@ struct DetailView: View {
     @ViewBuilder private func facts(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let agent = item.agent { fact(tr("来自", "From"), Wording.agent(agent)) }
-            if let remote = item.repositories.first?.remote { fact(tr("仓库", "Repository"), remote) }
+            if let remote = item.repositories.first?.remote { fact(tr("仓库", "Repository"), remote.hasPrefix("github.com/") ? String(remote.dropFirst(11)) : remote) }
             if let branch = item.repositories.first?.branch { fact(tr("分支", "Branch"), branch) }
             if let date = item.modified { fact(tr("最后改动", "Last changed"), Wording.ago(date)) }
             fact(tr("文件数", "Files"), item.files.formatted())

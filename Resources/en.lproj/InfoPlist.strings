@@ -1,0 +1,4 @@
+"CFBundleDisplayName" = "modaClean";
+"NSDesktopFolderUsageDescription" = "modaClean looks for project copies and build output here. It only scans until you choose to clean.";
+"NSDocumentsFolderUsageDescription" = "modaClean looks for project copies and build output here. It only scans until you choose to clean.";
+"NSDownloadsFolderUsageDescription" = "modaClean looks for project copies and build output here. It only scans until you choose to clean.";

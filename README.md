@@ -1,62 +1,67 @@
-# modaClean
+<h1 align="center">
+  <img src="Resources/modaClean.png" width="80" alt=""><br>
+  modaClean
+</h1>
 
-找出 AI Agent 留在 Mac 上的临时副本、工作树、构建产物和包缓存，说清每一项删了会不会丢东西、真正能腾出多少空间。
+<p align="center">
+  <strong>Clean up what AI agents leave on your Mac</strong><br>
+  Find scratch copies, worktrees, dependencies and caches, and know what’s safe to remove<br>
+  Apple silicon · macOS 15 or later · Free and open source
+</p>
 
-开发中，还没有正式发布。
+<p align="center">
+  <a href="https://modainnovation.com/modaclean/download"><strong>Download for Mac</strong></a> ·
+  <a href="https://modainnovation.com/modaclean">Website</a> ·
+  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+</p>
 
-## 清理时会发生什么
+It scans as soon as you open it, with no folders to pick. Every item comes with a reason, and you decide what goes.
 
-- 每一项动手前都重新检查，和扫描时对不上就跳过，并说明原因。
-- 能重新生成的直接删除，其余移到废纸篓。
-- 有未保存内容的先打包，解开逐字节核对一致后才移走，备份在 `~/Library/Application Support/modaClean/Rescued`，双击就能解开。
-- 移到废纸篓的和保全过的，都能从「清理记录」放回原处。
+## Features
 
-不能重新生成的内容不会被直接删除。新增规则时，先在 `Tests/CleanCoreTests/CleanerTests.swift` 写出不该删的场景。
+- **Overview** maps how much space each item frees. Click a block to see what it is.
+- **Four verdicts**: safe to clean, needs a look, has unsaved work, and in use.
+- **Save the work, then clean** packs uncommitted or unpushed work, verifies the backup, and only then moves the original away.
+- **History** puts back anything that went to the Trash or was saved.
+- **Real sizes** count data shared between copies only when every copy goes, so the number you see is the space you get.
 
-## 试用
+Desktop, Documents and Downloads are skipped until you turn them on. Scanning doesn’t read file contents or the text of your conversations. The app goes online only to check for updates, which you can turn off in **Updates**.
 
-    ./preview.sh ~/Applications    # 打出可以直接双击的 modaClean.app
+## What happens when you clean
 
-| 按键 | 作用 |
-|---|---|
-| ↑ ↓ | 移动 |
-| 空格 | 选中或取消 |
-| 回车 | 在访达中显示 |
-| ⌘A | 全选或全不选本页 |
-| ⌘1～⌘6 | 总览、四种结论和清理记录 |
-| ⌘F／⌘R | 筛选／重新扫描 |
+- Every item is checked again right before it goes. Anything that changed since the scan is skipped, with the reason shown.
+- Items that can be rebuilt are deleted. Everything else goes to the Trash.
+- Unsaved work is packed first, then unpacked and compared byte for byte before the original moves. Backups are in `~/Library/Application Support/modaClean/Rescued` and open with a double-click.
 
-## 扫描
+## Installation
 
-    swift run -c release modaClean scan          # 汇总
-    swift run -c release modaClean scan --json   # 完整结果
-    swift run -c release modaClean scan --all    # 包括桌面、文稿和下载，系统会弹出授权
+1. [Download the latest DMG](https://modainnovation.com/modaclean/download), open it and drag **modaClean** to **Applications**.
+2. Open modaClean from **Applications**. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-不用选目录。默认跳过媒体库、系统数据和云端文件，不联网，不读取对话内容。
+## Known limits
 
-## 四种结论
+- Finding unsaved work needs Git. Without it, every repository is left alone.
+- When one repository borrows data from another, it’s only noticed if both are in the scanned folders.
+- Saving a worktree leaves a locked record in its main repository. Putting it back unlocks it.
 
-| 结论 | 含义 |
-|---|---|
-| `safe` | 能重新生成，或内容都已在远端 |
-| `review` | 有 Git 无法作证的文件，需要用户判断 |
-| `keep` | 有未提交、未推送的内容，或读不出仓库状态 |
-| `inUse` | 有进程正在使用 |
+## Build from source
 
-说不清就不算可清理。规则集中在 `Sources/CleanCore/Judge.swift`。
+Requires Xcode 26.3 or later.
 
-## 可释放量
+    bash Tests/run.sh
+    ./setup-signing.sh
+    ./build.sh
 
-访达和 `du` 会把 APFS 克隆、硬链接重复计算。这里按克隆编号和引用数计算：共享数据只有在所有副本都删除时才计入。
+To scan without opening the app:
 
-## 界面配色
+    swift run -c release modaClean scan [--json] [--all]
 
-颜色只表达「该怎么处理」，类型靠图标区分。实心表示会被清理，浅色表示先留着。改动配色后须重新校验色觉差异和文字对比度。
-
-## 测试
-
-    swift test --parallel
-
-用本机真实数据导出界面截图并计时：
+To export screenshots of every page for review:
 
     MODACLEAN_RENDER=/tmp/shots swift test --filter testRenderPages
+
+In debug builds, `MODACLEAN_SANDBOX=<folder>` limits scanning and cleaning to `home` and `tmp` inside that folder.
+
+## License
+
+Apache License 2.0

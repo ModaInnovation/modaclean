@@ -9,6 +9,8 @@ struct GitInspector {
 
     /// 不用 /usr/bin/git：没装命令行工具时，它会弹出安装窗口。
     static let shared: GitInspector? = [
+        // 用 xcode-select 选过的那一份，Xcode 不一定叫 Xcode.app。
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link")).map { $0 + "/usr/bin/git" } ?? "",
         "/Library/Developer/CommandLineTools/usr/bin/git",
         "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
         "/opt/homebrew/bin/git",

@@ -29,9 +29,33 @@
 	<string>15.0</string>
 	<key>LSMultipleInstancesProhibited</key>
 	<true/>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>modaClean looks for project copies and build output here. It only scans until you choose to clean.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>modaClean looks for project copies and build output here. It only scans until you choose to clean.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>modaClean looks for project copies and build output here. It only scans until you choose to clean.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+	<key>SUFeedURL</key>
+	<string>https://modainnovation.com/modaclean/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>xlWKqSnpJt/gvrEyN9PATXqN9auQG6iWpzzC4Sz2LVE=</string>
+	<key>SURequireFeedBundleIdentifier</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
 </dict>
 </plist>

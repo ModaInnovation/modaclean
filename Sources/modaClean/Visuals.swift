@@ -172,13 +172,16 @@ private struct TileView: View {
                 }
                 if hovered { shape.fill(on ? Color.white.opacity(0.10) : tile.verdict.glow.opacity(0.16)) }
                 if focused || hovered { shape.strokeBorder(focused ? ModaTheme.ink : ModaTheme.ink.opacity(0.35), lineWidth: focused ? 2 : 1) }
+            }
+            // 文字放在叠层里，再长也不会把块撑大。
+            .overlay {
                 if size.width > 58, size.height > 32 {
                     label(large).padding(large ? 11 : 7)
                 } else if min(size.width, size.height) > 30 {
                     Image(systemName: tile.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(on ? .white.opacity(0.9) : tile.verdict.color)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .clipShape(shape)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -188,7 +191,7 @@ private struct TileView: View {
 
     @ViewBuilder private func label(_ large: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            if size.height > 56 {
+            if size.height > 62 {
                 Image(systemName: tile.symbol).font(.system(size: large ? 17 : 12, weight: .semibold)).foregroundStyle(on ? .white : tile.verdict.color)
                 Spacer(minLength: 0)
             }

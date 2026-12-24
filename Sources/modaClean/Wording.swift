@@ -236,7 +236,7 @@ extension Verdict {
         switch self {
         case .safe: tr("能重新生成，或内容都已推送到远端。", "Can be rebuilt, or is already pushed to a remote.")
         case .review: tr("看不出还用不用，由你决定。默认不选。", "We can’t tell if you still need these. You decide.")
-        case .keep: tr("删掉会丢东西，已经替你拦下。", "Cleaning these would lose work, so they’re held back.")
+        case .keep: tr("删掉会丢东西，已经替你拦下。", "Held back, so no work gets lost.")
         case .inUse: tr("有程序正在用，等它结束后再看。", "A program is using these. Check back when it’s done.")
         }
     }

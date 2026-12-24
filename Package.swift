@@ -6,7 +6,7 @@ let package = Package(
     defaultLocalization: "en",
     platforms: [.macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.5.1"),
+        .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.5.2"),
     ],
     targets: [
         .target(name: "CleanCore"),
@@ -16,6 +16,8 @@ let package = Package(
                 "CleanCore",
                 .product(name: "ModaDesign", package: "ModaKit"),
                 .product(name: "ModaAppCore", package: "ModaKit"),
+                .product(name: "ModaDiagnostics", package: "ModaKit"),
+                .product(name: "ModaUpdate", package: "ModaKit"),
             ]
         ),
         .testTarget(name: "CleanCoreTests", dependencies: ["CleanCore"]),

@@ -2,17 +2,34 @@ import AppKit
 import CleanCore
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
+import ModaUpdate
 import SwiftUI
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate {
+    static let feedback = FeedbackConfig(
+        appName: "modaClean",
+        issueURL: URL(string: "https://github.com/ModaInnovation/modaclean/issues/new")!,
+        supportEmail: FeedbackConfig.defaultSupportEmail
+    )
     static let windowSize = CGSize(width: 1080, height: 720)
     private let model = makeModel()
     private var window: ModaSettingsWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard AppLaunch.current().claimInstance(onReopenFailure: {
+            DiagnosticCenter.shared.recordError($0, category: "launch", event: "reopen_failed")
+        }) else { exit(0) }
         ModaAppearancePreference.shared.applyToApplication()
-        NSApp.mainMenu = Self.menu()
+        NSApp.mainMenu = menu()
+        NotificationCenter.default.addObserver(forName: ModaLocale.changedNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { NSApp.mainMenu = self?.menu() }
+        }
+        let updates = UpdateCenter.shared
+        updates.onEvent = DiagnosticCenter.shared.updateEventHandler()
+        updates.updateBlocker = { [weak self] in self?.model.working == true ? tr("正在清理，完成后再更新。", "Finish cleaning before updating.") : nil }
+        updates.start()
         show()
         model.start()
     }
@@ -23,6 +40,28 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// 清理或保全到一半时退出，先把手上这一项做完。
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.working else { return .terminateNow }
+        model.stop()
+        Task {
+            while model.working { try? await Task.sleep(for: .milliseconds(100)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    @objc private func openSettings() {
+        show()
+        model.page = .general
+    }
+
+    @objc private func checkForUpdates() {
+        show()
+        model.page = .updates
+        UpdateCenter.shared.check()
+    }
 
     private static func makeModel() -> CleanModel {
         #if DEBUG
@@ -56,7 +95,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     /// 没有菜单就没有拷贝、粘贴和全选的快捷键。
-    private static func menu() -> NSMenu {
+    private func menu() -> NSMenu {
         let bar = NSMenu()
         func add(_ title: String, _ items: [NSMenuItem]) {
             let menu = NSMenu(title: title)
@@ -65,7 +104,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             item.submenu = menu
             bar.addItem(item)
         }
-        add("modaClean", [NSMenuItem(title: tr("退出 modaClean", "Quit modaClean"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")])
+        func own(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            return item
+        }
+        add("modaClean", [
+            NSMenuItem(title: tr("关于 modaClean", "About modaClean"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""),
+            own(tr("检测更新…", "Check for Updates…"), #selector(checkForUpdates)),
+            .separator(),
+            own(tr("设置…", "Settings…"), #selector(openSettings), ","),
+            .separator(),
+            NSMenuItem(title: tr("隐藏 modaClean", "Hide modaClean"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"),
+            NSMenuItem(title: tr("退出 modaClean", "Quit modaClean"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"),
+        ])
         add(tr("编辑", "Edit"), [
             NSMenuItem(title: tr("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x"),
             NSMenuItem(title: tr("拷贝", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c"),
