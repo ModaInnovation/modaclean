@@ -503,6 +503,81 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.selected.count, 0)
     }
 
+    func testCancelAllScansAndCleanDuringCustomFolderScanDoNotDeadlock() async throws {
+        let folder = URL(fileURLWithPath: "/private/tmp/modaclean-cancel-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func write(_ path: String, _ text: String) throws {
+            let file = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
+        }
+        try write("home/app/package.json", "{}")
+        try write("home/app/node_modules/x.js", String(repeating: "x", count: 50_000))
+        let customDir = folder.appendingPathComponent("custom")
+        for sub in 0..<20 {
+            for idx in 0..<10 {
+                try write("custom/sub\(sub)/file\(idx).txt", "data-\(sub)-\(idx)")
+            }
+        }
+
+        let suite = "modaCleanTests.cancelCustomDeadlock.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var options = ScanOptions()
+        options.home = folder.appendingPathComponent("home").path
+        options.temporaryRoots = []
+        options.userTemporary = nil
+        let support = folder.appendingPathComponent("support")
+        let bin = folder.appendingPathComponent("bin")
+        let cleaner = Cleaner(options: options, support: support) { url in
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let target = bin.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: target)
+            return target
+        }
+
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, cleaner: cleaner, defaults: defaults)
+        model.rescan()
+        while model.devScanning { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.selected.count, 1)
+
+        // Part A: cancelAllScans() directly must let customScanning reset promptly.
+        model.scanCustomFolders([customDir.path])
+        XCTAssertTrue(model.customScanning)
+        model.cancelAllScans()
+        let cancelDeadline = ContinuousClock.now + .seconds(5)
+        while model.customScanning && ContinuousClock.now < cancelDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.customScanning, "cancelAllScans must allow customScanning to reset promptly")
+
+        // Part B: clean() / run(...) while a Custom Folder scan is in flight must not deadlock.
+        model.scanCustomFolders([customDir.path])
+        XCTAssertTrue(model.customScanning)
+        var finished = false
+        let cleanTask = Task { @MainActor in
+            await model.clean()
+            finished = true
+        }
+        let cleanDeadline = ContinuousClock.now + .seconds(5)
+        while !finished && ContinuousClock.now < cleanDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        if !finished {
+            cleanTask.cancel()
+            XCTFail("clean() deadlocked waiting for cancelled Custom Folder scan")
+        } else {
+            await cleanTask.value
+        }
+        XCTAssertTrue(finished)
+        XCTAssertFalse(model.customScanning)
+        XCTAssertEqual(model.report?.done.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: options.home + "/app/node_modules"))
+        while model.devScanning { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

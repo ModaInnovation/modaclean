@@ -628,9 +628,12 @@ final class CleanModel {
             let result: Result<CustomFolderScanResult?, Error> = await Task.detached(priority: .userInitiated) {
                 Result { try scanner.run() }
             }.value
-            guard let self, self.customScanGeneration == generation else { return }
-            customScanning = false
-            customScanner = nil
+            guard let self else { return }
+            if self.customScanner === scanner {
+                self.customScanning = false
+                self.customScanner = nil
+            }
+            guard self.customScanGeneration == generation else { return }
             switch result {
             case .success(let scanned):
                 guard let scanned else { return }
@@ -671,7 +674,6 @@ final class CleanModel {
         devScanner?.cancel()
         macJunkScanner?.cancel()
         largeScanner?.cancel()
-        customScanGeneration += 1
         customScanner?.cancel()
     }
 
