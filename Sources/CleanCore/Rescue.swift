@@ -6,23 +6,23 @@ import Foundation
 ///
 /// 打包的是整个文件夹（含 .git），只略过能重新生成的依赖和构建产物，因此不需要逐种情况判断哪些算未保存。
 extension Cleaner {
-    /// 阻塞到完成，须在后台线程调用。
-    public func rescue(_ item: Item, onStage: @escaping @Sendable (RescueStage) -> Void = { _ in }) -> CleanOutcome {
+    /// Blocks until rescue finishes; call off the main thread.
+    public func rescue(_ item: Item, customRoots: [String] = [], onStage: @escaping @Sendable (RescueStage) -> Void = { _ in }) -> CleanOutcome {
+        let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         guard let identity = Identity(item.path) else { return .skipped(.missing) }
         guard item.inode != 0, identity.inode == item.inode else { return .skipped(.changed) }
-        guard item.kind == .temporary || item.kind == .worktree, isAllowed(item, identity) else { return .skipped(.notAllowed) }
+        let rescuableKind = item.kind == .temporary || item.kind == .worktree || (item.kind == .folderItem && !item.repositories.isEmpty)
+        guard rescuableKind, isAllowed(item, identity, customRoots: effectiveRoots) else { return .skipped(.notAllowed) }
         guard let before = rescan(item), let fresh = before.items.first(where: { $0.path == item.path }) else { return .skipped(.changed) }
         if case .usedBy(let name)? = fresh.reasons.first { return .skipped(.usedBy(name)) }
-        // 谁借用了它只有完整扫描才看得出，要连同当时的结论一起看。
         let blockers = (fresh.reasons + item.reasons.filter { $0 == .lendsObjects }).filter { !$0.canBeRescued }
         guard blockers.isEmpty, !Self.hasMount(inside: item.path) else { return .skipped(.cannotRescue(blockers)) }
 
-        // 只略过确认没有被 Git 跟踪的产物；路径里有换行的写不进排除清单，照常打包。
         let skipped = before.items.filter { $0.kind == .artifact && $0.verdict == .safe && !$0.path.contains("\n") }.map { String($0.path.dropFirst(item.path.count + 1)) }
-        // 有要留的内容的依赖目录也会打包，一起算大小、一起防变化。
         let packedItems = Self.packed(before, item.path), bytes = packedItems.reduce(0) { $0 + $1.size }
         guard Self.freeSpace(support) > bytes * 2 + 500_000_000 else { return .skipped(.notEnoughSpace) }
 
+        let source: CleanSource = item.kind == .folderItem || !effectiveRoots.isEmpty ? .customFolder : .devAI
         let work = support.appendingPathComponent("Working/" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: work) }
         do {
@@ -39,7 +39,6 @@ extension Cleaner {
             guard try Manifest(item.path, skipping: Set(skipped)) == Manifest(copy.path, skipping: []) else { throw CleanFailure(message: "verify") }
 
             onStage(.moving)
-            // 打包期间有人写过文件，备份就不完整了。
             guard let again = rescan(item), let after = again.items.first(where: { $0.path == item.path }), after.inode == fresh.inode, after.verdict != .inUse,
                   zip(Self.packed(again, item.path), packedItems).allSatisfy({ $0.path == $1.path && $0.files == $1.files && $0.size == $1.size && $0.modified == $1.modified }),
                   Self.packed(again, item.path).count == packedItems.count else { return .skipped(.changed) }
@@ -50,13 +49,13 @@ extension Cleaner {
             try Self.flush(packed.path)
             try Self.move(packed.path, backup.path)
             chmod(backup.path, 0o600)
-            // 先记账再动手：哪怕下一刻断电，也知道有这份备份。
-            var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0, method: .trashed, inode: fresh.inode, archive: backup.path)
+            var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0, method: .trashed, inode: fresh.inode, archive: backup.path, source: source)
             History(support).append(record)
             do {
-                record = try discard(fresh, archive: backup.path, id: record.id)
+                var target = fresh
+                target.kind = item.kind
+                record = try discard(target, archive: backup.path, id: record.id, source: source)
             } catch {
-                // 原文件夹没动，备份就不需要留。
                 History(support).remove(record.id)
                 try? FileManager.default.removeItem(at: backup)
                 throw error
@@ -75,8 +74,23 @@ extension Cleaner {
         result.items.filter { $0.path == path || $0.kind == .artifact && $0.verdict != .safe }.sorted { $0.path < $1.path }
     }
 
+    /// Forces restore unpacking into a sibling staging folder on the destination volume (for testing).
+    var forceSiblingStageForRestore: Bool {
+        get { siblingStageOverride }
+        set { siblingStageOverride = newValue }
+    }
+
     func unpack(_ archive: String, to path: String) throws {
-        let work = support.appendingPathComponent("Working/" + UUID().uuidString)
+        let destinationParent = (path as NSString).deletingLastPathComponent
+        let destDevice = Identity(destinationParent)?.device
+        let supportDevice = Identity(support.path)?.device ?? Identity(support.deletingLastPathComponent().path)?.device
+        let useSiblingStage = forceSiblingStageForRestore || (destDevice != nil && supportDevice != nil && destDevice != supportDevice)
+        let work: URL
+        if useSiblingStage {
+            work = URL(fileURLWithPath: destinationParent).appendingPathComponent(".modaclean-restore-" + UUID().uuidString)
+        } else {
+            work = support.appendingPathComponent("Working/" + UUID().uuidString)
+        }
         defer { try? FileManager.default.removeItem(at: work) }
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let copy = work.appendingPathComponent("copy").path

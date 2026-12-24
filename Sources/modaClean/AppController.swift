@@ -69,17 +69,25 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private static func makeModel() -> CleanModel {
         #if DEBUG
-        // 端到端测试用：把扫描、清理和记录全部限制在一个假的用户目录里。
+        // End-to-end testing: keep all scans, cleaning, history, and defaults inside a sandbox directory.
         if let folder = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"].map(URL.init(fileURLWithPath:)) {
             var options = ScanOptions()
             options.home = folder.appendingPathComponent("home").path
             options.temporaryRoots = [folder.appendingPathComponent("tmp").path]
             options.userTemporary = nil
             let support = folder.appendingPathComponent("support")
-            return CleanModel(store: ScanStore(url: support.appendingPathComponent("last-scan.json")), options: options, support: support)
+            let suite = "com.modainnovation.modaclean.sandbox"
+            let defaults = UserDefaults(suiteName: suite)
+            return CleanModel(
+                store: ScanStore(url: support.appendingPathComponent("last-scan.json")),
+                macStore: MacScanStore(url: support.appendingPathComponent("last-scan-mac.json")),
+                options: options,
+                support: support,
+                defaults: defaults
+            )
         }
         #endif
-        return CleanModel(store: .standard, defaults: .standard)
+        return CleanModel(store: .standard, macStore: .standard, defaults: .standard)
     }
 
     static func makeWindow(model: CleanModel) -> ModaSettingsWindow {
@@ -88,11 +96,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             size: windowSize,
             minSize: CGSize(width: 940, height: 580),
             maxSize: CGSize(width: 1600, height: 1400),
-            tabCount: Page.all.count,
+            tabCount: max(Page.all(for: .devAI).count, Page.all(for: .mac).count),
             managesActivationPolicy: false,
             onSelectTabIndex: { index in
-                guard Page.all.indices.contains(index) else { return }
-                model.page = Page.all[index]
+                let pages = Page.all(for: model.mode)
+                guard pages.indices.contains(index) else { return }
+                model.page = pages[index]
             }
         ) {
             MainView(model: model).appLocale().modaAppearance()

@@ -4,7 +4,7 @@ import ModaAppCore
 import ModaDesign
 import SwiftUI
 
-/// 从确认、执行到结果都在同一张面板里。
+/// Confirmation, execution progress, and final summary inside a single sheet.
 struct PlanSheet: View {
     enum Plan: Identifiable {
         case clean
@@ -46,7 +46,6 @@ struct PlanSheet: View {
         .foregroundStyle(ModaTheme.textPrimary)
         .background(ModaTheme.surfaceWindow)
         .tint(ModaTheme.accentFill)
-        // 执行途中关掉面板，会让人以为已经停了。
         .interactiveDismissDisabled(model.working)
         .onDisappear { model.dismissReport() }
     }
@@ -54,14 +53,21 @@ struct PlanSheet: View {
     @ViewBuilder private var confirm: some View {
         switch plan {
         case .clean:
-            Button(tr("清理 \(model.selected.count) 项", "Clean \(model.selected.count) items")) { Task { await model.clean() } }
-                .buttonStyle(ActionStyle(prominent: true)).disabled(model.selected.count == 0)
+            let hasTrashPermanent = model.selection.contains(where: \.isPermanentTrashDelete)
+            let onlyTrashPermanent = !model.selection.isEmpty && model.selection.allSatisfy(\.isPermanentTrashDelete)
+            Button(
+                onlyTrashPermanent
+                    ? tr("永久删除 \(model.selected.count) 项", "Permanently Delete \(model.selected.count)")
+                    : tr("清理 \(model.selected.count) 项", "Clean \(model.selected.count) items")
+            ) { Task { await model.clean() } }
+                .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
+                .disabled(model.selected.count == 0)
         case .rescue(let item):
             Button(tr("保全并清理", "Save and clean")) { Task { await model.rescue(item) } }.buttonStyle(ActionStyle(prominent: true))
         }
     }
 
-    // MARK: - 执行中
+    // MARK: - Progress
 
     @ViewBuilder private func running(_ progress: Progress) -> some View {
         if case .rescue(let item) = plan {
@@ -104,7 +110,7 @@ struct PlanSheet: View {
         .accessibilityValue(state > 0 ? tr("已完成", "Done") : state == 0 ? tr("进行中", "In progress") : tr("等待", "Waiting"))
     }
 
-    // MARK: - 结果
+    // MARK: - Finished
 
     @ViewBuilder private func finished(_ report: Report) -> some View {
         if let record = report.rescued {
@@ -126,8 +132,16 @@ struct PlanSheet: View {
                     .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
             }
             if report.trashed > 0 {
-                ModaInlineBanner(message: tr("还有 \(Wording.size(report.trashed)) 在废纸篓里，清空后才会腾出。", "\(Wording.size(report.trashed)) more is in the Trash and is freed once you empty it."),
-                                 actionTitle: tr("打开废纸篓", "Open Trash"), onAction: openTrash)
+                ModaInlineBanner(
+                    message: tr("还有 \(Wording.size(report.trashed)) 在废纸篓里，清空后才会腾出。", "\(Wording.size(report.trashed)) more is in the Trash and is freed once you empty it."),
+                    actionTitle: tr("打开废纸篓", "Open Trash"),
+                    onAction: openTrash
+                )
+            }
+            if report.deletedFromTrash > 0 {
+                Text(tr("其中 \(Wording.size(report.deletedFromTrash)) 已从废纸篓永久删除。", "\(Wording.size(report.deletedFromTrash)) was permanently deleted from Trash."))
+                    .font(ModaTypography.caption)
+                    .foregroundStyle(ModaTheme.quiet)
             }
         }
         if !report.skipped.isEmpty {
@@ -156,30 +170,50 @@ struct PlanSheet: View {
         }
     }
 
-    // MARK: - 确认
+    // MARK: - Confirm
 
     @ViewBuilder private var clean: some View {
         let chosen = model.selection
-        let review = chosen.filter { $0.verdict == .review }.count
+        let trashPermanent = chosen.filter(\.isPermanentTrashDelete)
+        let normalChosen = chosen.filter { !$0.isPermanentTrashDelete }
+        let review = normalChosen.filter { $0.verdict == .review }.count
+
         VStack(alignment: .leading, spacing: 4) {
             Text(tr("将腾出", "This frees")).font(.system(size: 13, weight: .medium)).foregroundStyle(ModaTheme.quiet)
-            Text(Wording.size(model.selected.freed)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(Verdict.safe.color)
+            Text(Wording.size(model.selected.freed)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(trashPermanent.isEmpty ? Verdict.safe.color : ModaTheme.danger)
             Text(tr("动手前每一项都会再检查一遍，有变化的自动跳过。", "Each item is checked again right before it goes. Anything that changed is skipped.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
         }
-        if model.disk.total > 0 { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
+        if model.disk.total > 0 && !model.isCleaningExternalVolume { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
+
+        if !trashPermanent.isEmpty {
+            ModaInlineBanner(
+                tone: .error,
+                message: tr("所选废纸篓项目共 \(trashPermanent.count) 项（\(Wording.size(trashPermanent.reduce(0) { $0 + $1.freed }))），确认后将直接删除，无法从清理记录恢复。", "\(trashPermanent.count) Trash item\(trashPermanent.count == 1 ? "" : "s") (\(Wording.size(trashPermanent.reduce(0) { $0 + $1.freed }))) will be deleted permanently and cannot be restored from History."),
+                title: tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
+            )
+        }
+
         let kinds = Kind.allCases.filter { kind in chosen.contains { $0.kind == kind } }
         if !kinds.isEmpty {
             ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
                 ForEach(Array(kinds.enumerated()), id: \.element) { index, kind in
                     if index > 0 { ModaSettingsDivider() }
                     let list = chosen.filter { $0.kind == kind }
-                    line(Wording.symbol(kind), Wording.kind(kind), tr("\(list.count) 项", "\(list.count)"),
-                         list.allSatisfy(\.isDisposable) ? tr("直接删除，可重新生成", "Deleted. Can be rebuilt") : tr("移到废纸篓，可恢复", "Moved to the Trash"))
+                    let note: String = {
+                        if kind == .trashItem {
+                            return tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
+                        }
+                        if list.allSatisfy(model.willEraseDirectly) {
+                            return tr("直接删除，可重新生成", "Deleted. Can be rebuilt")
+                        }
+                        return tr("移到废纸篓，可恢复", "Moved to the Trash")
+                    }()
+                    line(Wording.symbol(kind), Wording.kind(kind), tr("\(list.count) 项", "\(list.count)"), note, danger: kind == .trashItem)
                 }
             }
         }
-        if !chosen.allSatisfy(\.isDisposable) {
-            Text(tr("移到废纸篓的部分，清空废纸篓后才会腾出空间。", "Space from items in the Trash is freed once you empty it.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+        if normalChosen.contains(where: { !model.willEraseDirectly($0) }) {
+            Text(tr("移到废纸篓的部分，清空废纸篓后才会腾出空间。", "Space from items moved to the Trash is freed once you empty it.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
         }
         if review > 0 {
             Text(tr("其中 \(review) 项是你手动勾选的，请确认不再需要。", "You picked \(review) of these by hand. Make sure you don’t need them.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.warning)
@@ -201,14 +235,17 @@ struct PlanSheet: View {
         }
     }
 
-    private func line(_ symbol: String, _ title: String, _ count: String?, _ note: String) -> some View {
-        let verdict: Verdict = if case .rescue = plan { .keep } else { .safe }
+    private func line(_ symbol: String, _ title: String, _ count: String?, _ note: String, danger: Bool = false) -> some View {
+        let color: Color = danger ? ModaTheme.danger : ({
+            if case .rescue = plan { return Verdict.keep.color }
+            return Verdict.safe.color
+        })()
         return HStack(spacing: 10) {
-            SymbolTile(symbol: symbol, verdict: verdict, size: 26)
+            SymbolTile(symbol: symbol, color: color, size: 26)
             Text(title).font(.system(size: 13, weight: .medium))
             if let count { Text(count).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).monospacedDigit() }
             Spacer()
-            Text(note).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+            Text(note).font(ModaTypography.caption).foregroundStyle(danger ? ModaTheme.danger : ModaTheme.quiet)
         }
         .frame(minHeight: 34)
         .accessibilityElement(children: .combine)

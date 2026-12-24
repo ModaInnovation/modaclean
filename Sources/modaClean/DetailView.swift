@@ -13,6 +13,9 @@ struct DetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         heading(item)
+                        if item.isPermanentTrashDelete {
+                            permanentTrashWarning
+                        }
                         if let verdict = item.verdict { conclusion(item, verdict) }
                         space(item)
                         facts(item)
@@ -27,7 +30,7 @@ struct DetailView: View {
             } else {
                 VStack(spacing: 6) {
                     Text(tr("选一项查看依据", "Pick an item to see why")).font(ModaTypography.body)
-                    Text(tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")).font(.system(size: 11)).multilineTextAlignment(.center)
+                    Text(returnHint).font(.system(size: 11)).multilineTextAlignment(.center)
                 }
                 .foregroundStyle(ModaTheme.quiet)
                 .padding(20)
@@ -36,6 +39,35 @@ struct DetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ModaTheme.surfaceWindow)
+    }
+
+    private var returnHint: String {
+        switch model.page {
+        case .largeFiles:
+            tr("↑ ↓ 移动，空格选中，回车快速查看", "↑ ↓ to move, Space to select, Return to Quick Look")
+        case .customFolder:
+            tr("↑ ↓ 移动，空格选中，回车打开目录或在访达中显示", "↑ ↓ to move, Space to select, Return to open folder or show in Finder")
+        default:
+            tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")
+        }
+    }
+
+    private var permanentTrashWarning: some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(ModaTheme.danger)
+                .accessibilityHidden(true)
+            Text(tr("选中此项将从废纸篓永久删除（无法撤销）。", "Selecting this item will permanently delete it from Trash (cannot be undone)."))
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ModaTheme.danger.opacity(0.08), in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.danger.opacity(0.32), lineWidth: 0.75))
     }
 
     private func heading(_ item: Item) -> some View {
@@ -72,7 +104,6 @@ struct DetailView: View {
         }
     }
 
-    /// 会丢什么，直接给数字。
     @ViewBuilder private func unsaved(_ item: Item) -> some View {
         let counts: [(Reason, Int, String)] = item.reasons.compactMap { reason in
             switch reason {
@@ -105,9 +136,9 @@ struct DetailView: View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                Text(tr("能腾出", "Frees")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+                Text(item.kind == .largeFile ? tr("占用空间", "Size") : tr("能腾出", "Frees")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
                 Spacer()
-                Text(Wording.size(item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                Text(Wording.size(item.kind == .largeFile ? item.size : item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
             }
             if item.size - item.freed > 10_000_000 {
                 GeometryReader { space in
@@ -133,9 +164,11 @@ struct DetailView: View {
     @ViewBuilder private func facts(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if let agent = item.agent { fact(tr("来自", "From"), Wording.agent(agent)) }
+            if let fileKind = item.fileKind { fact(tr("类型", "Kind"), Wording.category(fileKind)) }
             if let remote = item.repositories.first?.remote { fact(tr("仓库", "Repository"), remote.hasPrefix("github.com/") ? String(remote.dropFirst(11)) : remote) }
             if let branch = item.repositories.first?.branch { fact(tr("分支", "Branch"), branch) }
-            if let date = item.modified { fact(tr("最后改动", "Last changed"), Wording.ago(date)) }
+            if let date = item.modified { fact(tr("最后改动", "Last modified"), Wording.date(date)) }
+            if let accessed = item.accessed { fact(tr("上次打开", "Last accessed"), Wording.date(accessed)) }
             fact(tr("文件数", "Files"), item.files.formatted())
         }
     }
@@ -149,10 +182,29 @@ struct DetailView: View {
         .font(ModaTypography.caption)
     }
 
+    private func isPreviewableFile(_ item: Item) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDir) else { return false }
+        return !isDir.boolValue
+    }
+
+    private func canRescue(_ item: Item) -> Bool {
+        guard item.verdict == .keep, item.reasons.allSatisfy(\.canBeRescued) else { return false }
+        return item.kind == .temporary || item.kind == .worktree || (item.kind == .folderItem && !item.repositories.isEmpty)
+    }
+
     @ViewBuilder private func actions(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            if item.verdict == .keep, item.reasons.allSatisfy(\.canBeRescued) {
+            if canRescue(item) {
                 Button(tr("先保全，再清理…", "Save the work, then clean…")) { rescue(item) }.buttonStyle(ActionStyle(prominent: true))
+            }
+            if isPreviewableFile(item) {
+                Button {
+                    QuickLookCoordinator.shared.preview(item.path)
+                } label: {
+                    Label(tr("快速查看", "Quick Look"), systemImage: "eye")
+                }
+                .buttonStyle(ActionStyle(size: .small))
             }
             HStack(spacing: 8) {
                 Button(tr("在访达中显示", "Show in Finder")) { reveal(item) }

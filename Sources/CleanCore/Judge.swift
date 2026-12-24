@@ -40,6 +40,25 @@ enum Judge {
             } else if facts.loose > 0 {
                 reasons.append(.looseFiles(facts.loose))
             }
+        case .appCache:
+            reasons.append(.appCache)
+        case .browserCache:
+            reasons.append(.browserCache)
+        case .appLog:
+            reasons.append(.appLog)
+        case .oldInstaller:
+            if facts.age > MacJunkScanner.installerSafeAge {
+                reasons.append(.oldInstaller(max(8, Int(facts.age / 86400))))
+            } else {
+                reasons.append(.recentInstaller)
+            }
+        case .trashItem:
+            reasons.append(.inTrash)
+        case .largeFile:
+            reasons.append(.largeFile)
+        case .folderItem:
+            for repository in facts.repositories { reasons += self.reasons(repository) }
+            reasons.append(.customFolderEntry)
         }
         return merge(reasons)
     }

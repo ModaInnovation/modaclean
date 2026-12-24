@@ -1,18 +1,57 @@
+import AppKit
 import Darwin
 import Foundation
 import os
 
-/// 当前进程占用的路径，以及 Agent 会话用过的目录。
-struct Activity {
-    /// 工作目录到进程名：Agent、终端和开发服务器正在这里干活。
-    var working: [String: String] = [:]
-    /// 已打开的文件到进程名。编辑器会一直开着项目文件夹来监听变化，不代表在干活。
-    var open: [String: String] = [:]
-    /// 正在运行的应用，例如 Google Chrome.app。
-    var runningApps: Set<String> = []
+/// Snapshot of a running GUI/background application for matching caches and logs.
+public struct RunningAppInfo: Sendable, Hashable {
+    public var name: String
+    public var bundleIdentifier: String?
+    public var executableName: String?
 
-    static func current() -> Activity {
+    public init(name: String, bundleIdentifier: String? = nil, executableName: String? = nil) {
+        self.name = name
+        self.bundleIdentifier = bundleIdentifier
+        self.executableName = executableName
+    }
+}
+
+/// Active process working directories, open file descriptors, and running apps.
+struct Activity {
+    /// Working directory -> process name (agents, terminals, dev servers).
+    var working: [String: String] = [:]
+    /// Open file path -> process name.
+    var open: [String: String] = [:]
+    /// Running app bundle names, e.g. `Google Chrome.app`.
+    var runningApps: Set<String> = []
+    /// Running apps with bundle IDs and executable names.
+    var runningAppInfos: [RunningAppInfo] = []
+    /// Non-`.app` running executable basenames (length >= 3) for exact cache/log matching.
+    var runningExecutables: Set<String> = []
+
+    static func current(runningAppsOverride: [RunningAppInfo]? = nil) -> Activity {
         var activity = Activity()
+        if let override = runningAppsOverride {
+            activity.runningAppInfos = override
+            for app in override {
+                activity.runningApps.insert(app.name.hasSuffix(".app") ? app.name : app.name + ".app")
+            }
+        } else {
+            let selfPID = getpid()
+            for app in NSWorkspace.shared.runningApplications where app.processIdentifier != selfPID {
+                let execName = app.executableURL?.lastPathComponent
+                let displayName = app.localizedName ?? execName ?? app.bundleIdentifier ?? ""
+                if !displayName.isEmpty || app.bundleIdentifier != nil || execName != nil {
+                    activity.runningAppInfos.append(
+                        RunningAppInfo(name: displayName, bundleIdentifier: app.bundleIdentifier, executableName: execName)
+                    )
+                }
+                if let bundleName = app.bundleURL?.lastPathComponent, bundleName.hasSuffix(".app") {
+                    activity.runningApps.insert(bundleName)
+                }
+            }
+        }
+
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
         for pid in pids.prefix(max(0, count)) where pid > 0 && pid != getpid() {
@@ -21,7 +60,13 @@ struct Activity {
             let executable = String(cString: buffer)
             let parts = executable.split(separator: "/")
             let app = parts.first { $0.hasSuffix(".app") }
-            if let app { activity.runningApps.insert(String(app)) }
+            if runningAppsOverride == nil {
+                if let app {
+                    activity.runningApps.insert(String(app))
+                } else if let exec = parts.last, exec.count >= 3 {
+                    activity.runningExecutables.insert(String(exec))
+                }
+            }
             let name = app.map { String($0.dropLast(4)) } ?? parts.last.map(String.init) ?? "?"
 
             var directories = proc_vnodepathinfo()
@@ -34,9 +79,9 @@ struct Activity {
         return activity
     }
 
-    /// 正在使用这个文件夹的程序。
+    /// Process currently using `path` (CWD or open file descriptor).
     func user(of path: String) -> String? { Self.find(path, in: working) ?? Self.find(path, in: open) }
-    /// 正在这个项目里干活的程序。
+    /// Process whose CWD is inside `path`.
     func worker(in path: String) -> String? { Self.find(path, in: working) }
 
     func runningBrowser(_ path: String) -> String? {
@@ -49,9 +94,97 @@ struct Activity {
         return nil
     }
 
-    /// 清理时逐项检查，短时间内不重复列举全部进程。
-    static func recent() -> Activity {
-        cache.withLock { cached in
+    /// Matches a cache/log entry name or open path against currently running applications.
+    func runningApp(
+        forCacheName name: String,
+        path: String,
+        browserBundleIDs: [String] = [],
+        browserNames: [String] = []
+    ) -> String? {
+        let lowerBundleIDs = Set(browserBundleIDs.map { $0.lowercased() })
+        let lowerBrowserNames = Set(browserNames.map(Self.normalize))
+
+        // 1. Explicit browser bundle ID / name match.
+        if !lowerBundleIDs.isEmpty || !lowerBrowserNames.isEmpty {
+            for info in runningAppInfos {
+                if let bid = info.bundleIdentifier?.lowercased(), lowerBundleIDs.contains(bid) {
+                    return info.name.isEmpty ? bid : info.name
+                }
+                if !info.name.isEmpty, lowerBrowserNames.contains(Self.normalize(info.name)) {
+                    return info.name
+                }
+                if let exec = info.executableName, lowerBrowserNames.contains(Self.normalize(exec)) {
+                    return info.name.isEmpty ? exec : info.name
+                }
+            }
+            for app in runningApps {
+                let stripped = app.hasSuffix(".app") ? String(app.dropLast(4)) : app
+                if lowerBrowserNames.contains(Self.normalize(stripped)) {
+                    return stripped
+                }
+            }
+        }
+
+        // 2. Bundle ID match (exact, helper suffix stripped, or dotted prefix).
+        var cleaned = name
+        let helperSuffixes = [".shipit", "-updater", ".helper", "-helper", ".cache", "-cache", "_cache"]
+        for _ in 0..<2 {
+            let lower = cleaned.lowercased()
+            if let suffix = helperSuffixes.first(where: { lower.hasSuffix($0) }) {
+                cleaned = String(cleaned.dropLast(suffix.count))
+            } else {
+                break
+            }
+        }
+        let lowerCleaned = cleaned.lowercased()
+        for info in runningAppInfos {
+            guard let bid = info.bundleIdentifier?.lowercased(), !bid.isEmpty else { continue }
+            if lowerCleaned == bid
+                || lowerCleaned.hasPrefix(bid + ".")
+                || (lowerCleaned.contains(".") && bid.hasPrefix(lowerCleaned + ".")) {
+                return info.name.isEmpty ? (info.bundleIdentifier ?? cleaned) : info.name
+            }
+        }
+
+        // 3. Normalized display name or executable match (min length 3 avoids short false positives).
+        let normalizedCache = Self.normalize(cleaned)
+        if normalizedCache.count >= 3 {
+            for info in runningAppInfos {
+                let normName = Self.normalize(info.name)
+                if normName.count >= 3, normalizedCache == normName {
+                    return info.name
+                }
+                if let exec = info.executableName {
+                    let normExec = Self.normalize(exec)
+                    if normExec.count >= 3, normalizedCache == normExec {
+                        return info.name.isEmpty ? exec : info.name
+                    }
+                }
+            }
+            for app in runningApps {
+                let stripped = app.hasSuffix(".app") ? String(app.dropLast(4)) : app
+                let normApp = Self.normalize(stripped)
+                if normApp.count >= 3, normalizedCache == normApp {
+                    return stripped
+                }
+            }
+            for exec in runningExecutables where exec.lowercased() == lowerCleaned {
+                return exec
+            }
+        }
+
+        // 4. Open file descriptor or working directory fallback.
+        return user(of: path)
+    }
+
+    private static func normalize(_ raw: String) -> String {
+        raw.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// Cached snapshot for rapid per-item pre-clean checks. Bypasses cache when override is supplied.
+    static func recent(runningAppsOverride: [RunningAppInfo]? = nil) -> Activity {
+        if runningAppsOverride != nil { return current(runningAppsOverride: runningAppsOverride) }
+        return cache.withLock { cached in
             if let cached, -cached.0.timeIntervalSinceNow < 1 { return cached.1 }
             let activity = current()
             cached = (Date(), activity)
@@ -88,7 +221,7 @@ struct Activity {
 }
 
 enum AgentSessions {
-    /// 只取会话记录开头的工作目录，不读取对话内容。
+    /// Reads only the working directory from the head of session logs.
     static func folders(home: String) -> [String: Agent] {
         var files: [(String, Agent)] = []
         let manager = FileManager.default
@@ -117,7 +250,6 @@ enum AgentSessions {
 
     static func workingDirectory(_ head: Data) -> String? {
         guard let start = head.range(of: Data(#""cwd":""#.utf8))?.upperBound, let end = head[start...].firstIndex(of: UInt8(ascii: "\"")) else { return nil }
-        // 借 JSON 解析还原转义字符。
         return try? JSONDecoder().decode(String.self, from: Data("\"".utf8) + head[start..<end] + Data("\"".utf8))
     }
 }

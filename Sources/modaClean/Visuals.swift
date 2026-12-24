@@ -1,3 +1,4 @@
+import AppKit
 import CleanCore
 import ModaAppCore
 import ModaDesign
@@ -6,31 +7,43 @@ import SwiftUI
 /// 颜色只表达「该怎么处理」，类型用图标区分。两种含义都用颜色时，色盲用户分不开，看着也乱。
 /// 会被清理的用品牌靛蓝，和勾选框、主按钮是同一种含义。改动后须重新校验色觉差异和文字对比度。
 extension Verdict {
-    /// 文字和图标。
+    private static let reviewNSColor = ModaTheme.dynamicNSColor(
+        name: "modaClean.review",
+        light: NSColor(hex: 0xA8590B),
+        dark: NSColor(hex: 0xF5B04A),
+        lightHighContrast: NSColor(hex: 0x824100),
+        darkHighContrast: NSColor(hex: 0xFFC766)
+    )
+    private static let keepNSColor = ModaTheme.dynamicNSColor(
+        name: "modaClean.keep",
+        light: NSColor(hex: 0xB0326B),
+        dark: NSColor(hex: 0xFF93BC),
+        lightHighContrast: NSColor(hex: 0x8A1C50),
+        darkHighContrast: NSColor(hex: 0xFFB0CE)
+    )
+    private static let safeColorToken = Color(nsColor: ModaTheme.nsAccentText)
+    private static let reviewColorToken = Color(nsColor: reviewNSColor)
+    private static let keepColorToken = Color(nsColor: keepNSColor)
+    private static let inUseColorToken = Color(nsColor: ModaTheme.nsQuiet)
+
+    /// Cached dynamic text/icon color token for this verdict.
     var nsColor: NSColor {
         switch self {
         case .safe: ModaTheme.nsAccentText
-        case .review:
-            ModaTheme.dynamicNSColor(
-                name: "modaClean.review",
-                light: NSColor(hex: 0xA8590B),
-                dark: NSColor(hex: 0xF5B04A),
-                lightHighContrast: NSColor(hex: 0x824100),
-                darkHighContrast: NSColor(hex: 0xFFC766)
-            )
-        case .keep:
-            ModaTheme.dynamicNSColor(
-                name: "modaClean.keep",
-                light: NSColor(hex: 0xB0326B),
-                dark: NSColor(hex: 0xFF93BC),
-                lightHighContrast: NSColor(hex: 0x8A1C50),
-                darkHighContrast: NSColor(hex: 0xFFB0CE)
-            )
+        case .review: Self.reviewNSColor
+        case .keep: Self.keepNSColor
         case .inUse: ModaTheme.nsQuiet
         }
     }
 
-    var color: Color { Color(nsColor: nsColor) }
+    var color: Color {
+        switch self {
+        case .safe: Self.safeColorToken
+        case .review: Self.reviewColorToken
+        case .keep: Self.keepColorToken
+        case .inUse: Self.inUseColorToken
+        }
+    }
 
     /// 浅色块的底色。取更亮的同一色相，直接把深色调淡会发灰发脏。
     var glow: Color {
@@ -114,7 +127,7 @@ struct SpaceMap: View {
                 if titled {
                     ForEach(areas, id: \.block.id) { area in
                         if area.frame.width > 90, area.header > 0 {
-                            Label(area.block.verdict.title, systemImage: area.block.verdict.symbol)
+                            Label(area.block.displayTitle, systemImage: area.block.customSymbol ?? area.block.verdict.symbol)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(area.block.verdict.color)
                                 .lineLimit(1)
@@ -175,6 +188,8 @@ private struct TileView: View {
     let hovered: Bool
     let size: CGSize
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
         let shape = UnevenRoundedRectangle(cornerRadii: corners, style: .continuous)
@@ -194,7 +209,7 @@ private struct TileView: View {
                 if size.width > 58, size.height > 32 {
                     label(large).padding(large ? 11 : 7)
                 } else if min(size.width, size.height) > 30 {
-                    Image(systemName: tile.symbol).font(.system(size: 11, weight: .semibold)).foregroundStyle(on ? .white.opacity(0.9) : tile.verdict.color)
+                    tileIcon(pointSize: 11, whiteAlpha: 0.9)
                 }
             }
             .clipShape(shape)
@@ -205,16 +220,61 @@ private struct TileView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
+    private var appearanceName: NSAppearance.Name {
+        switch (colorScheme, colorSchemeContrast) {
+        case (.dark, .increased): .accessibilityHighContrastDarkAqua
+        case (.dark, _): .darkAqua
+        case (_, .increased): .accessibilityHighContrastAqua
+        default: .aqua
+        }
+    }
+
+    private func resolvedIconNSColor(whiteAlpha: CGFloat = 1) -> NSColor {
+        if on { return NSColor.white.withAlphaComponent(whiteAlpha) }
+        let base = tile.verdict.nsColor
+        var resolved = base
+        NSAppearance(named: appearanceName)?.performAsCurrentDrawingAppearance {
+            resolved = base.usingColorSpace(.sRGB) ?? base
+        }
+        return resolved
+    }
+
+    @ViewBuilder private func tileIcon(pointSize: CGFloat, whiteAlpha: CGFloat = 1) -> some View {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold, scale: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [resolvedIconNSColor(whiteAlpha: whiteAlpha)]))
+        if let symbol = NSImage(systemSymbolName: tile.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+            let _ = (symbol.isTemplate = false)
+            Image(nsImage: symbol)
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: tile.symbol)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: pointSize, weight: .semibold))
+                .foregroundStyle(on ? .white.opacity(whiteAlpha) : tile.verdict.color)
+                .accessibilityHidden(true)
+        }
+    }
+
     @ViewBuilder private func label(_ large: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             if size.height > 62 {
-                Image(systemName: tile.symbol).font(.system(size: large ? 17 : 12, weight: .semibold)).foregroundStyle(on ? .white : tile.verdict.color)
+                tileIcon(pointSize: large ? 17 : 12)
                 Spacer(minLength: 0)
             }
-            Text(tile.title).font(.system(size: large ? 14 : 11.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-            if size.height > 44 { Text(Wording.size(tile.bytes)).font(.system(size: large ? 12.5 : 10.5).monospacedDigit()).opacity(on ? 0.9 : 0.75).lineLimit(1).minimumScaleFactor(0.75) }
+            Text(tile.title)
+                .font(.system(size: large ? 14 : 11.5, weight: .semibold))
+                .foregroundStyle(on ? .white : ModaTheme.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if size.height > 44 {
+                Text(Wording.size(tile.bytes))
+                    .font(.system(size: large ? 12.5 : 10.5).monospacedDigit())
+                    .foregroundStyle(on ? .white : ModaTheme.ink)
+                    .opacity(on ? 0.9 : 0.75)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
         }
-        .foregroundStyle(on ? .white : ModaTheme.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }

@@ -61,6 +61,44 @@ struct GitInspector {
         return !output.isEmpty
     }
 
+    struct SubtreeStatus {
+        var modified = 0
+        var untracked = 0
+        var tracked = false
+        var failed = false
+    }
+
+    /// Read-only status check scoped to a subdirectory inside an enclosing Git repository.
+    func inspectSubtree(_ directory: String, in repository: String) -> SubtreeStatus {
+        guard directory.hasPrefix(repository + "/"), !definesPrograms(repository) else {
+            return SubtreeStatus(failed: true)
+        }
+        let rel = String(directory.dropFirst(repository.count + 1))
+        let tracked = hasTrackedFiles(directory, in: repository)
+        guard let data = run(repository, [
+            "status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+            "--", ":(top,icase,literal)" + rel,
+        ]) else {
+            return SubtreeStatus(tracked: tracked, failed: true)
+        }
+        var result = SubtreeStatus(tracked: tracked)
+        var fields = data.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }[...]
+        while let field = fields.popFirst() {
+            switch field.first {
+            case "1", "u":
+                result.modified += 1
+            case "2":
+                result.modified += 1
+                _ = fields.popFirst()
+            case "?":
+                result.untracked += 1
+            default:
+                break
+            }
+        }
+        return result
+    }
+
     /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。
     /// 用户自己在全局配置里装的（例如 Git LFS）不算。
     func definesPrograms(_ path: String) -> Bool {
