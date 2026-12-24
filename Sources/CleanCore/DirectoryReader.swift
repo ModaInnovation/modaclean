@@ -113,4 +113,17 @@ final class DirectoryReader {
         guard status == 0 else { return nil }
         return withUnsafeBytes(of: reply) { $0.loadUnaligned(fromByteOffset: 4, as: Int64.self) }
     }
+
+    /// Reads a single file's allocated on-disk size without following symlinks.
+    static func allocatedSize(_ path: String) -> Int64? {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.fileattr = attrgroup_t(ATTR_FILE_ALLOCSIZE)
+        var reply = (UInt32(0), UInt32(0), UInt32(0), UInt32(0))
+        let status = withUnsafeMutableBytes(of: &reply) {
+            getattrlist(path, &wanted, $0.baseAddress!, $0.count, UInt32(FSOPT_NOFOLLOW))
+        }
+        guard status == 0 else { return nil }
+        return withUnsafeBytes(of: reply) { $0.loadUnaligned(fromByteOffset: 4, as: Int64.self) }
+    }
 }

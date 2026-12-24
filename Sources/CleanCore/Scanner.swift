@@ -11,6 +11,12 @@ public struct ScanOptions: Sendable {
     public var userTemporary: String? = NSTemporaryDirectory()
     /// 实测 6 线程最快，再多只会在内核里互相等待，白占处理器。
     public var threads = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
+    /// Minimum allocated file size discovered by `LargeFileScanner`.
+    public var largeMinBytes: Int64 = 50_000_000
+    /// Additional user-selected folders authorized for custom scanning and cleaning.
+    public var customRoots: [String] = []
+    /// Optional running app override used by tests for deterministic `.inUse` classification.
+    public var runningAppsOverride: [RunningAppInfo]? = nil
 
     /// 只重新检查这几项，不查找新的。清理前用。
     var targets: [Item]?
