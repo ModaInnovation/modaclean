@@ -39,7 +39,6 @@ final class ModelTests: XCTestCase {
         let model = model([safe, review])
         model.toggle(safe)
         model.toggle(review)
-        // 重扫后编号会变，选择按路径保留；变成「有未保存内容」的自动失效。
         model.show(ScanResult(items: [item(7, "/b", .temporary, .keep), item(8, "/a")], bundles: [], stats: ScanStats(), skippedFolders: []), date: Date())
         XCTAssertTrue(model.selection.isEmpty)
     }
@@ -49,7 +48,7 @@ final class ModelTests: XCTestCase {
                            item(2, "/k", .worktree, .keep, freed: 10), item(3, "/k/node_modules", freed: 1000, parent: 2)])
         XCTAssertEqual(Set(model.all.map(\.path)), ["/t", "/k/node_modules"])
         XCTAssertEqual(model.selected.freed, 1110)
-        XCTAssertEqual(model.selected.count, 2, "列表里看得到几项，就说选了几项")
+        XCTAssertEqual(model.selected.count, 2)
     }
 
     func testSharedSpaceOnlyCountsWhenAllCopiesAreSelected() {
@@ -85,7 +84,7 @@ final class ModelTests: XCTestCase {
     func testMapOpensItemEvenWhenFolded() throws {
         let model = model((0..<60).map { item($0, "/p\($0)/x", freed: $0 < 5 ? 100_000_000 : Int64(9_000_000 - $0)) })
         let block = try XCTUnwrap(model.overview.first)
-        XCTAssertEqual(block.bytes, model.all.reduce(0) { $0 + $1.freed }, "合并的一块不能漏算")
+        XCTAssertEqual(block.bytes, model.all.reduce(0) { $0 + $1.freed })
         let tile = try XCTUnwrap(block.tiles.first { $0.item != nil && $0.bytes < 10_000_000 })
         model.open(tile)
         XCTAssertEqual(model.page, .verdict(.safe))
@@ -95,20 +94,115 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(model.isSelected(tile))
     }
 
-    func testLastScanIsRestored() throws {
+    func testLastScanIsRestoredWithoutAutoScanningWhenDisabled() throws {
+        let suite = "modaCleanTests.manualLaunch"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
         let store = ScanStore(url: folder.appendingPathComponent("scan.json"))
-        store.save(.init(date: Date(), includesProtected: false, result: ScanResult(items: [item(0, "/a")], bundles: [], stats: ScanStats(), skippedFolders: [])))
+        // Old scan (> 10 minutes ago) must NOT trigger auto-scan when autoScanOnLaunch is false (default).
+        store.save(.init(date: Date(timeIntervalSinceNow: -3600), includesProtected: false, result: ScanResult(items: [item(0, "/a")], bundles: [], stats: ScanStats(), skippedFolders: [])))
         let mode = try FileManager.default.attributesOfItem(atPath: try XCTUnwrap(store.url).path)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
-        let model = CleanModel(store: store)
+
+        let model = CleanModel(store: store, defaults: defaults)
+        XCTAssertFalse(model.autoScanOnLaunch)
+        XCTAssertEqual(model.mode, .devAI)
         model.start()
-        XCTAssertFalse(model.scanning, "刚扫过，不必重扫")
+        XCTAssertFalse(model.scanning)
         XCTAssertEqual(model.all.map(\.path), ["/a"])
+
+        // When enabled and stale, launch DOES start scanning.
+        let emptyModel = CleanModel(store: ScanStore(url: nil), defaults: defaults)
+        emptyModel.setAutoScanOnLaunch(true)
+        emptyModel.start()
+        XCTAssertTrue(emptyModel.scanning)
+        emptyModel.cancel()
     }
 
-    /// 从扫描到清理、保全、放回，在假的用户目录里走一遍。
+    func testModePersistenceSwitchingPreservesStateAndNeverAutoScans() throws {
+        let suite = "modaCleanTests.modes"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let model = CleanModel(store: ScanStore(url: nil), defaults: defaults)
+        XCTAssertEqual(model.mode, .devAI)
+        model.show(ScanResult(items: [item(0, "/dev/node_modules")], bundles: [], stats: ScanStats(), skippedFolders: []), date: Date())
+        model.mode = .mac
+        XCTAssertFalse(model.scanning)
+        XCTAssertEqual(defaults.string(forKey: CleanModel.modeKey), CleanMode.mac.rawValue)
+
+        let macJunk = Item(id: 0, path: "/tmp/cache", kind: .appCache, label: "DemoCache", freed: 40_000_000, size: 40_000_000, verdict: .safe, reasons: [.appCache])
+        let bigFile = Item(id: 1, path: "/tmp/video.mp4", kind: .largeFile, label: "video.mp4", freed: 200_000_000, size: 200_000_000, modified: Date(timeIntervalSinceNow: -120 * 86400), fileKind: .video, verdict: .review, reasons: [.largeFile])
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [macJunk], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [bigFile], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: ScanStats(),
+            skippedFolders: []
+        ), date: Date())
+        XCTAssertEqual(model.macJunkSummary.count, 1)
+        XCTAssertEqual(model.macLargeSummary.count, 1)
+
+        // Switching back preserves Dev & AI state and does not trigger scan.
+        model.mode = .devAI
+        XCTAssertFalse(model.scanning)
+        XCTAssertEqual(model.summaries[.safe]?.count, 1)
+        model.mode = .mac
+        XCTAssertEqual(model.macJunkSummary.count, 1)
+
+        // New instance restores persisted mode.
+        let reloaded = CleanModel(store: ScanStore(url: nil), defaults: defaults)
+        XCTAssertEqual(reloaded.mode, .mac)
+    }
+
+    func testLargeFileFiltersReactInstantlyWithZeroAutoSelection() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let now = Date()
+        let files = [
+            Item(id: 0, path: "/a/small.mp4", kind: .largeFile, label: "small.mp4", freed: 60_000_000, size: 60_000_000, modified: now, fileKind: .video, verdict: .review, reasons: [.largeFile]),
+            Item(id: 1, path: "/a/mid.dmg", kind: .largeFile, label: "mid.dmg", freed: 250_000_000, size: 250_000_000, modified: now.addingTimeInterval(-60 * 86400), fileKind: .diskImage, verdict: .review, reasons: [.largeFile]),
+            Item(id: 2, path: "/a/huge.zip", kind: .largeFile, label: "huge.zip", freed: 1_500_000_000, size: 1_500_000_000, modified: now.addingTimeInterval(-400 * 86400), fileKind: .archive, verdict: .review, reasons: [.largeFile]),
+        ]
+        model.mode = .mac
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: files, bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: ScanStats(),
+            skippedFolders: []
+        ), date: now)
+
+        // Defaults: 100 MB+, Any time, All kinds, Largest; ZERO pre-selection.
+        XCTAssertEqual(model.largeSizeFilter, .mb100)
+        XCTAssertEqual(model.largeAgeFilter, .any)
+        XCTAssertEqual(model.largeKindFilter, .all)
+        XCTAssertEqual(model.largeSort, .largest)
+        XCTAssertEqual(model.filteredLargeFiles.map(\.label), ["huge.zip", "mid.dmg"])
+        XCTAssertTrue(model.selection.isEmpty)
+
+        model.largeSizeFilter = .mb50
+        XCTAssertEqual(model.filteredLargeFiles.count, 3)
+
+        model.largeAgeFilter = .days30
+        XCTAssertEqual(model.filteredLargeFiles.map(\.label), ["huge.zip", "mid.dmg"])
+
+        model.largeAgeFilter = .year1
+        XCTAssertEqual(model.filteredLargeFiles.map(\.label), ["huge.zip"])
+
+        model.largeAgeFilter = .any
+        model.largeKindFilter = .diskImage
+        XCTAssertEqual(model.filteredLargeFiles.map(\.label), ["mid.dmg"])
+
+        model.largeKindFilter = .all
+        model.largeSort = .name
+        XCTAssertEqual(model.filteredLargeFiles.map(\.label), ["huge.zip", "mid.dmg", "small.mp4"])
+    }
+
     func testCleanRescueAndPutBack() async throws {
         let folder = URL(fileURLWithPath: "/private/tmp/modaclean-model-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -121,7 +215,7 @@ final class ModelTests: XCTestCase {
         try write("home/app/node_modules/x.js", String(repeating: "x", count: 50_000))
         try write("home/kept/package.json", "{}")
         try write("home/kept/node_modules/x.js", String(repeating: "x", count: 50_000))
-        try write("tmp/job/repo/a.txt", "只有这一份")
+        try write("tmp/job/repo/a.txt", "only here")
         let git = Process()
         git.executableURL = URL(fileURLWithPath: try XCTUnwrap(GitInspector.shared).executable)
         git.arguments = ["init", "-q", folder.appendingPathComponent("tmp/job/repo").path]
@@ -150,7 +244,6 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.selected.count, 2)
         model.toggle(try XCTUnwrap(model.all.first { $0.path.contains("/kept/") }))
 
-        // 扫描还没结束就点清理，也要先等它停下。
         model.rescan()
         await model.clean()
         let report = try XCTUnwrap(model.report)
@@ -173,21 +266,33 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: job.path + "/repo/a.txt"))
         XCTAssertEqual(model.history.map(\.restored), [false, true])
 
-        // 取消勾选的，下次打开也记得。
         let next = make()
         next.start()
-        while next.scanning { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(next.scanning, "autoScanOnLaunch defaults to false")
         XCTAssertEqual(next.selected.count, 0)
         XCTAssertEqual(next.history.count, 2)
     }
 
-    func testSidebarPageNavigationClampsAtEnds() {
-        XCTAssertEqual(Page.adjacent(to: .overview, delta: -1), .overview)
-        XCTAssertEqual(Page.adjacent(to: .overview, delta: 1), .verdict(.safe))
-        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: -1), .verdict(.safe))
-        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: 1), .verdict(.keep))
-        XCTAssertEqual(Page.adjacent(to: .updates, delta: -1), .general)
-        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1), .updates)
+    func testSidebarPageNavigationAcrossBothModes() {
+        // Dev & AI mode
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: -1, mode: .devAI), .overview)
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: 1, mode: .devAI), .verdict(.safe))
+        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: -1, mode: .devAI), .verdict(.safe))
+        XCTAssertEqual(Page.adjacent(to: .verdict(.review), delta: 1, mode: .devAI), .verdict(.keep))
+        XCTAssertEqual(Page.adjacent(to: .verdict(.inUse), delta: 1, mode: .devAI), .customFolder)
+        XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .devAI), .history)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .devAI), .general)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .devAI), .updates)
+
+        // Mac mode
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: -1, mode: .mac), .overview)
+        XCTAssertEqual(Page.adjacent(to: .overview, delta: 1, mode: .mac), .macJunk)
+        XCTAssertEqual(Page.adjacent(to: .macJunk, delta: 1, mode: .mac), .largeFiles)
+        XCTAssertEqual(Page.adjacent(to: .largeFiles, delta: 1, mode: .mac), .customFolder)
+        XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .mac), .history)
+        XCTAssertEqual(Page.adjacent(to: .history, delta: 1, mode: .mac), .general)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .mac), .general)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .mac), .updates)
     }
 
     func testMainWindowMatchesModaShellStyle() {
@@ -220,9 +325,10 @@ final class ModelTests: XCTestCase {
         }
     }
 
-    /// 用本机真实数据出图并计时：MODACLEAN_RENDER=<目录> swift test --filter testRenderPages
+    /// Render representative UI screenshots using `MODACLEAN_RENDER=<dir> swift test --filter testRenderPages`.
     func testRenderPages() async throws {
-        guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_RENDER"] else { throw XCTSkip("未指定截图目录") }
+        guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_RENDER"] else { throw XCTSkip("MODACLEAN_RENDER not set") }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         _ = NSApplication.shared
         let previousIcon = NSApplication.shared.applicationIconImage
         defer { NSApplication.shared.applicationIconImage = previousIcon }
@@ -237,59 +343,97 @@ final class ModelTests: XCTestCase {
             }
         }
         ModaTheme.registerBrandFont()
-        ModaLocale.shared.preference = .chinese
-        // MODACLEAN_RESULT=<存档> 直接用已有的扫描结果，不重扫。官网截图用编造的数据，不能露出真实项目。
-        let saved = try ProcessInfo.processInfo.environment["MODACLEAN_RESULT"].map { try XCTUnwrap(ScanStore(url: URL(fileURLWithPath: $0)).load()) }
-        let cache = URL(fileURLWithPath: directory).appendingPathComponent("scan.json")
-        let model = CleanModel(store: ScanStore(url: cache))
-        let clock = ContinuousClock(), start = clock.now
-        if let saved { model.show(saved.result, date: Date()) } else { model.rescan() }
-        var first: Duration?, half: Duration?, timeline: [(Duration, Int64)] = [], longest = Duration.zero, last = clock.now, shot = false
-        while model.scanning {
-            try await Task.sleep(for: .milliseconds(16))
-            longest = max(longest, clock.now - last)
-            last = clock.now
-            let freed = model.summaries[.safe]?.freed ?? 0
-            if first == nil, freed > 0 { first = clock.now - start }
-            timeline.append((clock.now - start, freed))
-            if !shot, freed > 15_000_000_000 {
-                shot = true
-                try await render(MainView(model: model), false, "\(directory)/scanning.png")
-                last = clock.now
-            }
-        }
-        if let total = timeline.last { half = timeline.first { $0.1 * 2 >= total.1 }?.0 }
-        print("首个结果", first as Any, "一半空间", half as Any, "全部", clock.now - start, "主线程最长停顿", longest)
-        let rebuild = clock.measure { model.query = "a"; model.query = "" }
-        print("重建列表两次", rebuild, "项目数", model.all.count)
 
-        for (language, dark) in [(ModaLanguage.chinese, false), (.english, true), (.english, false)] {
-            let look = (language == .chinese ? "zh" : "en") + (dark ? "-dark" : "-light")
-            ModaLocale.shared.preference = language
-            model.page = .overview
-            try await render(MainView(model: model), dark, "\(directory)/overview-\(look).png")
-            for (page, name) in [(Page.history, "history"), (.general, "general"), (.updates, "updates")] {
-                model.page = page
-                try await render(MainView(model: model), dark, "\(directory)/\(name)-\(look).png")
-            }
-            for verdict in Verdict.allCases {
-                model.section = verdict
-                model.move(1)
-                if verdict == .safe { model.move(1) }
-                try await render(MainView(model: model), dark, "\(directory)/\(verdict.rawValue)-\(look).png")
-            }
-            model.section = .keep
-            model.move(1)
-            let held = try XCTUnwrap(model.all.first { $0.reasons.count > 2 } ?? model.focusedItem)
-            model.focused = held.path
-            try await render(MainView(model: model), dark, "\(directory)/unsaved-\(look).png")
-            try await render(PlanSheet(plan: .clean, model: model), dark, "\(directory)/plan-\(look).png", nil)
-            try await render(PlanSheet(plan: .rescue(held), model: model), dark, "\(directory)/rescue-\(look).png", nil)
+        let demo = CleanModel(store: ScanStore(url: nil))
+        let now = Date()
+        let junkItems = [
+            Item(id: 0, path: "/Users/demo/Library/Caches/com.figma.Desktop", kind: .appCache, label: "com.figma.Desktop", freed: 1_820_000_000, size: 1_820_000_000, files: 1420, modified: now.addingTimeInterval(-3 * 86400), verdict: .safe, reasons: [.appCache]),
+            Item(id: 1, path: "/Users/demo/Library/Caches/com.spotify.client", kind: .appCache, label: "com.spotify.client", freed: 940_000_000, size: 940_000_000, files: 680, modified: now.addingTimeInterval(-1 * 86400), verdict: .inUse, reasons: [.appRunning("Spotify")]),
+            Item(id: 2, path: "/Users/demo/Library/Caches/Google/Chrome", kind: .browserCache, label: "Google Chrome", freed: 2_310_000_000, size: 2_310_000_000, files: 4120, modified: now.addingTimeInterval(-2 * 86400), verdict: .safe, reasons: [.browserCache]),
+            Item(id: 3, path: "/Users/demo/Library/Caches/Firefox/Profiles/default/cache2", kind: .browserCache, label: "Firefox", freed: 640_000_000, size: 640_000_000, files: 910, modified: now.addingTimeInterval(-4 * 86400), verdict: .safe, reasons: [.browserCache]),
+            Item(id: 4, path: "/Users/demo/Library/Logs/CoreSimulator", kind: .appLog, label: "CoreSimulator", freed: 410_000_000, size: 410_000_000, files: 120, modified: now.addingTimeInterval(-5 * 86400), verdict: .safe, reasons: [.appLog]),
+            Item(id: 5, path: "/Users/demo/Downloads/Xcode-16-Beta.dmg", kind: .oldInstaller, label: "Xcode-16-Beta.dmg", freed: 3_150_000_000, size: 3_150_000_000, files: 1, modified: now.addingTimeInterval(-19 * 86400), fileKind: .diskImage, verdict: .safe, reasons: [.oldInstaller(19)]),
+            Item(id: 6, path: "/Users/demo/.Trash/old-export.zip", kind: .trashItem, label: "old-export.zip", freed: 780_000_000, size: 780_000_000, files: 1, modified: now.addingTimeInterval(-7 * 86400), fileKind: .archive, verdict: .review, reasons: [.inTrash]),
+        ]
+        let largeItems = [
+            Item(id: 10, path: "/Users/demo/Movies/Keynote-Capture.mov", kind: .largeFile, label: "Keynote-Capture.mov", freed: 4_620_000_000, size: 4_620_000_000, files: 1, modified: now.addingTimeInterval(-140 * 86400), accessed: now.addingTimeInterval(-90 * 86400), mainType: "mov", fileKind: .video, verdict: .review, reasons: [.largeFile]),
+            Item(id: 11, path: "/Users/demo/Archive/design-backup-2025.zip", kind: .largeFile, label: "design-backup-2025.zip", freed: 2_840_000_000, size: 2_840_000_000, files: 1, modified: now.addingTimeInterval(-220 * 86400), accessed: now.addingTimeInterval(-210 * 86400), mainType: "zip", fileKind: .archive, verdict: .review, reasons: [.largeFile]),
+            Item(id: 12, path: "/Users/demo/Downloads/ubuntu-24.04-desktop.iso", kind: .largeFile, label: "ubuntu-24.04-desktop.iso", freed: 5_900_000_000, size: 5_900_000_000, files: 1, modified: now.addingTimeInterval(-45 * 86400), accessed: now.addingTimeInterval(-45 * 86400), mainType: "iso", fileKind: .diskImage, verdict: .review, reasons: [.largeFile]),
+            Item(id: 13, path: "/Users/demo/Photos/Exports/studio-shoot-raw.psd", kind: .largeFile, label: "studio-shoot-raw.psd", freed: 1_120_000_000, size: 1_120_000_000, files: 1, modified: now.addingTimeInterval(-380 * 86400), accessed: now.addingTimeInterval(-360 * 86400), mainType: "psd", fileKind: .audioImage, verdict: .review, reasons: [.largeFile]),
+        ]
+        var macStats = ScanStats()
+        macStats.files = 27640
+        macStats.directories = 1630
+        macStats.seconds = 4.2
+        demo.showMac(MacScanResult(
+            junk: ScanResult(items: junkItems, bundles: [], stats: macStats, skippedFolders: ["/Users/demo/Downloads"]),
+            large: ScanResult(items: largeItems, bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: macStats,
+            skippedFolders: ["/Users/demo/Downloads"]
+        ), date: now)
+
+        let customItems = [
+            Item(id: 20, path: "/Volumes/SSD/Work/client-web", kind: .folderItem, label: "client-web", freed: 3_400_000_000, size: 3_400_000_000, files: 8420, modified: now.addingTimeInterval(-60 * 86400), repositories: [Repository(path: "/Volumes/SSD/Work/client-web")], verdict: .keep, reasons: [.uncommitted(3), .localCommits(2)]),
+            Item(id: 21, path: "/Volumes/SSD/Work/client-web/node_modules", kind: .artifact, label: "node_modules", freed: 1_950_000_000, size: 1_950_000_000, files: 24100, modified: now.addingTimeInterval(-60 * 86400), verdict: .safe, reasons: [.regenerable]),
+            Item(id: 22, path: "/Volumes/SSD/Work/promo-renders", kind: .folderItem, label: "promo-renders", freed: 5_200_000_000, size: 5_200_000_000, files: 42, modified: now.addingTimeInterval(-120 * 86400), verdict: .review, reasons: [.customFolderEntry]),
+            Item(id: 23, path: "/Volumes/SSD/Work/demo-reel.mov", kind: .largeFile, label: "demo-reel.mov", freed: 2_100_000_000, size: 2_100_000_000, files: 1, modified: now.addingTimeInterval(-95 * 86400), mainType: "mov", fileKind: .video, verdict: .review, reasons: [.largeFile]),
+        ]
+        demo.showCustom(CustomFolderScanResult(
+            roots: ["/Volumes/SSD/Work"],
+            items: customItems,
+            childrenByDirectory: ["/Volumes/SSD/Work": customItems],
+            bundles: [],
+            stats: ScanStats()
+        ), date: now)
+
+        // 1. Dev & AI idle landing (EN Light)
+        ModaLocale.shared.preference = .english
+        demo.mode = .devAI
+        demo.page = .overview
+        try await render(MainView(model: demo), false, "\(directory)/01-dev-idle-en-light.png", AppController.windowSize)
+
+        // 2. Mac Overview / System Junk (zh-Hans Light)
+        ModaLocale.shared.preference = .chinese
+        demo.mode = .mac
+        demo.page = .overview
+        try await render(MainView(model: demo), false, "\(directory)/02-mac-overview-zh-light.png", AppController.windowSize)
+
+        // 3. Large & Old Files (EN Dark)
+        ModaLocale.shared.preference = .english
+        demo.mode = .mac
+        demo.page = .largeFiles
+        demo.focused = largeItems[2].path
+        try await render(MainView(model: demo), true, "\(directory)/03-large-files-en-dark.png", AppController.windowSize)
+
+        // 4. Custom Folder (zh-Hans Dark)
+        ModaLocale.shared.preference = .chinese
+        demo.mode = .mac
+        demo.page = .customFolder
+        demo.focused = customItems[0].path
+        try await render(MainView(model: demo), true, "\(directory)/04-custom-folder-zh-dark.png", AppController.windowSize)
+
+        // Self-check extras (General settings & Trash warning sheet) — cleaned up or kept separate.
+        if ProcessInfo.processInfo.environment["MODACLEAN_RENDER_EXTRAS"] == "1" {
+            ModaLocale.shared.preference = .english
+            demo.mode = .mac
+            demo.page = .general
+            try await render(MainView(model: demo), false, "\(directory)/extra-general-en-light.png", AppController.windowSize)
+
+            demo.page = .macJunk
+            demo.focused = junkItems[6].path
+            demo.toggle(junkItems[6])
+            try await render(PlanSheet(plan: .clean, model: demo), false, "\(directory)/extra-trash-plan-en-light.png", nil)
+
+            ModaLocale.shared.preference = .chinese
+            demo.page = .general
+            try await render(MainView(model: demo), true, "\(directory)/extra-general-zh-dark.png", AppController.windowSize)
         }
+
         ModaLocale.shared.preference = .system
     }
 
-    private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = AppController.windowSize) async throws {
+    private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []
         let frame = CGRect(origin: .zero, size: size ?? host.fittingSize)
