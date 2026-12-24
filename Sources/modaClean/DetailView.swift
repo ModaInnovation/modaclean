@@ -8,29 +8,34 @@ struct DetailView: View {
     let rescue: (Item) -> Void
 
     var body: some View {
-        if let item = model.focusedItem {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    heading(item)
-                    if let verdict = item.verdict { conclusion(item, verdict) }
-                    space(item)
-                    facts(item)
-                    actions(item)
+        SwiftUI.Group {
+            if let item = model.focusedItem {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        heading(item)
+                        if let verdict = item.verdict { conclusion(item, verdict) }
+                        space(item)
+                        facts(item)
+                        actions(item)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, ModaSettingsLayout.titleBarHeight)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 36)
-                .padding(.bottom, 16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                VStack(spacing: 6) {
+                    Text(tr("选一项查看依据", "Pick an item to see why")).font(ModaTypography.body)
+                    Text(tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")).font(.system(size: 11)).multilineTextAlignment(.center)
+                }
+                .foregroundStyle(ModaTheme.quiet)
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        } else {
-            VStack(spacing: 6) {
-                Text(tr("选一项查看依据", "Pick an item to see why")).font(ModaTypography.body)
-                Text(tr("↑ ↓ 移动，空格选中，回车在访达中显示", "↑ ↓ to move, Space to select, Return to show in Finder")).font(.system(size: 11)).multilineTextAlignment(.center)
-            }
-            .foregroundStyle(ModaTheme.quiet)
-            .padding(20)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ModaTheme.surfaceWindow)
     }
 
     private func heading(_ item: Item) -> some View {
@@ -87,7 +92,8 @@ struct DetailView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
-                    .background(ModaTheme.card, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+                    .background(ModaTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous).strokeBorder(ModaTheme.separator, lineWidth: 0.75))
                     .accessibilityElement(children: .combine)
                 }
             }
@@ -96,6 +102,7 @@ struct DetailView: View {
 
     @ViewBuilder private func space(_ item: Item) -> some View {
         let color = (item.verdict ?? .inUse).color
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
                 Text(tr("能腾出", "Frees")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
@@ -119,7 +126,8 @@ struct DetailView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
+        .background(ModaTheme.surfaceElevated, in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
     }
 
     @ViewBuilder private func facts(_ item: Item) -> some View {

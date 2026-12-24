@@ -25,10 +25,9 @@ struct OverviewView: View {
                 caption
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.top, 34)
+        .padding(.horizontal, ModaSettingsLayout.contentInset)
+        .padding(.top, ModaSettingsLayout.titleBarHeight)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .top) { PageWash(color: Verdict.safe.glow) }
     }
 
     private var headline: some View {
@@ -77,17 +76,5 @@ struct OverviewView: View {
         .foregroundStyle(ModaTheme.quiet)
         .lineLimit(1)
         .frame(height: 30)
-    }
-}
-
-/// 每一页顶部很淡的一层颜色，让人知道自己在哪类内容里。
-struct PageWash: View {
-    let color: Color
-
-    var body: some View {
-        LinearGradient(colors: [color.opacity(0.08), color.opacity(0)], startPoint: .top, endPoint: .bottom)
-            .frame(height: 200)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
     }
 }

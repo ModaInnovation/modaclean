@@ -8,27 +8,37 @@ import SwiftUI
 /// 设置和更新放在主窗口里，不另开窗口。
 struct SettingsPage<Content: View>: View {
     let title: String
-    let symbol: String
+    var subtitle: String?
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 12) {
-                SymbolTile(symbol: symbol, color: ModaTheme.accentText, size: 42)
-                Text(title).font(ModaTypography.pageTitle).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(ModaTypography.pageTitle)
+                    .frame(height: ModaSettingsLayout.headingHeight)
+                    .accessibilityAddTraits(.isHeader)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(ModaTypography.caption)
+                        .foregroundStyle(ModaTheme.textSecondary)
+                        .padding(.top, -6)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 34)
-            .padding(.bottom, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, ModaSettingsLayout.titleBarHeight)
+            .padding(.bottom, 10)
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) { content }
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 24)
-                    .frame(maxWidth: 720, alignment: .leading)
+                VStack(alignment: .leading, spacing: ModaSpacing.lg) { content }
+                    .frame(maxWidth: 860, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 20)
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.automatic)
         }
+        .padding(.horizontal, ModaSettingsLayout.contentInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .top) { PageWash(color: ModaTheme.accent) }
     }
 }
 
@@ -36,8 +46,8 @@ struct GeneralPage: View {
     let model: CleanModel
 
     var body: some View {
-        SettingsPage(title: tr("通用"), symbol: "gearshape") {
-            ModaSettingsSection(tr("界面")) {
+        SettingsPage(title: tr("通用")) {
+            ModaSettingsSection(tr("外观与语言", "Appearance & Language")) {
                 ModaAppearanceRow()
                 ModaSettingsDivider()
                 ModaLanguageRow()
@@ -68,10 +78,10 @@ struct GeneralPage: View {
 
 struct UpdatesPage: View {
     var body: some View {
-        SettingsPage(title: tr("更新"), symbol: "arrow.triangle.2.circlepath") {
+        SettingsPage(title: tr("更新")) {
             ModaUpdateView(
                 productSuffix: "Clean",
-                appIcon: NSApplication.shared.applicationIconImage,
+                appIcon: AppController.appIcon,
                 repositoryURL: URL(string: "https://github.com/ModaInnovation/modaclean")!,
                 releasesURL: URL(string: "https://github.com/ModaInnovation/modaclean/releases")!
             )

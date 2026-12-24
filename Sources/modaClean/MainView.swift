@@ -18,8 +18,8 @@ struct MainView: View {
     var body: some View {
         HStack(spacing: 0) {
             Sidebar(model: model)
-                .frame(width: 204)
-            Rectangle().fill(ModaTheme.line).frame(width: 1)
+                .frame(width: 200)
+            Rectangle().fill(ModaTheme.separator).frame(width: 0.75)
             VStack(spacing: 0) {
                 if model.page == .overview {
                     OverviewView(model: model)
@@ -35,22 +35,24 @@ struct MainView: View {
                         map
                         list
                     }
-                    .background(alignment: .top) { PageWash(color: model.section.glow) }
                 }
                 if model.page != .general, model.page != .updates {
-                    Rectangle().fill(ModaTheme.line).frame(height: 1)
+                    Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                     footer
                 }
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ModaTheme.surfaceWindow)
             if case .verdict = model.page {
-                Rectangle().fill(ModaTheme.line).frame(width: 1)
+                Rectangle().fill(ModaTheme.separator).frame(width: 0.75)
                 DetailView(model: model) { sheet = .rescue($0) }
                     .frame(width: 280)
             }
         }
-        .foregroundStyle(ModaTheme.ink)
-        .background(ModaTheme.canvas)
+        .foregroundStyle(ModaTheme.textPrimary)
+        .tint(ModaTheme.accentFill)
+        .ignoresSafeArea()
+        .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: model.page)
         .sheet(item: $sheet) { PlanSheet(plan: $0, model: model) }
         .onAppear { focus = .list }
         .onChange(of: model.page) { focus = .list; hovered = nil }
@@ -79,8 +81,9 @@ struct MainView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            SymbolTile(symbol: model.section.symbol, verdict: model.section, size: 42)
+        let searchShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        return HStack(alignment: .center, spacing: 12) {
+            SymbolTile(symbol: model.section.symbol, verdict: model.section, size: ModaSettingsLayout.headingHeight)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(model.section.title).font(ModaTypography.pageTitle).accessibilityAddTraits(.isHeader)
@@ -93,21 +96,37 @@ struct MainView: View {
                 Text(model.section.explanation).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
             }
             Spacer(minLength: 8)
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(ModaTheme.quiet).accessibilityHidden(true)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(ModaTheme.textTertiary)
+                    .accessibilityHidden(true)
                 TextField(tr("筛选名称或路径", "Filter by name or path"), text: $model.query)
                     .textFieldStyle(.plain)
                     .font(ModaTypography.caption)
                     .focused($focus, equals: .search)
                     .onExitCommand { model.query = ""; focus = .list }
                     .onSubmit { focus = .list }
+                if !model.query.isEmpty {
+                    Button {
+                        model.query = ""
+                        focus = .list
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ModaTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tr("清除筛选", "Clear filter"))
+                }
             }
-            .padding(.horizontal, 8)
-            .frame(width: 168, height: 26)
-            .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+            .padding(.horizontal, 9)
+            .frame(width: 176, height: 28)
+            .background(ModaTheme.surfaceWell, in: searchShape)
+            .overlay(searchShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
         }
         .padding(.horizontal, 18)
-        .padding(.top, 34)
+        .padding(.top, ModaSettingsLayout.titleBarHeight)
         .padding(.bottom, 14)
     }
 
@@ -137,6 +156,8 @@ struct MainView: View {
                 .padding(.bottom, 12)
                 if model.groups.isEmpty { empty }
             }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicators(.automatic)
             .focusable()
             .focusEffectDisabled()
             .focused($focus, equals: .list)
@@ -222,7 +243,7 @@ struct MainView: View {
                 .disabled(model.selected.count == 0)
                 .keyboardShortcut(.return, modifiers: .command)
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, model.page == .overview || model.page == .history ? ModaSettingsLayout.contentInset : 18)
         .frame(height: 54)
     }
 }
@@ -236,47 +257,101 @@ private struct Sidebar: View {
     @ObservedObject private var updates = UpdateCenter.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            BrandName("Clean", size: 19)
-                .padding(.horizontal, 10)
-                .padding(.top, 36)
-                .padding(.bottom, 14)
-            SidebarRow(title: tr("总览", "Overview"), symbol: "square.grid.2x2", note: tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
-                       selected: model.page == .overview) { model.page = .overview }
-                .padding(.bottom, 10)
-            ForEach(Verdict.allCases, id: \.self) { verdict in
-                let summary = model.summaries[verdict] ?? Summary()
-                SidebarRow(title: verdict.title, symbol: verdict.symbol, verdict: verdict,
-                           note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
-                           selected: model.page == .verdict(verdict)) { model.section = verdict }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(nsImage: AppController.appIcon)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 30, height: 30)
+                    .accessibilityHidden(true)
+                BrandName("Clean", size: 18)
             }
-            SidebarRow(title: tr("清理记录", "History"), symbol: "clock.arrow.circlepath", note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
-                       selected: model.page == .history) { model.page = .history }
-                .padding(.top, 10)
-            Spacer()
-            SystemRow(title: tr("通用"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
-            SystemRow(title: tr("更新"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
+            .frame(height: ModaSettingsLayout.headingHeight)
+            .padding(.horizontal, 6)
+            .padding(.top, ModaSettingsLayout.titleBarHeight)
+            .padding(.bottom, 8)
+
+            VStack(alignment: .leading, spacing: 2) {
+                SidebarRow(title: tr("总览", "Overview"), symbol: "square.grid.2x2", note: tr("找到 \(Wording.size(model.found))", "\(Wording.size(model.found)) found"),
+                           selected: model.page == .overview) { model.page = .overview }
+                    .padding(.bottom, 4)
+                ForEach(Verdict.allCases, id: \.self) { verdict in
+                    let summary = model.summaries[verdict] ?? Summary()
+                    SidebarRow(title: verdict.title, symbol: verdict.symbol, verdict: verdict,
+                               note: summary.count == 0 ? tr("没有", "None") : tr("\(summary.count) 项 · \(Wording.size(summary.freed))", "\(summary.count) · \(Wording.size(summary.freed))"),
+                               selected: model.page == .verdict(verdict)) { model.section = verdict }
+                }
+                SidebarRow(title: tr("清理记录", "History"), symbol: "clock.arrow.circlepath", note: model.history.isEmpty ? tr("还没有", "Nothing yet") : tr("\(model.history.count) 项", "\(model.history.count)"),
+                           selected: model.page == .history) { model.page = .history }
+                    .padding(.top, 4)
+
+                Rectangle()
+                    .fill(ModaTheme.separator)
+                    .frame(height: 0.75)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+
+                SystemRow(title: tr("通用"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
+                SystemRow(title: tr("更新"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
+            }
+            .focusable()
+            .focusEffectDisabled()
+            .onKeyPress(.upArrow) {
+                model.page = Page.adjacent(to: model.page, delta: -1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                model.page = Page.adjacent(to: model.page, delta: 1)
+                return .handled
+            }
+
+            Spacer(minLength: 8)
+
+            Rectangle()
+                .fill(ModaTheme.separator)
+                .frame(height: 0.75)
+                .padding(.horizontal, 4)
                 .padding(.bottom, 8)
             status
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .padding(.bottom, 10)
-        .background(ModaVisualEffectView(material: .sidebar))
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            ModaVisualEffectView(
+                material: .sidebar,
+                blendingMode: .behindWindow,
+                state: .followsWindowActiveState
+            )
+            .overlay(ModaTheme.sidebarTint)
+        }
     }
 
     private var status: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
                 if model.scanning {
-                    Text(model.scannedAt == nil ? tr("正在扫描", "Scanning") : tr("正在更新", "Updating")).font(.system(size: 12, weight: .medium))
-                    Text(tr("已看过 \(model.stats.files.formatted()) 个文件", "\(model.stats.files.formatted()) files checked")).monospacedDigit()
+                    Text(model.scannedAt == nil ? tr("正在扫描", "Scanning") : tr("正在更新", "Updating"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                        .lineLimit(1)
+                    Text(tr("已看过 \(model.stats.files.formatted()) 个文件", "\(model.stats.files.formatted()) files checked"))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(ModaTheme.textTertiary)
+                        .lineLimit(1)
                 } else if let date = model.scannedAt {
-                    TimelineView(.periodic(from: .now, by: 30)) { _ in Text(tr("\(Wording.ago(date))扫描", "Scanned \(Wording.ago(date))")) }
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        Text(tr("\(Wording.ago(date))扫描", "Scanned \(Wording.ago(date))"))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(ModaTheme.textSecondary)
+                            .lineLimit(1)
+                    }
                     Text(tr("\(Wording.count(model.stats.files)) 个文件 · \(Int(model.stats.seconds.rounded())) 秒", "\(Wording.count(model.stats.files)) files in \(Int(model.stats.seconds.rounded())) s"))
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(ModaTheme.textTertiary)
+                        .lineLimit(1)
                 }
             }
-            .font(.system(size: 11))
-            .foregroundStyle(ModaTheme.quiet)
             Spacer(minLength: 0)
             if model.scanning {
                 ProgressView().controlSize(.small).accessibilityLabel(tr("正在扫描", "Scanning"))
@@ -284,12 +359,13 @@ private struct Sidebar: View {
                 IconAction(title: tr("重新扫描（⌘R）", "Scan again (⌘R)"), symbol: "arrow.clockwise") { model.rescan() }
             }
         }
-        .padding(.leading, 10)
-        .frame(height: 34)
+        .padding(.leading, 8)
+        .padding(.trailing, 2)
+        .frame(minHeight: 34)
     }
 }
 
-/// 设置类入口比内容入口低调一些。
+/// 设置类入口与 ModaSettingsNavRow 保持同一网格和层次。
 private struct SystemRow: View {
     let title: String
     let symbol: String
@@ -302,19 +378,32 @@ private struct SystemRow: View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 27)
-                Text(title).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                if badge { Circle().fill(ModaTheme.accent).frame(width: 7, height: 7) }
-                Spacer(minLength: 0)
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.textPrimary)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                if badge {
+                    Circle()
+                        .fill(selected ? ModaTheme.accentText : ModaTheme.accent)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
             }
-            .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.quiet)
-            .padding(.horizontal, 8)
-            .frame(height: 30)
-            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .help(title)
         .accessibilityValue(badge ? tr("有新版本", "Update available") : "")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -331,23 +420,40 @@ private struct SidebarRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        let iconColor: Color = if let verdict {
+            (verdict == .inUse && selected) ? ModaTheme.accentText : verdict.color
+        } else {
+            selected ? ModaTheme.accentText : ModaTheme.textPrimary
+        }
         Button(action: action) {
             HStack(spacing: 8) {
-                if let verdict { SymbolTile(symbol: symbol, verdict: verdict, size: 27) } else { SymbolTile(symbol: symbol, color: ModaTheme.accentText, size: 27) }
+                Image(systemName: symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 13, weight: selected ? .semibold : .medium)).foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.ink)
+                    Text(title)
+                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? ModaTheme.selectedText : ModaTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                     Text(note)
-                        .font(.system(size: 11).monospacedDigit()).foregroundStyle(ModaTheme.quiet)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(selected ? ModaTheme.selectedText.opacity(0.82) : ModaTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 46)
-            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
+            .padding(.horizontal, 10)
+            .frame(height: 42)
+            .background(selected ? ModaTheme.selectedFill : hovered ? ModaTheme.surfaceWell : .clear, in: shape)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+        .help(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -374,7 +480,7 @@ private struct GroupHeader: View {
         }
         .padding(.horizontal, 18)
         .frame(height: 34)
-        .background(ModaTheme.canvas.opacity(0.96))
+        .background(ModaTheme.surfaceWindow.opacity(0.96))
     }
 }
 
