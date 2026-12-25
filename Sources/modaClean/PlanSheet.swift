@@ -183,7 +183,7 @@ struct PlanSheet: View {
             Text(Wording.size(model.selected.freed)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(trashPermanent.isEmpty ? Verdict.safe.color : ModaTheme.danger)
             Text(tr("动手前每一项都会再检查一遍，有变化的自动跳过。", "Each item is checked again right before it goes. Anything that changed is skipped.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
         }
-        if model.disk.total > 0 && !model.isCleaningExternalVolume { DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed) }
+        if model.disk.total > 0 && !model.isCleaningExternalVolume { DiskBar(disk: model.disk, found: max(model.found, model.selected.freed), freeing: model.selected.freed) }
 
         if !trashPermanent.isEmpty {
             ModaInlineBanner(

@@ -261,7 +261,7 @@ enum Wording {
         case .folderItem:
             if !item.repositories.isEmpty { return "externaldrive" }
             if let cat = item.fileKind { return categorySymbol(cat) }
-            if item.path.hasSuffix(".app") { return "app" }
+            if item.path.hasSuffix(".app") { return "macwindow" }
             return "folder"
         case .temporary:
             guard let type = item.mainType else { return item.repositories.isEmpty ? "folder" : "externaldrive" }

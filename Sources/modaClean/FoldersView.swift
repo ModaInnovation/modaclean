@@ -1,4 +1,3 @@
-import AppKit
 import CleanCore
 import ModaAppCore
 import ModaDesign
@@ -83,7 +82,7 @@ struct FoldersView: View {
                     ModaInlineBanner(
                         message: tr("打开「完全磁盘访问权限」后重新扫描，才能统计其他应用的数据、邮件和照片图库。", "Turn on Full Disk Access, then scan again to count other apps’ data."),
                         actionTitle: tr("打开系统设置", "Open System Settings"),
-                        onAction: { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!) },
+                        onAction: openFullDiskAccess,
                         onDismiss: { hideAccessHint = true }
                     )
                 } else if result.skippedProtected {
