@@ -698,8 +698,9 @@ final class CleanModel {
         macSkippedDownloads = result.skippedFolders.contains { $0.hasSuffix("/Downloads") }
         disk = .current()
         macJunkItems = Dictionary(result.junk.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
-        macLargeItems = result.large.items
-        macLargeByPath = Dictionary(result.large.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
+        // 「下载」里的旧安装包两边都会扫到。只归系统垃圾，否则面积图里 ID 重复会错位，总量也会算两遍。
+        macLargeItems = result.large.items.filter { macJunkItems[$0.path] == nil }
+        macLargeByPath = Dictionary(macLargeItems.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
         let validKeys = Set(macJunkItems.keys).union(macLargeByPath.keys)
         macIncluded.formIntersection(validKeys)
         rebuildMac()
