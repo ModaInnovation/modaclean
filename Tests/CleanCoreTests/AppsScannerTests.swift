@@ -18,7 +18,7 @@ final class AppsScannerTests: Fixture {
     private func measure(access: Bool = true, running: [RunningAppInfo] = []) throws -> AppsResult {
         var options = options
         options.runningAppsOverride = running
-        return try XCTUnwrap(AppsScanner(options: options, support: url("support"), folders: [url("apps").path], fullDiskAccess: access).run())
+        return try XCTUnwrap(AppsScanner(options: options, support: url("support"), fullDiskAccess: access).run())
     }
 
     private func app(_ result: AppsResult, _ id: String) throws -> InstalledApp { try XCTUnwrap(result.apps.first { $0.bundleID == id }, id) }
@@ -148,7 +148,7 @@ final class AppsScannerTests: Fixture {
         result.remove([home.path + "/Library/Caches/com.acme.tool"])
         XCTAssertEqual(result.apps[0].size, result.apps[0].body.size)
 
-        let scanner = AppsScanner(options: options, support: url("support"), folders: [url("apps").path])
+        let scanner = AppsScanner(options: options, support: url("support"))
         scanner.cancel()
         XCTAssertNil(scanner.run())
     }

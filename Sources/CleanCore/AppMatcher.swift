@@ -44,17 +44,20 @@ struct AppMatcher {
     }
 
     /// Indices of the apps that own `entry`, a path relative to its Library folder. Several only when they share a bundle ID or name.
-    func owners(of entry: String) -> [Int] {
+    func owners(of entry: String) -> [Int] { match(entry).owners }
+
+    /// `certain` is false when only the app’s name matches, which another product could share.
+    func match(_ entry: String) -> (owners: [Int], certain: Bool) {
         let entry = entry.lowercased()
         if let id = Self.aliases[entry] {
             let exact = indices { $0 == id }
-            return exact.isEmpty ? indices { Self.withoutStore($0) == id } : exact
+            return (exact.isEmpty ? indices { Self.withoutStore($0) == id } : exact, true)
         }
         var name = entry.split(separator: "/").last.map(String.init) ?? entry
         let byID = owners(ofIdentifier: name)
-        if !byID.isEmpty { return byID }
+        if !byID.isEmpty { return (byID, true) }
         while let suffix = Self.suffixes.first(where: { name.hasSuffix($0) }) { name.removeLast(suffix.count) }
-        return byName[Self.normalize(name)] ?? []
+        return (byName[Self.normalize(name)] ?? [], false)
     }
 
     private func owners(ofIdentifier raw: String) -> [Int] {

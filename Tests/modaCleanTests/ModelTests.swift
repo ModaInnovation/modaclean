@@ -445,6 +445,18 @@ final class ModelTests: XCTestCase {
         demo.focused = AppsModel.unclaimed
         try await render(MainView(model: demo), false, "\(directory)/10-apps-unclaimed-smallest-en-light.png", CGSize(width: 940, height: 580))
 
+        // 11. Uninstall sheet
+        var leaving = demoApps().apps[3]
+        leaving.guessed = ["/Users/demo/Library/Application Support/Notes"]
+        leaving.systemParts = ["/Library/LaunchDaemons/com.acme.notes.plist"]
+        leaving.data.append(folder("/Users/demo/Library/Containers/com.acme.notes", 0, counted: false))
+        try await render(PlanSheet(plan: .uninstall(leaving), model: demo), true, "\(directory)/11-uninstall-en-dark.png", nil)
+        ModaLocale.shared.preference = .chinese
+        try await render(PlanSheet(plan: .uninstall(leaving), model: demo), false, "\(directory)/12-uninstall-zh-light.png", nil)
+        demo.focused = leaving.path
+        try await render(MainView(model: demo), false, "\(directory)/13-apps-uninstall-button-zh-light.png", AppController.windowSize)
+        ModaLocale.shared.preference = .english
+
         // Self-check extras (General settings & Trash warning sheet) — cleaned up or kept separate.
         if ProcessInfo.processInfo.environment["MODACLEAN_RENDER_EXTRAS"] == "1" {
             ModaLocale.shared.preference = .english
@@ -745,6 +757,17 @@ final class ModelTests: XCTestCase {
 
         model.apps.forget(["/Users/demo/Library/Caches/com.acme.notes"])
         XCTAssertEqual(model.apps.visible.last?.cacheSize, 120_000_000)
+    }
+
+    func testAnUninstallIsOneHistoryRow() {
+        let batch = UUID()
+        func record(_ kind: Kind, _ label: String, _ batch: UUID?) -> CleanRecord {
+            var record = CleanRecord(path: "/x/" + label, kind: kind, label: label, freed: 10, method: .trashed, inode: 1, source: .apps)
+            record.batch = batch
+            return record
+        }
+        let rows = HistoryView.rows([record(.appCache, "old", nil), record(.app, "Tool", batch), record(.appData, "db", batch), record(.appData, "orphan", UUID())])
+        XCTAssertEqual(rows.map(\.label), ["orphan", "Tool", "old"])
     }
 
     func testDevBigHittersNeverAutoSelectedInModel() {

@@ -15,6 +15,8 @@ public struct ScanOptions: Sendable {
     public var largeMinBytes: Int64 = 50_000_000
     /// Additional user-selected folders authorized for custom scanning and cleaning.
     public var customRoots: [String] = []
+    /// Where apps are installed for everyone. `~/Applications` is always included.
+    public var applicationFolders = ["/Applications"]
     /// Optional running app override used by tests for deterministic `.inUse` classification.
     public var runningAppsOverride: [RunningAppInfo]? = nil
 

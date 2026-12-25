@@ -37,6 +37,7 @@ class Fixture: XCTestCase {
         options.home = home.path
         options.temporaryRoots = [temporary.path]
         options.userTemporary = nil
+        options.applicationFolders = [root.appendingPathComponent("apps").path]
         return options
     }
 

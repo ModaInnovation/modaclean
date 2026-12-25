@@ -84,6 +84,14 @@ struct Activity {
     /// Process whose CWD is inside `path`.
     func worker(in path: String) -> String? { Self.find(path, in: working) }
 
+    /// Whether the app at `path`, or anything it ships, is running or has files open inside it.
+    func isRunning(app path: String, bundleID: String) -> Bool {
+        let id = bundleID.lowercased()
+        return runningApps.contains((path as NSString).lastPathComponent)
+            || runningAppInfos.contains { $0.bundleIdentifier.map { $0.lowercased() == id || $0.lowercased().hasPrefix(id + ".") } ?? false }
+            || user(of: path) != nil
+    }
+
     func runningBrowser(_ path: String) -> String? {
         for copy in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: path + "/" + copy)) ?? [] {

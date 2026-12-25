@@ -16,8 +16,14 @@ public struct InstalledApp: Identifiable, Sendable {
     public var data: [Item]
     /// Paths another installed app uses too. Listed, but left out of the total.
     public var shared: Set<String>
+    /// Paths matched by name alone, which need a person to confirm.
+    public var guessed: Set<String>
+    /// Background services and helpers installed for the whole Mac. Never touched.
+    public var systemParts: [String]
+    /// Owned by another user, usually root, so moving it takes an administrator.
+    public var needsAdmin: Bool
 
-    public init(path: String, name: String, bundleID: String, version: String? = nil, body: Item, caches: [Item] = [], data: [Item] = [], shared: Set<String> = []) {
+    public init(path: String, name: String, bundleID: String, version: String? = nil, body: Item, caches: [Item] = [], data: [Item] = [], shared: Set<String> = [], guessed: Set<String> = [], systemParts: [String] = [], needsAdmin: Bool = false) {
         self.path = path
         self.name = name
         self.bundleID = bundleID
@@ -26,6 +32,9 @@ public struct InstalledApp: Identifiable, Sendable {
         self.caches = caches
         self.data = data
         self.shared = shared
+        self.guessed = guessed
+        self.systemParts = systemParts
+        self.needsAdmin = needsAdmin
     }
 
     public var id: String { path }
@@ -34,6 +43,26 @@ public struct InstalledApp: Identifiable, Sendable {
     public var size: Int64 { body.size + cacheSize + dataSize }
     /// Part of this app couldn’t be read, so the real total is larger.
     public var incomplete: Bool { (caches + data).contains { $0.reasons == [.notCounted] } }
+
+    /// Apple’s own apps and modaClean itself are never offered for removal.
+    public var canUninstall: Bool { !needsAdmin && !Cleaner.isProtectedApp(bundleID) }
+
+    /// What uninstalling could move: the app first, then everything that is only its own and readable.
+    public var uninstallItems: [Item] {
+        [removable(body, .app)] + (caches + data)
+            .filter { !shared.contains($0.path) && $0.reasons != [.notCounted] }
+            .map { removable($0, .appData) }
+    }
+
+    private func removable(_ item: Item, _ kind: Kind) -> Item {
+        var item = item
+        item.kind = kind
+        item.label = kind == .app ? name : item.label
+        item.bundleID = bundleID
+        item.verdict = .review
+        item.reasons = []
+        return item
+    }
 
     private func own(_ items: [Item]) -> Int64 { items.reduce(0) { shared.contains($1.path) ? $0 : $0 + $1.size } }
 }
@@ -70,7 +99,7 @@ public final class AppsScanner: @unchecked Sendable {
     static let unclaimedFloor: Int64 = 10_000_000
     /// Unmatched entries here are listed. In the others they are tiny and mostly belong to macOS.
     private static let listed: Set<String> = ["Application Support", "Caches"]
-    private static let places = [
+    static let places = [
         "Application Support", "Caches", "Logs", "Containers", "Group Containers", "Preferences",
         "HTTPStorages", "WebKit", "Saved Application State", "Application Scripts", "LaunchAgents",
     ]
@@ -85,13 +114,13 @@ public final class AppsScanner: @unchecked Sendable {
     private struct Entry {
         var path: String
         var owners: [Int]
+        var certain = true
         var cache: Bool
         var readable = true
         var item: Item?
     }
 
     private let options: ScanOptions
-    private let folders: [String]
     private let fullDiskAccess: Bool
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let junk: MacJunkScanner
@@ -103,12 +132,10 @@ public final class AppsScanner: @unchecked Sendable {
     public init(
         options: ScanOptions = ScanOptions(),
         support: URL = Cleaner.defaultSupport,
-        folders: [String]? = nil,
         fullDiskAccess: Bool? = nil,
         onEvent: @escaping @Sendable (ScanEvent) -> Void = { _ in }
     ) {
         self.options = options
-        self.folders = folders ?? ["/Applications", options.home + "/Applications"]
         self.fullDiskAccess = fullDiskAccess ?? SpaceScanner.hasFullDiskAccess(home: options.home)
         self.onEvent = onEvent
         junk = MacJunkScanner(options: options, support: support)
@@ -124,8 +151,8 @@ public final class AppsScanner: @unchecked Sendable {
     /// Returns nil when cancelled.
     public func run() -> AppsResult? {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
-        var apps = installed()
-        let matcher = AppMatcher(apps.map { .init(bundleID: $0.app.bundleID, names: $0.names) })
+        var apps = Self.installed(options)
+        let matcher = Self.matcher(apps)
         let library = Scanner.canonical(options.home) + "/Library"
 
         // System Junk’s own pass decides what may be cleaned. It runs alongside the measuring.
@@ -171,7 +198,8 @@ public final class AppsScanner: @unchecked Sendable {
 
         for index in entries.indices { entries[index].item = results.value[index] }
         for item in cleanable {
-            var entry = Entry(path: item.path, owners: owners(ofJunk: item, library: library, matcher: matcher), cache: true)
+            let match = Self.entry(of: item.path, library: library).map { matcher.match($0.name) }
+            var entry = Entry(path: item.path, owners: match?.owners ?? [], certain: match?.certain ?? false, cache: true)
             entry.item = item
             entries.append(entry)
         }
@@ -192,8 +220,10 @@ public final class AppsScanner: @unchecked Sendable {
             for owner in entry.owners {
                 if entry.cache { apps[owner].app.caches.append(item) } else { apps[owner].app.data.append(item) }
                 if entry.owners.count > 1 { apps[owner].app.shared.insert(entry.path) }
+                if !entry.certain { apps[owner].app.guessed.insert(entry.path) }
             }
         }
+        for (owner, path) in systemParts(matcher) { apps[owner].app.systemParts.append(path) }
         for index in apps.indices {
             apps[index].app.caches.sort { ($0.size, $1.path) > ($1.size, $0.path) }
             apps[index].app.data.sort { ($0.size, $1.path) > ($1.size, $0.path) }
@@ -217,21 +247,25 @@ public final class AppsScanner: @unchecked Sendable {
     // MARK: - Finding apps
 
     /// Apps directly in the folder or one level down, like `/Applications/Setapp`. Symlinks such as Safari are skipped.
-    private func installed() -> [(app: InstalledApp, names: [String])] {
+    static func installed(_ options: ScanOptions) -> [(app: InstalledApp, names: [String])] {
         var found: [(app: InstalledApp, names: [String])] = []
-        for folder in folders.map(Scanner.canonical) {
+        for folder in (options.applicationFolders + [options.home + "/Applications"]).map(Scanner.canonical) {
             for name in names(in: folder) {
                 let path = folder + "/" + name
                 if name.lowercased().hasSuffix(".app") {
-                    if let app = Self.read(path) { found.append(app) }
+                    if let app = read(path) { found.append(app) }
                 } else {
                     for inner in names(in: path) where inner.lowercased().hasSuffix(".app") {
-                        if let app = Self.read(path + "/" + inner) { found.append(app) }
+                        if let app = read(path + "/" + inner) { found.append(app) }
                     }
                 }
             }
         }
         return found
+    }
+
+    static func matcher(_ apps: [(app: InstalledApp, names: [String])]) -> AppMatcher {
+        AppMatcher(apps.map { .init(bundleID: $0.app.bundleID, names: $0.names) })
     }
 
     private static func read(_ path: String) -> (app: InstalledApp, names: [String])? {
@@ -248,13 +282,14 @@ public final class AppsScanner: @unchecked Sendable {
             name: shown.isEmpty ? file : shown,
             bundleID: bundleID,
             version: info["CFBundleShortVersionString"] as? String,
-            body: Item(id: 0, path: path, kind: .folderItem, label: file)
+            body: Item(id: 0, path: path, kind: .folderItem, label: file),
+            needsAdmin: id.owner != getuid()
         )
         return (app, names)
     }
 
     /// Real folder and file names, without following symlinks.
-    private func names(in folder: String) -> [String] {
+    private static func names(in folder: String) -> [String] {
         var names: [String] = []
         _ = DirectoryReader().read(folder) { ptr, entry in
             let name = String(cString: ptr)
@@ -271,17 +306,18 @@ public final class AppsScanner: @unchecked Sendable {
             let folder = library + "/" + place
             let cache = place == "Caches" || place == "Logs"
             let readable = fullDiskAccess || !Self.guarded.contains(place)
-            for name in names(in: folder) {
+            for name in Self.names(in: folder) {
                 if AppMatcher.vendors.contains(name), place == "Application Support" || cache {
-                    for product in names(in: folder + "/" + name) {
-                        entries.append(Entry(path: "\(folder)/\(name)/\(product)", owners: matcher.owners(of: name + "/" + product), cache: cache))
+                    for product in Self.names(in: folder + "/" + name) {
+                        let match = matcher.match(name + "/" + product)
+                        entries.append(Entry(path: "\(folder)/\(name)/\(product)", owners: match.owners, certain: match.certain, cache: cache))
                     }
                     continue
                 }
-                let owners = matcher.owners(of: name)
+                let (owners, certain) = matcher.match(name)
                 // Only the big places are worth measuring when nobody owns the entry.
                 guard !owners.isEmpty || Self.listed.contains(place) && !name.lowercased().hasPrefix("com.apple.") else { continue }
-                entries.append(Entry(path: folder + "/" + name, owners: owners, cache: cache, readable: readable))
+                entries.append(Entry(path: folder + "/" + name, owners: owners, certain: certain, cache: cache, readable: readable))
             }
         }
         for extra in Self.extras where Identity(library + "/" + extra.path)?.isDirectory == true {
@@ -291,11 +327,22 @@ public final class AppsScanner: @unchecked Sendable {
         return entries
     }
 
-    private func owners(ofJunk item: Item, library: String, matcher: AppMatcher) -> [Int] {
-        // Library/Caches/<name> or Library/Caches/<vendor>/<product>/…
-        let parts = item.path.dropFirst(library.count + 1).split(separator: "/").dropFirst().map(String.init)
-        guard let first = parts.first else { return [] }
-        return matcher.owners(of: AppMatcher.vendors.contains(first) ? parts.prefix(2).joined(separator: "/") : first)
+    /// The Library entry `path` belongs to: `Library/Caches/<name>`, or `Library/Caches/<vendor>/<product>`.
+    /// Nil outside the known places, and for a vendor folder itself, since that holds several products.
+    static func entry(of path: String, library: String) -> (place: String, name: String)? {
+        guard path.hasPrefix(library + "/") else { return nil }
+        let parts = path.dropFirst(library.count + 1).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2, places.contains(parts[0]), !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
+        guard AppMatcher.vendors.contains(parts[1]), ["Application Support", "Caches", "Logs"].contains(parts[0]) else { return (parts[0], parts[1]) }
+        return parts.count >= 3 ? (parts[0], parts[1] + "/" + parts[2]) : nil
+    }
+
+    private func systemParts(_ matcher: AppMatcher) -> [(owner: Int, path: String)] {
+        ["LaunchAgents", "LaunchDaemons", "PrivilegedHelperTools"].flatMap { place in
+            Self.names(in: "/Library/" + place).flatMap { name in
+                matcher.owners(of: name).map { ($0, "/Library/\(place)/\(name)") }
+            }
+        }
     }
 
     // MARK: - Measuring

@@ -1042,6 +1042,17 @@ final class CleanModel {
         }
     }
 
+    /// Moves the app and the picked items to the Trash. The app goes first, and if it can’t, nothing else moves.
+    func uninstall(_ app: InstalledApp, picked: Set<String>) async {
+        let items = app.uninstallItems
+        guard !working, app.canUninstall, let body = items.first else { return }
+        let related = items.dropFirst().filter { picked.contains($0.path) }
+        await run(total: 1 + related.count, scope: .mac, rescanAfterDev: false) { cleaner, notify in
+            cleaner.uninstall(body, related: related, onEvent: notify)
+            return nil
+        }
+    }
+
     func stop() { cleaner.stop() }
     func dismissReport() { report = nil }
 
@@ -1133,6 +1144,18 @@ final class CleanModel {
         case .failure(let error):
             return Wording.restoreFailure(error)
         }
+    }
+
+    /// Puts back everything one uninstall moved. The app goes first, since its data is no use without it.
+    func restoreUninstall(_ records: [CleanRecord]) async -> String? {
+        var problem: String?
+        for record in records.sorted(by: { ($0.kind == .app ? 0 : 1) < ($1.kind == .app ? 0 : 1) }) {
+            guard let failure = await restore(record) else { continue }
+            problem = problem ?? "\(Wording.title(record)): \(failure)"
+            if record.kind == .app { break }
+        }
+        if apps.result != nil { apps.scan() }
+        return problem
     }
 
     // MARK: - List Helpers
