@@ -142,11 +142,17 @@ struct SpaceMap: View {
                              hovered: hovered?.id == placed.tile.id, size: placed.frame.size) { open(placed.tile) }
                         .frame(width: placed.frame.width, height: placed.frame.height)
                         .offset(x: placed.frame.minX, y: placed.frame.minY)
-                        .onHover { inside in if inside { hovered = placed.tile } else if hovered?.id == placed.tile.id { hovered = nil } }
                         .transition(.opacity)
                 }
             }
             .animation(reducedMotion ? nil : .smooth(duration: 0.35), value: tiles.map(\.frame))
+            .frame(width: space.size.width, height: space.size.height, alignment: .topLeading)
+            .contentShape(Rectangle())
+            // 不能给每块挂 onHover：系统会按 offset 之前的位置算悬停区，所有块都叠在左上角，高亮就跑到别的块上。
+            .onContinuousHover(coordinateSpace: .local) { phase in
+                let tile: MapTile? = if case .active(let point) = phase { tiles.first { $0.frame.contains(point) }?.tile } else { nil }
+                if hovered?.id != tile?.id { hovered = tile }
+            }
         }
     }
 
