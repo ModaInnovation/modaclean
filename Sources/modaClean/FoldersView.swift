@@ -7,10 +7,12 @@ import SwiftUI
 struct FoldersView: View {
     let model: CleanModel
     @State private var hovered: MapTile?
-    @AppStorage("hideFoldersAccessHint") private var hideAccessHint = false
+    @AppStorage("hideDiskAccessGuide") private var hideAccessHint = false
     @FocusState private var focused: Bool
 
     private var space: SpaceModel { model.space }
+    /// The steps take the map’s place while the user is turning on access.
+    private var guiding: Bool { model.access.asked && !model.access.granted && !hideAccessHint }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,6 +30,7 @@ struct FoldersView: View {
                     onAction: { model.rescan() }
                 )
                 .frame(maxHeight: .infinity)
+                beforeScan
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -59,6 +62,14 @@ struct FoldersView: View {
         .padding(.bottom, 10)
     }
 
+    /// Offered up front, so the first scan can already be complete.
+    @ViewBuilder private var beforeScan: some View {
+        if !model.access.granted, !hideAccessHint {
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
+                .padding(18)
+        }
+    }
+
     private var scanning: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large)
@@ -78,13 +89,8 @@ struct FoldersView: View {
     private func results(_ result: SpaceResult) -> some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                if !result.fullDiskAccess, !hideAccessHint {
-                    ModaInlineBanner(
-                        message: tr("打开「完全磁盘访问权限」后重新扫描，才能统计其他应用的数据、邮件和照片图库。", "Turn on Full Disk Access, then scan again to count other apps’ data."),
-                        actionTitle: tr("打开系统设置", "Open System Settings"),
-                        onAction: openFullDiskAccess,
-                        onDismiss: { hideAccessHint = true }
-                    )
+                if !result.fullDiskAccess, !model.access.granted, !hideAccessHint {
+                    ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
                 } else if result.skippedProtected {
                     ModaInlineBanner(
                         message: result.fullDiskAccess
@@ -99,7 +105,7 @@ struct FoldersView: View {
                     back: space.current == SpaceResult.top ? nil : { model.leaveFolder() },
                     open: { model.openFolder($0 ?? SpaceResult.top) }
                 )
-                if space.map.first.map({ $0.tiles.count > 1 }) == true {
+                if !guiding, space.map.first.map({ $0.tiles.count > 1 }) == true {
                     VStack(alignment: .leading, spacing: 0) {
                         SpaceMap(blocks: space.map, model: model, hovered: $hovered) { tile in
                             model.open(tile)
@@ -215,6 +221,9 @@ struct FolderDetail: View {
                 }
             }
             note(item, uncounted)
+            if uncounted, !model.access.granted {
+                Button(tr("去打开权限", "Turn on access")) { model.access.openSettings(from: model.page) }.buttonStyle(ActionStyle(size: .small))
+            }
             VStack(alignment: .leading, spacing: 8) {
                 if model.space.cleanableFolder(for: item) != nil {
                     Button(item.fileKind == nil ? tr("检查能清理什么", "Check what can go") : tr("检查所在文件夹", "Check its folder")) { model.inspect(item) }

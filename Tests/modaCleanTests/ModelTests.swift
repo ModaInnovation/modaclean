@@ -2,6 +2,7 @@
 @testable import modaClean
 import ModaAppCore
 import ModaDesign
+import ModaPermissions
 import SwiftUI
 import XCTest
 
@@ -457,6 +458,29 @@ final class ModelTests: XCTestCase {
         try await render(MainView(model: demo), false, "\(directory)/13-apps-uninstall-button-zh-light.png", AppController.windowSize)
         ModaLocale.shared.preference = .english
 
+        // 14. Full Disk Access guide: before a scan, with results, after a trip to System Settings, and in General
+        UserDefaults.standard.removeObject(forKey: "hideDiskAccessGuide")
+        let state = Switch()
+        ModaLocale.shared.preference = .chinese
+        for (name, english) in [("zh-light", false), ("en-dark", true)] {
+            ModaLocale.shared.preference = english ? .english : .chinese
+            let fresh = CleanModel(store: ScanStore(url: nil), access: access(state, nil))
+            fresh.mode = .mac
+            fresh.page = .apps
+            try await render(MainView(model: fresh), english, "\(directory)/14-access-before-\(name).png", AppController.windowSize)
+            fresh.apps.show(demoApps(), date: now)
+            try await render(MainView(model: fresh), english, "\(directory)/15-access-results-\(name).png", AppController.windowSize)
+            try await render(MainView(model: fresh), english, "\(directory)/15b-access-smallest-\(name).png", CGSize(width: 940, height: 580))
+            fresh.access.openSettings(from: .folders)
+            fresh.page = .folders
+            fresh.space.show(folders(), date: now)
+            fresh.focused = "/Users/demo/Documents"
+            try await render(MainView(model: fresh), english, "\(directory)/16-access-asked-\(name).png", CGSize(width: 940, height: 580))
+            fresh.page = .general
+            try await render(MainView(model: fresh), english, "\(directory)/17-access-general-\(name).png", AppController.windowSize)
+        }
+        ModaLocale.shared.preference = .english
+
         // Self-check extras (General settings & Trash warning sheet) — cleaned up or kept separate.
         if ProcessInfo.processInfo.environment["MODACLEAN_RENDER_EXTRAS"] == "1" {
             ModaLocale.shared.preference = .english
@@ -796,6 +820,116 @@ final class ModelTests: XCTestCase {
         let problem = await model.restoreUninstall(model.history)
         XCTAssertNotNil(problem, "the new copy stays, and we say why the old one didn’t come back")
         XCTAssertEqual(try String(contentsOf: data.appendingPathComponent("db"), encoding: .utf8), "kept")
+    }
+
+    // MARK: - Full Disk Access
+
+    private final class Switch { var on = false; var opened = 0; var reopened = 0 }
+
+    private func access(_ state: Switch, _ defaults: UserDefaults?) -> DiskAccess {
+        DiskAccess(defaults: defaults, monitor: PermissionMonitor(
+            kinds: [.fullDiskAccess], activateAppOnGrant: false,
+            checker: { _ in state.on ? .granted : .denied },
+            settingsOpener: { _ in state.opened += 1; return true },
+            relaunchHandler: { state.reopened += 1; return true }
+        ))
+    }
+
+    private func emptySandbox() throws -> (ScanOptions, URL, UserDefaults) {
+        let root = URL(fileURLWithPath: "/private/tmp/modaclean-access-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("home"), withIntermediateDirectories: true)
+        var options = ScanOptions()
+        options.home = root.appendingPathComponent("home").path
+        options.applicationFolders = [root.appendingPathComponent("apps").path]
+        options.temporaryRoots = []
+        options.userTemporary = nil
+        options.runningAppsOverride = []
+        let suite = "modaclean-access-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: root)
+            UserDefaults().removePersistentDomain(forName: suite)
+        }
+        return (options, root.appendingPathComponent("support"), defaults)
+    }
+
+    func testTurningOnAccessComesBackToTheSamePageAndScans() async throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        func launch() -> CleanModel {
+            let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, defaults: defaults, access: access(state, defaults))
+            model.start()
+            return model
+        }
+        let before = launch()
+        before.mode = .mac
+        before.page = .apps
+        XCTAssertFalse(before.access.asked)
+        before.access.openSettings(from: .apps)
+        XCTAssertEqual(state.opened, 1)
+        XCTAssertTrue(before.access.asked, "offers to reopen from here on")
+        XCTAssertFalse(before.access.check())
+        before.access.reopen(from: .apps)
+        XCTAssertEqual(state.reopened, 1)
+        defaults.set(CleanMode.devAI.rawValue, forKey: CleanModel.modeKey)
+
+        // Reopened, but the switch is still off: an ordinary launch.
+        let tooEarly = launch()
+        XCTAssertEqual(tooEarly.page, .overview)
+
+        state.on = true
+        let after = launch()
+        XCTAssertEqual(after.mode, .mac)
+        XCTAssertEqual(after.page, .apps)
+        XCTAssertTrue(after.apps.scanning, "picks up the scan without another click")
+        after.apps.cancel()
+        while after.apps.scanning { try await Task.sleep(for: .milliseconds(10)) }
+
+        XCTAssertEqual(launch().page, .overview, "only once")
+    }
+
+    func testAccessTurningOnWhileOpenLeavesNothingForTheNextLaunch() throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, defaults: defaults, access: access(state, defaults))
+        model.start()
+        model.access.openSettings(from: .apps)
+        XCTAssertNotNil(defaults.object(forKey: DiskAccess.returnKey))
+        state.on = true
+        XCTAssertTrue(model.access.check())
+        XCTAssertTrue(model.access.granted)
+        XCTAssertNil(defaults.object(forKey: DiskAccess.returnKey))
+    }
+
+    func testAccessAppliedJustAfterLaunchStillComesBack() async throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        access(state, defaults).openSettings(from: .folders)
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, defaults: defaults, access: access(state, defaults))
+        model.start()
+        XCTAssertEqual(model.page, .overview)
+        state.on = true
+        XCTAssertTrue(model.access.check())
+        XCTAssertEqual(model.page, .folders)
+        XCTAssertTrue(model.space.scanning)
+        model.space.cancel()
+        while model.space.scanning { try await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    func testReturnPageExpires() throws {
+        let (_, _, defaults) = try emptySandbox(), state = Switch()
+        access(state, defaults).openSettings(from: .folders)
+        state.on = true
+        XCTAssertNil(access(state, defaults).takeReturnPage(now: Date(timeIntervalSinceNow: DiskAccess.returnWindow + 60)))
+        XCTAssertNil(access(state, defaults).takeReturnPage(), "an expired request is gone for good")
+    }
+
+    func testAccessStepsMatchTheSystemVersion() {
+        defer { ModaLocale.shared.preference = .system }
+        ModaLocale.shared.preference = .chinese
+        XCTAssertEqual(DiskAccess.path(.protection), "系统设置 → 隐私与安全 → 完全磁盘访问权限")
+        XCTAssertEqual(DiskAccess.path(.accessibility), "系统设置 → 隐私与安全性 → 完全磁盘访问权限")
+        XCTAssertEqual(DiskAccess.steps(.protection).count, 5)
+        XCTAssertTrue(DiskAccess.steps(.protection)[2].contains("绕过系统保护"))
+        XCTAssertFalse(DiskAccess.steps(.deviceControl).joined().contains("绕过系统保护"))
+        ModaLocale.shared.preference = .english
+        XCTAssertTrue(DiskAccess.steps(.protection)[2].contains("Bypass System Protections"))
     }
 
     func testAnUninstallIsOneHistoryRow() {
