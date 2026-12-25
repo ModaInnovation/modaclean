@@ -224,6 +224,10 @@ final class CustomFolderTests: Fixture {
             if let previous { setenv("MODACLEAN_SANDBOX", previous, 1) } else { unsetenv("MODACLEAN_SANDBOX") }
         }
         XCTAssertFalse(SafetyPolicy.isForbiddenCustomFolder(Scanner.canonical(sandboxWork.path), home: realHome, support: realSupport))
+        setenv("MODACLEAN_SANDBOX", "/opt", 1)
+        XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder("/opt/homebrew", home: realHome, support: realSupport))
+        setenv("MODACLEAN_SANDBOX", "/private", 1)
+        XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder("/private/var/folders", home: realHome, support: realSupport))
         #endif
     }
 
@@ -296,5 +300,38 @@ final class CustomFolderTests: Fixture {
         XCTAssertEqual(cleaner().clean([wrapper], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.notAllowed)])
         XCTAssertEqual(cleaner().rescue(lender, customRoots: [customRoot.path]), .skipped(.cannotRescue([.lendsObjects])))
         XCTAssertEqual(cleaner().rescue(wrapper, customRoots: [customRoot.path]), .skipped(.cannotRescue([.lendsObjects])))
+    }
+
+    func testSubmoduleDirtyFileProtectedInCustomFolderAndCleaner() throws {
+        try clone("external/parent")
+        try git(url("external/parent"), "submodule", "--quiet", "add", url("origin.git").path, "sub")
+        try commit("external/parent", "add submodule")
+        try git(url("external/parent"), "push", "-q", "origin", "main")
+        try Data(repeating: 0xAB, count: 1_100_000).write(to: customRoot.appendingPathComponent("parent/sub/dirty.bin"))
+
+        var opts = options
+        opts.customRoots = [customRoot.path]
+        opts.largeMinBytes = 2_000_000
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: opts, support: support).run())
+        let subPath = Scanner.canonical(url("external/parent/sub").path)
+        let parentPath = Scanner.canonical(url("external/parent").path)
+        let subChildren = try XCTUnwrap(result.childrenByDirectory[subPath])
+        let dirtyFile = try XCTUnwrap(subChildren.first { $0.label == "dirty.bin" })
+        let subItem = try XCTUnwrap(result.items.first { $0.path == subPath })
+        let parentItem = try XCTUnwrap(result.items.first { $0.path == parentPath })
+
+        XCTAssertEqual(dirtyFile.verdict, .keep)
+        XCTAssertEqual(subItem.verdict, .keep)
+        XCTAssertEqual(parentItem.verdict, .keep)
+
+        var forgedFile = dirtyFile
+        forgedFile.verdict = .review
+        forgedFile.reasons = [.customFolderEntry]
+        var forgedSub = subItem
+        forgedSub.verdict = .review
+        forgedSub.reasons = [.customFolderEntry]
+        XCTAssertEqual(cleaner().clean([forgedFile], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+        XCTAssertEqual(cleaner().clean([forgedSub], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtyFile.path))
     }
 }

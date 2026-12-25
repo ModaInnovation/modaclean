@@ -501,7 +501,7 @@ public final class MacJunkScanner: @unchecked Sendable {
             }
 
             guard !isCancelled, measured.size > 0 else { continue }
-            let modifiedDate = entry.isDir && measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : id.modified
+            let modifiedDate = entry.isDir && measured.newest > 0 ? max(id.modified, Date(timeIntervalSince1970: TimeInterval(measured.newest))) : id.modified
             let age = now.timeIntervalSince(modifiedDate)
             let reasons: [Reason]
             let verdict: Verdict

@@ -804,7 +804,6 @@ final class CleanModel {
         for item in list {
             guard canSelect(item) else { continue }
             if page == .customFolder || item.kind == .folderItem {
-                guard canSelect(item) else { continue }
                 if on { customIncluded.insert(item.path) } else { customIncluded.remove(item.path) }
             } else if item.kind == .largeFile || item.kind == .trashItem || item.verdict == .review {
                 if on {

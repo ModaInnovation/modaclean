@@ -117,6 +117,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
         var childrenByDirectory: [String: [Item]] = [:]
         var specialItemsByPath: [String: Item] = [:]
         var repoCache: [String: Repository] = [:]
+        var snapshotCache: [String: GitInspector.EnclosingSnapshot] = [:]
         loans = []
 
         for rootPath in validatedRoots {
@@ -142,6 +143,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 from: rootNode,
                 activity: activity,
                 repoCache: &repoCache,
+                snapshotCache: &snapshotCache,
                 childrenByDirectory: &childrenByDirectory,
                 specialItemsByPath: &specialItemsByPath
             )
@@ -309,6 +311,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
 
         let isBare = !isArtifact && hasHead && bareFolders == 2 && !gitFolder && !gitFile
         let isLinked = !isArtifact && gitFile && !gitFolder && Scanner.isLinkedWorktree(path)
+        let gitFileDir = (!isArtifact && gitFile && !gitFolder && !isLinked) ? Scanner.gitFolder(of: path) : nil
+        let isSubmoduleOrLink = !isArtifact && gitFile && !gitFolder && !isLinked && (gitFileDir != nil || Identity(path + "/.git")?.isSymlink == true)
         var repoStyle: Repository.Style?
         var activeRepo = enclosingRepo
         if !isArtifact {
@@ -324,9 +328,17 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 repoStyle = .linked
                 activeRepo = path
                 stats.projects += 1
+            } else if isSubmoduleOrLink {
+                repoStyle = .standalone
+                activeRepo = path
+                stats.projects += 1
             }
             if gitFolder || isBare {
                 for lender in Scanner.alternates(in: isBare ? path : path + "/.git") {
+                    loans.append((lender, path))
+                }
+            } else if let gitFileDir {
+                for lender in Scanner.alternates(in: gitFileDir) {
                     loans.append((lender, path))
                 }
             }
@@ -414,16 +426,21 @@ public final class CustomFolderScanner: @unchecked Sendable {
         from node: DirNode,
         activity: Activity,
         repoCache: inout [String: Repository],
+        snapshotCache: inout [String: GitInspector.EnclosingSnapshot],
         childrenByDirectory: inout [String: [Item]],
         specialItemsByPath: inout [String: Item]
     ) {
         if isCancelled { return }
         var directChildren: [Item] = []
         for var fileItem in node.directFiles {
-            if let enclosing = node.repositoryRoot ?? Scanner.enclosingRepository(fileItem.path) {
+            if isCancelled { return }
+            if let enclosing = node.repositoryRoot {
+                let snap = snapshotCached(enclosing, cache: &snapshotCache)
+                if isCancelled { return }
                 let protection = GitInspector.enclosingProtectionReasons(
                     for: fileItem.path,
                     in: enclosing,
+                    snapshot: snap,
                     inspectRepo: { self.inspectCached($0, style: $1, cache: &repoCache) }
                 )
                 if !protection.isEmpty {
@@ -441,12 +458,13 @@ public final class CustomFolderScanner: @unchecked Sendable {
                     from: child,
                     activity: activity,
                     repoCache: &repoCache,
+                    snapshotCache: &snapshotCache,
                     childrenByDirectory: &childrenByDirectory,
                     specialItemsByPath: &specialItemsByPath
                 )
             }
             if isCancelled { return }
-            let item = makeItem(for: child, activity: activity, repoCache: &repoCache)
+            let item = makeItem(for: child, activity: activity, repoCache: &repoCache, snapshotCache: &snapshotCache)
             child.builtItem = item
             if child.isArtifact || child.repoStyle != nil || !item.repositories.isEmpty {
                 specialItemsByPath[child.path] = item
@@ -487,7 +505,19 @@ public final class CustomFolderScanner: @unchecked Sendable {
         return inspected
     }
 
-    private func makeItem(for node: DirNode, activity: Activity, repoCache: inout [String: Repository]) -> Item {
+    private func snapshotCached(_ repoPath: String, cache: inout [String: GitInspector.EnclosingSnapshot]) -> GitInspector.EnclosingSnapshot {
+        if let existing = cache[repoPath] { return existing }
+        let snap = GitInspector.shared?.enclosingSnapshot(of: repoPath) ?? GitInspector.EnclosingSnapshot(failed: true)
+        cache[repoPath] = snap
+        return snap
+    }
+
+    private func makeItem(
+        for node: DirNode,
+        activity: Activity,
+        repoCache: inout [String: Repository],
+        snapshotCache: inout [String: GitInspector.EnclosingSnapshot]
+    ) -> Item {
         let idInfo = Identity(node.path)
         let name = (node.path as NSString).lastPathComponent
         let modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : idInfo?.modified
@@ -632,12 +662,16 @@ public final class CustomFolderScanner: @unchecked Sendable {
         if node.unreadable > 0 {
             reasons.append(.unreadable(node.unreadable))
         }
-        if let enclosing = node.repositoryRoot, enclosing != node.path {
-            reasons.append(contentsOf: GitInspector.enclosingProtectionReasons(
-                for: node.path,
-                in: enclosing,
-                inspectRepo: { self.inspectCached($0, style: $1, cache: &repoCache) }
-            ))
+        if let enclosing = node.repositoryRoot, enclosing != node.path, !isCancelled {
+            let snap = snapshotCached(enclosing, cache: &snapshotCache)
+            if !isCancelled {
+                reasons.append(contentsOf: GitInspector.enclosingProtectionReasons(
+                    for: node.path,
+                    in: enclosing,
+                    snapshot: snap,
+                    inspectRepo: { self.inspectCached($0, style: $1, cache: &repoCache) }
+                ))
+            }
         }
 
         let merged = Judge.merge(reasons)

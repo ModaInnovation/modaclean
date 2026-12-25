@@ -125,7 +125,7 @@ public final class Cleaner: @unchecked Sendable {
     var siblingStageOverride = false
     private let eraser = OperationQueue()
     let stopped = Atomic(false)
-    var isStopped: Bool { stopped.load(ordering: .relaxed) }
+    var isStopped: Bool { stopped.load(ordering: .sequentiallyConsistent) }
     let activeLock = NSLock()
     var activeProcess: Process?
     var activeScanner: Scanner?
@@ -156,11 +156,12 @@ public final class Cleaner: @unchecked Sendable {
 
     public init(options: ScanOptions = ScanOptions(), support: URL = Cleaner.defaultSupport, trash: @escaping @Sendable (URL) throws -> URL = Cleaner.systemTrash) {
         self.options = options
-        self.support = support
+        let canonicalSupport = URL(fileURLWithPath: Scanner.canonical(support.path), isDirectory: true)
+        self.support = canonicalSupport
         self.trash = trash
         home = Scanner.canonical(options.home)
         leftovers = ["Removing", "Working"].flatMap { name in
-            (try? FileManager.default.contentsOfDirectory(at: support.appendingPathComponent(name), includingPropertiesForKeys: nil)) ?? []
+            (try? FileManager.default.contentsOfDirectory(at: canonicalSupport.appendingPathComponent(name), includingPropertiesForKeys: nil)) ?? []
         }
         eraser.maxConcurrentOperationCount = 2
         eraser.qualityOfService = .utility
@@ -175,11 +176,11 @@ public final class Cleaner: @unchecked Sendable {
         customRoots: [String] = [],
         onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }
     ) -> [CleanOutcome] {
-        stopped.store(false, ordering: .relaxed)
+        stopped.store(false, ordering: .sequentiallyConsistent)
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         let folders = Set(items.map(\.path))
         let outcomes = items.filter { !$0.hasAncestor(in: folders) }.compactMap { item -> CleanOutcome? in
-            if stopped.load(ordering: .relaxed) { return nil }
+            if isStopped { return nil }
             onEvent(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
             let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots)
@@ -193,9 +194,11 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     public func stop() {
-        stopped.store(true, ordering: .relaxed)
-        let (process, scanner) = activeLock.withLock { (activeProcess, activeScanner) }
-        if let process, process.isRunning { process.terminate() }
+        let scanner: Scanner? = activeLock.withLock {
+            stopped.store(true, ordering: .sequentiallyConsistent)
+            if let process = activeProcess, process.isRunning { process.terminate() }
+            return activeScanner
+        }
         scanner?.cancel()
     }
 
@@ -304,7 +307,7 @@ public final class Cleaner: @unchecked Sendable {
             if identity.isDirectory {
                 let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader)
                 guard !fresh.hasSymlinkEscape else { return .notAllowed }
-                let freshMod = fresh.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(fresh.newest)) : identity.modified
+                let freshMod = fresh.newest > 0 ? max(identity.modified, Date(timeIntervalSince1970: TimeInterval(fresh.newest))) : identity.modified
                 if let prevMod = item.modified, abs(freshMod.timeIntervalSince(prevMod)) > 1 { return .changed }
                 if fresh.files != item.files || fresh.size != item.size { return .changed }
             } else {
@@ -539,11 +542,7 @@ public final class Cleaner: @unchecked Sendable {
 
     public func resume() {
         for folder in leftovers {
-            if folder.lastPathComponent.hasPrefix("pending-trash-") {
-                let children = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-                for child in children { _ = try? trash(child) }
-                rmdir(folder.path)
-            } else if folder.lastPathComponent.hasPrefix("pending-") {
+            if folder.lastPathComponent.hasPrefix("pending-") {
                 _ = try? trash(folder)
             } else {
                 Self.eraseTree(folder.path)
@@ -554,8 +553,9 @@ public final class Cleaner: @unchecked Sendable {
     /// Returns true when `item` will be erased directly rather than moved to Trash.
     public static func willEraseDirectly(_ item: Item, support: URL = Cleaner.defaultSupport) -> Bool {
         if item.isPermanentTrashDelete { return true }
+        let canonicalSupport = URL(fileURLWithPath: Scanner.canonical(support.path), isDirectory: true)
         guard item.isDisposable,
-              let supportDevice = Identity(support.deletingLastPathComponent().path)?.device,
+              let supportDevice = Identity(canonicalSupport.deletingLastPathComponent().path)?.device,
               let itemDevice = item.device ?? Identity(item.path)?.device else {
             return false
         }
@@ -592,9 +592,13 @@ public final class Cleaner: @unchecked Sendable {
             }
             if gitFolder {
                 found.append((current, .standalone))
-            } else if gitFile && Scanner.isLinkedWorktree(current) {
-                found.append((current, .linked))
-            } else if hasHead && bareFolders == 2 && !gitFile {
+            } else if gitFile {
+                if Scanner.isLinkedWorktree(current) {
+                    found.append((current, .linked))
+                } else if Scanner.gitFolder(of: current) != nil || Identity(current + "/.git")?.isSymlink == true {
+                    found.append((current, .standalone))
+                }
+            } else if hasHead && bareFolders == 2 {
                 found.append((current, .bare))
                 continue
             }
@@ -603,6 +607,52 @@ public final class Cleaner: @unchecked Sendable {
             }
         }
         return found
+    }
+
+    /// Verifies that every existing ancestor directory of `path` is a real directory (not a symlink).
+    /// Returns 0 on success (including missing trailing directories), or the POSIX errno otherwise.
+    static func verifyNoSymlinkAncestors(of path: String) -> Int32 {
+        guard path.hasPrefix("/") else { return EINVAL }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map(String.init)
+        guard !components.isEmpty, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return EINVAL }
+        var dirFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { return errno }
+        defer { close(dirFD) }
+        for comp in components.dropLast() {
+            let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let code = errno
+                return code == ENOENT ? 0 : code
+            }
+            close(dirFD)
+            dirFD = nextFD
+        }
+        return 0
+    }
+
+    /// Walks every path component with `O_NOFOLLOW` and verifies the target matches `(expectedInode, expectedDevice)` on the same device as its parent.
+    /// Returns 0 on success, or the POSIX errno otherwise.
+    static func verifyNoSymlinkTarget(_ path: String, expectedInode: UInt64, expectedDevice: dev_t?) -> Int32 {
+        guard path.hasPrefix("/") else { return EINVAL }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().map(String.init)
+        guard let leaf = components.last, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return EINVAL }
+        var dirFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else { return errno }
+        defer { close(dirFD) }
+        for comp in components.dropLast() {
+            let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 { return errno }
+            close(dirFD)
+            dirFD = nextFD
+        }
+        var parentSt = stat()
+        guard fstat(dirFD, &parentSt) == 0 else { return errno }
+        var st = stat()
+        guard fstatat(dirFD, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno }
+        guard (st.st_mode & S_IFMT) != S_IFLNK else { return ELOOP }
+        guard parentSt.st_dev == st.st_dev else { return EXDEV }
+        guard UInt64(st.st_ino) == expectedInode, expectedDevice.map({ $0 == st.st_dev }) ?? true else { return EINVAL }
+        return 0
     }
 
     /// Renames without following symlinks and without overwriting any destination.
@@ -617,7 +667,17 @@ public final class Cleaner: @unchecked Sendable {
             chmod(source, mode & 0o7777)
             errno = code
         }
-        throw CleanFailure(message: String(cString: strerror(errno)))
+        let originalErrno = errno
+        if originalErrno == ENOTSUP,
+           verifyNoSymlinkAncestors(of: source) == 0,
+           verifyNoSymlinkAncestors(of: target) == 0,
+           Identity(source)?.isSymlink == false,
+           Identity(target) == nil {
+            if renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 { return }
+            if errno == ENOTSUP, Identity(target) == nil, rename(source, target) == 0 { return }
+            throw CleanFailure(message: String(cString: strerror(errno)))
+        }
+        throw CleanFailure(message: String(cString: strerror(originalErrno)))
     }
 
     static func eraseTree(_ path: String) {
@@ -683,52 +743,15 @@ public final class Cleaner: @unchecked Sendable {
             archive: archive,
             source: source ?? Self.inferSource(for: item)
         )
-        guard let live = Identity(item.path),
-              !live.isSymlink,
-              live.inode == item.inode,
-              item.device.map({ dev_t($0) == live.device }) ?? true else {
+        let verifyCode = Self.verifyNoSymlinkTarget(item.path, expectedInode: item.inode, expectedDevice: item.device.map { dev_t($0) })
+        if verifyCode != 0 {
             GitInspector.shared?.reconnect(links, in: item.path)
-            throw CleanFailure(message: "changed")
-        }
-        let parentFolder = (item.path as NSString).deletingLastPathComponent
-        var parentStat = stat()
-        let parentKnown = stat(parentFolder, &parentStat) == 0
-        let sameVolumeAsSupport = Identity(support.deletingLastPathComponent().path)?.device == live.device
-        let stageParent = sameVolumeAsSupport
-            ? staging.appendingPathComponent("pending-trash-" + id.uuidString)
-            : URL(fileURLWithPath: parentFolder).appendingPathComponent(".modaclean-trash-" + id.uuidString)
-        do {
-            try FileManager.default.createDirectory(at: stageParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        } catch {
-            GitInspector.shared?.reconnect(links, in: item.path)
-            throw error
-        }
-        let canonicalStageParent = Scanner.canonical(stageParent.path)
-        let stagedPath = canonicalStageParent + "/" + (item.path as NSString).lastPathComponent
-        defer { rmdir(canonicalStageParent) }
-        do {
-            try Self.move(item.path, stagedPath)
-        } catch {
-            GitInspector.shared?.reconnect(links, in: item.path)
-            throw error
-        }
-        guard let stagedID = Identity(stagedPath),
-              !stagedID.isSymlink,
-              stagedID.inode == item.inode,
-              stagedID.device == live.device else {
-            try? Self.move(stagedPath, item.path)
-            GitInspector.shared?.reconnect(links, in: item.path)
-            throw CleanFailure(message: "changed")
+            throw CleanFailure(message: verifyCode == ELOOP ? String(cString: strerror(ELOOP)) : "changed")
         }
         do {
             if archive != nil { History(support).append(record) }
-            record.trashPath = try trash(URL(fileURLWithPath: stagedPath)).path
-        } catch where Identity(stagedPath)?.inode == item.inode {
-            try? Self.move(stagedPath, item.path)
-            if parentKnown {
-                var times = [parentStat.st_atimespec, parentStat.st_mtimespec]
-                utimensat(AT_FDCWD, parentFolder, &times, 0)
-            }
+            record.trashPath = try trash(URL(fileURLWithPath: item.path)).path
+        } catch where Identity(item.path)?.inode == item.inode {
             GitInspector.shared?.reconnect(links, in: item.path)
             throw error
         } catch {
@@ -745,17 +768,46 @@ public final class Cleaner: @unchecked Sendable {
     @discardableResult
     public func restore(_ record: CleanRecord) throws -> Bool {
         guard record.method == .trashed else { throw RestoreFailure.gone }
+        let ancestorCode = Self.verifyNoSymlinkAncestors(of: record.path)
+        guard ancestorCode == 0 else {
+            throw (ancestorCode == ELOOP || ancestorCode == EPERM || ancestorCode == EACCES || ancestorCode == ENOTDIR) ? RestoreFailure.denied : RestoreFailure.gone
+        }
         guard Identity(record.path) == nil else { throw RestoreFailure.occupied }
         let folder = (record.path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        errno = 0
-        let mine = record.trashPath.flatMap(Identity.init).map { !$0.isSymlink && $0.inode == record.inode } ?? false
-        let moved = mine && renamex_np(record.trashPath!, record.path, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0, code = errno
+        guard Self.verifyNoSymlinkAncestors(of: record.path) == 0 else { throw RestoreFailure.denied }
+        var verifiedTrashPath: String?
+        if let rawTrash = record.trashPath, let trashID = Identity(rawTrash), !trashID.isSymlink, trashID.inode == record.inode {
+            let canonicalTrash = Scanner.canonical(rawTrash)
+            if let canonID = Identity(canonicalTrash), !canonID.isSymlink, canonID.inode == record.inode {
+                verifiedTrashPath = canonicalTrash
+            }
+        }
+        var moved = false
+        var code: Int32 = 0
+        if let trashPath = verifiedTrashPath {
+            errno = 0
+            moved = renamex_np(trashPath, record.path, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0
+            code = errno
+            if !moved && code == ENOTSUP,
+               Self.verifyNoSymlinkAncestors(of: record.path) == 0,
+               Identity(record.path) == nil {
+                errno = 0
+                moved = renamex_np(trashPath, record.path, UInt32(RENAME_EXCL)) == 0
+                code = errno
+                if !moved && code == ENOTSUP, Identity(record.path) == nil {
+                    errno = 0
+                    moved = rename(trashPath, record.path) == 0
+                    code = errno
+                }
+            }
+        }
         if moved {
             // Restored directly from Trash.
-        } else if !moved && code == ELOOP {
+        } else if code == ELOOP {
             throw RestoreFailure.denied
         } else if let archive = record.archive, FileManager.default.fileExists(atPath: archive) {
+            guard Self.verifyNoSymlinkAncestors(of: record.path) == 0 else { throw RestoreFailure.denied }
             try unpack(archive, to: record.path)
         } else {
             throw code == EPERM || code == EACCES ? RestoreFailure.denied : RestoreFailure.gone

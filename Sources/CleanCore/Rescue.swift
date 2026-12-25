@@ -9,7 +9,7 @@ import Synchronization
 extension Cleaner {
     /// Blocks until rescue finishes; call off the main thread.
     public func rescue(_ item: Item, customRoots: [String] = [], onStage: @escaping @Sendable (RescueStage) -> Void = { _ in }) -> CleanOutcome {
-        stopped.store(false, ordering: .relaxed)
+        stopped.store(false, ordering: .sequentiallyConsistent)
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         guard let identity = Identity(item.path) else { return .skipped(.missing) }
         guard item.inode != 0, identity.inode == item.inode else { return .skipped(.changed) }
@@ -102,6 +102,7 @@ extension Cleaner {
     }
 
     func unpack(_ archive: String, to path: String) throws {
+        guard Self.verifyNoSymlinkAncestors(of: path) == 0 else { throw RestoreFailure.denied }
         let destinationParent = (path as NSString).deletingLastPathComponent
         let destDevice = Identity(destinationParent)?.device
         let supportDevice = Identity(support.path)?.device ?? Identity(support.deletingLastPathComponent().path)?.device
@@ -117,7 +118,14 @@ extension Cleaner {
         let copy = work.appendingPathComponent("copy").path
         try FileManager.default.createDirectory(atPath: copy, withIntermediateDirectories: true)
         try runArchiver(["extract", "-i", archive, "-d", copy], cancellable: false)
-        try Self.move(copy, path)
+        do {
+            try Self.move(copy, path)
+        } catch {
+            if Self.verifyNoSymlinkAncestors(of: path) == ELOOP {
+                throw RestoreFailure.denied
+            }
+            throw error
+        }
     }
 
     static func freeSpace(_ url: URL) -> Int64 {
@@ -141,12 +149,13 @@ extension Cleaner {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         if cancellable {
-            let allowed = activeLock.withLock { () -> Bool in
-                if isStopped { return false }
+            try activeLock.withLock {
+                if isStopped { throw CleanFailure(message: "cancelled") }
+                try process.run()
                 activeProcess = process
-                return true
             }
-            guard allowed else { throw CleanFailure(message: "cancelled") }
+        } else {
+            try process.run()
         }
         defer {
             if cancellable {
@@ -154,10 +163,6 @@ extension Cleaner {
                     if activeProcess === process { activeProcess = nil }
                 }
             }
-        }
-        try process.run()
-        if cancellable, isStopped, process.isRunning {
-            process.terminate()
         }
         process.waitUntilExit()
         if cancellable, isStopped {
@@ -209,6 +214,7 @@ struct Manifest: Equatable {
         let workerCount = min(files.count, min(4, max(2, ProcessInfo.processInfo.activeProcessorCount)))
         let nextIndex = Atomic(0)
         let cancelled = Atomic(false)
+        let readFailed = Atomic(false)
         var digests = [String?](repeating: nil, count: files.count)
         if workerCount > 0 {
             digests.withUnsafeMutableBufferPointer { buffer in
@@ -220,12 +226,21 @@ struct Manifest: Equatable {
                             cancelled.store(true, ordering: .relaxed)
                             return
                         }
+                        if readFailed.load(ordering: .relaxed) { return }
                         let index = nextIndex.wrappingAdd(1, ordering: .relaxed).oldValue
                         guard index < files.count else { return }
                         let fullPath = root + "/" + files[index].0
-                        let fd = open(fullPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                        guard fd >= 0 else { return }
+                        let fd = open(fullPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                        guard fd >= 0 else {
+                            readFailed.store(true, ordering: .relaxed)
+                            return
+                        }
                         defer { close(fd) }
+                        var st = stat()
+                        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                            readFailed.store(true, ordering: .relaxed)
+                            return
+                        }
                         var hasher = SHA256()
                         var failed = false
                         chunk.withUnsafeMutableBytes { raw in
@@ -236,11 +251,16 @@ struct Manifest: Equatable {
                                     failed = true
                                     return
                                 }
+                                if readFailed.load(ordering: .relaxed) {
+                                    failed = true
+                                    return
+                                }
                                 let count = read(fd, base, chunkSize)
                                 if count == 0 { break }
                                 if count < 0 {
-                                    if errno == EINTR { continue }
+                                    if errno == EINTR || errno == EAGAIN { continue }
                                     failed = true
+                                    readFailed.store(true, ordering: .relaxed)
                                     return
                                 }
                                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: count))
@@ -255,6 +275,9 @@ struct Manifest: Equatable {
         }
         if cancelled.load(ordering: .relaxed) || isCancelled() {
             throw CleanFailure(message: "cancelled")
+        }
+        if readFailed.load(ordering: .relaxed) {
+            throw CleanFailure(message: "read")
         }
         for (file, digest) in zip(files, digests) {
             guard let digest else { throw CleanFailure(message: "read") }

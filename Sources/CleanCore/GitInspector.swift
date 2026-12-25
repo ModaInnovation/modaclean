@@ -68,9 +68,98 @@ struct GitInspector {
         var failed = false
     }
 
+    struct EnclosingSnapshot: Sendable {
+        var failed = false
+        var trackedFiles: Set<String> = []
+        var trackedDirs: Set<String> = []
+        var modifiedPaths: [String] = []
+        var untrackedFiles: [String] = []
+        var untrackedDirs: Set<String> = []
+
+        func subtreeStatus(for path: String, in repository: String) -> SubtreeStatus {
+            guard !failed, path.hasPrefix(repository + "/") else {
+                return SubtreeStatus(failed: true)
+            }
+            let rel = String(path.dropFirst(repository.count + 1)).lowercased()
+            let isDir = Identity(path)?.isDirectory == true
+            let prefix = rel + "/"
+            let modified = modifiedPaths.filter { $0 == rel || (isDir && $0.hasPrefix(prefix)) }.count
+            var untracked = untrackedFiles.filter { $0 == rel || (isDir && $0.hasPrefix(prefix)) }.count
+                + untrackedDirs.filter { $0 == rel || (isDir && $0.hasPrefix(prefix)) }.count
+            if untracked == 0 {
+                var parent = (rel as NSString).deletingLastPathComponent
+                while !parent.isEmpty && parent != "." && parent != "/" {
+                    if untrackedDirs.contains(parent) {
+                        untracked = 1
+                        break
+                    }
+                    let next = (parent as NSString).deletingLastPathComponent
+                    if next == parent { break }
+                    parent = next
+                }
+            }
+            let tracked = trackedFiles.contains(rel) || (isDir && trackedDirs.contains(rel))
+            return SubtreeStatus(modified: modified, untracked: untracked, tracked: tracked, failed: false)
+        }
+    }
+
+    /// Captures `ls-files` and `status` once per enclosing repository so scans never spawn git per file.
+    func enclosingSnapshot(of repository: String) -> EnclosingSnapshot {
+        guard let top = lines(repository, ["rev-parse", "--show-toplevel"])?.first,
+              Scanner.canonical(top) == Scanner.canonical(repository),
+              !definesPrograms(repository),
+              let lsData = run(repository, ["ls-files", "-z"]),
+              let statusData = run(repository, [
+                  "status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+              ]) else {
+            return EnclosingSnapshot(failed: true)
+        }
+        var snapshot = EnclosingSnapshot()
+        for raw in lsData.split(separator: 0) {
+            let rel = String(decoding: raw, as: UTF8.self).lowercased()
+            if rel.isEmpty { continue }
+            snapshot.trackedFiles.insert(rel)
+            var parent = (rel as NSString).deletingLastPathComponent
+            while !parent.isEmpty && parent != "." && parent != "/" {
+                if !snapshot.trackedDirs.insert(parent).inserted { break }
+                let next = (parent as NSString).deletingLastPathComponent
+                if next == parent { break }
+                parent = next
+            }
+        }
+        var fields = statusData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }[...]
+        while let field = fields.popFirst() {
+            switch field.first {
+            case "1":
+                let parts = field.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
+                if parts.count == 9 { snapshot.modifiedPaths.append(String(parts[8]).lowercased()) }
+            case "2":
+                let parts = field.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
+                if parts.count == 10 { snapshot.modifiedPaths.append(String(parts[9]).lowercased()) }
+                _ = fields.popFirst()
+            case "u":
+                let parts = field.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
+                if parts.count == 11 { snapshot.modifiedPaths.append(String(parts[10]).lowercased()) }
+            case "?":
+                let entry = String(field.dropFirst(2)).lowercased()
+                if entry.hasSuffix("/") {
+                    snapshot.untrackedDirs.insert(String(entry.dropLast()))
+                } else if !entry.isEmpty {
+                    snapshot.untrackedFiles.append(entry)
+                }
+            default:
+                break
+            }
+        }
+        return snapshot
+    }
+
     /// Read-only status check scoped to a subdirectory inside an enclosing Git repository.
     func inspectSubtree(_ directory: String, in repository: String) -> SubtreeStatus {
-        guard directory.hasPrefix(repository + "/"), !definesPrograms(repository) else {
+        guard directory.hasPrefix(repository + "/"),
+              let top = lines(repository, ["rev-parse", "--show-toplevel"])?.first,
+              Scanner.canonical(top) == Scanner.canonical(repository),
+              !definesPrograms(repository) else {
             return SubtreeStatus(failed: true)
         }
         let isRegularFile = Identity(directory)?.isRegularFile == true
@@ -107,16 +196,25 @@ struct GitInspector {
         in enclosingRepository: String
     ) -> [Reason] {
         guard let git = GitInspector.shared else { return [.unchecked] }
-        return enclosingProtectionReasons(for: path, in: enclosingRepository) { git.inspect($0, $1) }
+        let subtree = git.inspectSubtree(path, in: enclosingRepository)
+        return protectionReasons(for: subtree, in: enclosingRepository) { git.inspect($0, $1) }
     }
 
     static func enclosingProtectionReasons(
         for path: String,
         in enclosingRepository: String,
+        snapshot: EnclosingSnapshot,
         inspectRepo: (String, Repository.Style) -> Repository
     ) -> [Reason] {
-        guard let git = GitInspector.shared else { return [.unchecked] }
-        let subtree = git.inspectSubtree(path, in: enclosingRepository)
+        let subtree = snapshot.subtreeStatus(for: path, in: enclosingRepository)
+        return protectionReasons(for: subtree, in: enclosingRepository, inspectRepo: inspectRepo)
+    }
+
+    private static func protectionReasons(
+        for subtree: SubtreeStatus,
+        in enclosingRepository: String,
+        inspectRepo: (String, Repository.Style) -> Repository
+    ) -> [Reason] {
         if subtree.failed { return [.unchecked] }
         var reasons: [Reason] = []
         if subtree.modified > 0 { reasons.append(.uncommitted(subtree.modified)) }

@@ -226,9 +226,12 @@ public enum SafetyPolicy {
 
     private static func isInsideSandboxRoot(_ canonicalPath: String, cleanHome: String, cleanSupport: String) -> Bool {
         #if DEBUG
-        if let raw = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"], !raw.isEmpty,
-           isInsideRoot(canonicalPath, root: Scanner.canonical(raw)) {
-            return true
+        if let raw = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"], !raw.isEmpty {
+            let sandbox = Scanner.canonical(raw)
+            if (isInsideRoot(sandbox, root: "/private/tmp") || isInsideRoot(sandbox, root: "/private/var/folders")),
+               isInsideRoot(canonicalPath, root: sandbox) {
+                return true
+            }
         }
         #endif
         let homeParent = (cleanHome as NSString).deletingLastPathComponent

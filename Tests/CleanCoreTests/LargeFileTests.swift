@@ -136,4 +136,34 @@ final class LargeFileTests: Fixture {
         try commit("home/repo", "ahead of origin")
         XCTAssertEqual(cleaner().clean([freshPushed]), [.skipped(.changed)])
     }
+
+    func testEnclosingSnapshotCachesRepoStateAndRejectsWrongToplevel() throws {
+        try clone("home/repo")
+        try writeSized("home/repo/pushed.bin", bytes: 120_000)
+        try writeSized("home/repo/dirty.bin", bytes: 120_000)
+        try commit("home/repo", "add files")
+        try git(url("home/repo"), "push", "-q", "origin", "main")
+        try Data(repeating: 0x33, count: 120_000).write(to: url("home/repo/dirty.bin"))
+        try writeSized("home/repo/untracked.bin", bytes: 120_000)
+        try writeSized("home/repo/newdir/nested.bin", bytes: 120_000)
+
+        let gitInspector = try XCTUnwrap(GitInspector.shared)
+        let repoPath = Scanner.canonical(url("home/repo").path)
+        let snap = gitInspector.enclosingSnapshot(of: repoPath)
+        XCTAssertFalse(snap.failed)
+
+        let pushed = snap.subtreeStatus(for: repoPath + "/pushed.bin", in: repoPath)
+        XCTAssertTrue(pushed.tracked && pushed.modified == 0 && pushed.untracked == 0 && !pushed.failed)
+        let dirty = snap.subtreeStatus(for: repoPath + "/dirty.bin", in: repoPath)
+        XCTAssertTrue(dirty.tracked && dirty.modified == 1 && !dirty.failed)
+        let untracked = snap.subtreeStatus(for: repoPath + "/untracked.bin", in: repoPath)
+        XCTAssertTrue(!untracked.tracked && untracked.untracked == 1 && !untracked.failed)
+        let nested = snap.subtreeStatus(for: repoPath + "/newdir/nested.bin", in: repoPath)
+        XCTAssertTrue(!nested.tracked && nested.untracked == 1 && !nested.failed)
+
+        try clone("home/decoy")
+        try git(url("home/repo"), "config", "core.worktree", url("home/decoy").path)
+        XCTAssertTrue(gitInspector.enclosingSnapshot(of: repoPath).failed)
+        XCTAssertTrue(gitInspector.inspectSubtree(repoPath + "/pushed.bin", in: repoPath).failed)
+    }
 }

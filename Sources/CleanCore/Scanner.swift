@@ -207,7 +207,7 @@ public final class Scanner: @unchecked Sendable {
             guard lstat(cache.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             let node = makeNode(cache.path, .cache, cache.label)
             // Go 把模糊测试攒下的输入也放在编译缓存里，那部分不能重新生成。
-            node.costly = cache.costly || access(cache.path + "/fuzz", F_OK) == 0
+            node.costly = cache.costly || access(cache.path + "/fuzz", F_OK) == 0 || Identity(cache.path + "/fuzz") != nil
             node.pending = 1
             jobs.append(Job(path: cache.path, node: node, mode: .opaque))
         }
@@ -216,10 +216,17 @@ public final class Scanner: @unchecked Sendable {
     }
 
     private func seed(_ targets: [Item]) {
+        let home = Self.canonical(options.home)
         stack = targets.map { target in
             let node = makeNode(target.path, target.kind, target.label, repository: target.kind == .artifact ? Self.enclosingRepository(target.path) : nil)
             node.leftover = target.reasons.contains(.leftover)
-            node.costly = target.reasons.contains(.costly)
+            if target.kind == .cache {
+                let canonicalPath = Self.canonical(target.path)
+                let placeCostly = Places.caches(home: home).first { Self.canonical($0.path) == canonicalPath }?.costly ?? false
+                node.costly = placeCostly || access(canonicalPath + "/fuzz", F_OK) == 0 || Identity(canonicalPath + "/fuzz") != nil
+            } else {
+                node.costly = target.reasons.contains(.costly)
+            }
             node.pending = 1
             return Job(path: target.path, node: node, mode: target.kind == .artifact ? .artifact : target.kind == .cache ? .opaque : target.kind == .browserClone ? .browserClone : .normal)
         }
