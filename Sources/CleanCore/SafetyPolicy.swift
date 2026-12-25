@@ -59,6 +59,7 @@ public enum SafetyPolicy {
         "homebrew",
         "pnpm",
         "pip",
+        "pypoetry",
         "uv",
     ]
 

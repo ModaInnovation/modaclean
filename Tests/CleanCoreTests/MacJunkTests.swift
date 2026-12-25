@@ -390,6 +390,7 @@ final class MacJunkTests: Fixture {
             "Homebrew",
             "pnpm",
             "pip",
+            "pypoetry",
             "uv",
             "Dropbox",
             "OneDrive",

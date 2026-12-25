@@ -923,4 +923,119 @@ final class CleanerTests: Fixture {
         XCTAssertTrue(try cleaner().restore(record))
         XCTAssertEqual(output("home/trees/side", "symbolic-ref", "HEAD"), "refs/heads/side\n")
     }
+
+    func testXcodeAIAndCostlyDevCachesAreTrashRoutedAndRejectForgedAuthOrBlobs() throws {
+        try write("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive/Info.plist", "p")
+        try write("home/Library/Developer/Xcode/iOS DeviceSupport/18.2/sym", "s")
+        try write("home/.cache/huggingface/token", "hf_secret")
+        try write("home/.cache/huggingface/hub/models--org--demo/blobs/real", "weights")
+        try FileManager.default.createSymbolicLink(
+            atPath: url("home/.cache/huggingface/hub/models--org--demo/link").path,
+            withDestinationPath: "blobs/real"
+        )
+        try write("home/.lmstudio/models/pub/model/m.gguf", "m")
+        try write("home/.lmstudio/models/single.gguf", "g")
+        try write("home/.lmstudio/conversations/chat.json", "chat")
+        try write("home/.lmstudio/settings.json", "{}")
+        try write("home/.ollama/models/blobs/sha256-shared", "blob")
+        try write("home/.ollama/id_ed25519", "key")
+        try write("home/.cache/torch/hub/checkpoints/m.pt", "pt")
+        try write("home/.cargo/git/checkouts/a/lib.rs", "rs")
+        try write("home/.cargo/credentials.toml", "tok")
+        try write("home/Library/Caches/pip/http/whl", "whl")
+        try write("home/Library/Caches/pypoetry/cache/pkg", "pkg")
+        try write("home/Library/Developer/Xcode/UserData/CodeSnippets/s.codesnippet", "snip")
+
+        let scanned = try scan()
+        let targets = [
+            "home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive",
+            "home/Library/Developer/Xcode/iOS DeviceSupport/18.2",
+            "home/.cache/huggingface/hub/models--org--demo",
+            "home/.lmstudio/models/pub/model",
+            "home/.lmstudio/models/single.gguf",
+            "home/.ollama/models",
+            "home/.cache/torch/hub",
+            "home/.cargo/git",
+            "home/Library/Caches/pip",
+            "home/Library/Caches/pypoetry",
+        ]
+        for rel in targets {
+            let entry = try XCTUnwrap(scanned.items.first { $0.path == url(rel).path }, rel)
+            XCTAssertFalse(entry.isDisposable, rel)
+            guard case .done(let record)? = cleaner().clean([entry]).first else { return XCTFail("clean failed for \(rel)") }
+            XCTAssertEqual(record.method, .trashed, rel)
+            XCTAssertFalse(exists(rel), rel)
+            try cleaner().restore(record)
+            XCTAssertTrue(exists(rel), rel)
+        }
+        XCTAssertTrue(exists("home/.cache/huggingface/hub/models--org--demo/link"))
+        XCTAssertTrue(exists("home/.ollama/models/blobs/sha256-shared"))
+
+        let forgedPaths: [(String, Kind)] = [
+            ("home/.cache/huggingface", .cache),
+            ("home/.cache/huggingface/token", .aiModel),
+            ("home/.ollama/id_ed25519", .aiModel),
+            ("home/.ollama/models/blobs/sha256-shared", .aiModel),
+            ("home/.lmstudio/conversations", .aiModel),
+            ("home/.lmstudio/settings.json", .aiModel),
+            ("home/.cargo/credentials.toml", .cache),
+            ("home/Library/Developer/Xcode/UserData/CodeSnippets", .xcodeData),
+        ]
+        for (rel, kind) in forgedPaths {
+            let full = url(rel).path
+            var forged = Item(id: 0, path: full, kind: kind, label: "x")
+            forged.verdict = .review
+            forged.reasons = [.costly]
+            forged.inode = Identity(full)?.inode ?? 0
+            XCTAssertEqual(cleaner().clean([forged]), [.skipped(.notAllowed)], rel)
+            XCTAssertTrue(exists(rel), rel)
+        }
+    }
+
+    func testSymlinkedCachePathNeverAuthorizesTargetAndEmptyReasonsNotDisposable() throws {
+        try write("home/precious/keep.txt", "do not delete")
+        try FileManager.default.createDirectory(at: url("home/Library/Developer/Xcode/Archives/Direct.xcarchive/Products"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/Library/Caches"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/.ollama"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url("home/Library/Developer/Xcode/DerivedData"), withDestinationURL: url("home/precious"))
+        try FileManager.default.createSymbolicLink(at: url("home/Library/Caches/Yarn"), withDestinationURL: url("home/precious"))
+        try FileManager.default.createSymbolicLink(at: url("home/.ollama/models"), withDestinationURL: url("home/precious"))
+
+        let precious = Scanner.canonical(url("home/precious").path)
+        XCTAssertFalse(Places.isAllowedDevEntry(path: precious, kind: .cache, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertFalse(Places.isAllowedDevEntry(path: precious, kind: .aiModel, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertFalse(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/Direct.xcarchive/Products").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertTrue(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/Direct.xcarchive").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertTrue(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+
+        let targetID = try XCTUnwrap(Identity(precious))
+        let symlinkID = try XCTUnwrap(Identity(url("home/Library/Developer/Xcode/DerivedData").path))
+        var forgedTarget = Item(id: 0, path: precious, kind: .cache, label: "Xcode DerivedData")
+        forgedTarget.verdict = .safe
+        forgedTarget.reasons = [.regenerable]
+        forgedTarget.inode = targetID.inode
+        var forgedSymlink = Item(id: 1, path: url("home/Library/Developer/Xcode/DerivedData").path, kind: .cache, label: "Xcode DerivedData")
+        forgedSymlink.verdict = .safe
+        forgedSymlink.reasons = [.regenerable]
+        forgedSymlink.inode = symlinkID.inode
+
+        XCTAssertEqual(cleaner().clean([forgedTarget]), [.skipped(.notAllowed)])
+        XCTAssertEqual(cleaner().clean([forgedSymlink]), [.skipped(.notAllowed)])
+        XCTAssertTrue(exists("home/precious/keep.txt"))
+
+        let symlinkRescan = cleaner().rescan(forgedSymlink)?.items.first { $0.path == forgedSymlink.path }
+        XCTAssertNotEqual(symlinkRescan?.verdict, .safe)
+
+        var forgedOllama = Item(id: 2, path: precious, kind: .aiModel, label: "Ollama models")
+        forgedOllama.verdict = .review
+        forgedOllama.reasons = [.costly]
+        forgedOllama.inode = targetID.inode
+        let ollamaRescan = cleaner().rescan(forgedOllama)?.items.first { $0.path == precious }
+        XCTAssertFalse(ollamaRescan?.reasons.contains(.sharedModelBlobs) == true)
+
+        for kind in [Kind.cache, .artifact, .browserClone] {
+            XCTAssertFalse(Item(id: 0, path: "/tmp/x", kind: kind, label: "x", verdict: .safe, reasons: []).isDisposable)
+        }
+    }
 }

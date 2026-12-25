@@ -409,4 +409,181 @@ final class ScannerTests: Fixture {
         XCTAssertEqual(AgentSessions.workingDirectory(Data(#"{"type":"x","cwd":"/tmp/a \"b\"","more":1}"#.utf8)), nil)
         XCTAssertEqual(AgentSessions.workingDirectory(Data(#"{"type":"x","cwd":"/tmp/中文","more":1}"#.utf8)), "/tmp/中文")
     }
+
+    func testXcodeAndLocalAIBigHittersAreReviewSplitAndKeepAuthUntouched() throws {
+        // Xcode big hitters (all 8 locations)
+        try write("home/Library/Developer/Xcode/Archives/2026-12-01/MyApp.xcarchive/Info.plist", "plist")
+        try write("home/Library/Developer/Xcode/Archives/2026-12-01/.DS_Store", "ds")
+        try write("home/Library/Developer/Xcode/Archives/Direct.xcarchive/Info.plist", "plist")
+        try write("home/Library/Developer/Xcode/iOS DeviceSupport/18.2/Symbols/sym", "sym")
+        try write("home/Library/Developer/Xcode/watchOS DeviceSupport/11.2/Symbols/sym", "sym")
+        try write("home/Library/Developer/Xcode/visionOS DeviceSupport/2.2/Symbols/sym", "sym")
+        try write("home/Library/Developer/Xcode/tvOS DeviceSupport/18.2/Symbols/sym", "sym")
+        try write("home/Library/Developer/Xcode/UserData/Previews/cache.bin", "preview")
+        try write("home/Library/Developer/Xcode/UserData/CodeSnippets/mine.codesnippet", "keep")
+        try write("home/Library/CoreSimulator/not-this", "ignore")
+        try write("home/Library/Developer/CoreSimulator/Caches/sim.bin", "sim")
+        try write("home/Library/Developer/XCTestDevices/dev/data", "test")
+
+        // Hugging Face Hub + auth files (must stay untouched)
+        try write("home/.cache/huggingface/token", "hf_secret")
+        try write("home/.cache/huggingface/stored_tokens", "hf_secret2")
+        try write("home/.cache/huggingface/hub/.locks/models--meta-llama--Llama-3.1-8B-Instruct/lock", "l")
+        try write("home/.cache/huggingface/hub/datasets--org--ds/data", "ds")
+        try write("home/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct/blobs/w", "weights")
+        try write("home/.cache/huggingface/hub/models--gpt2/blobs/w", "weights")
+
+        // LM Studio (both roots, 2-level publisher/model + 1-level dir + standalone .gguf + protected config/chats)
+        try write("home/.lmstudio/models/lmstudio-community/Qwen2.5-7B-GGUF/model.gguf", "qwen")
+        try write("home/.lmstudio/models/lmstudio-community/.DS_Store", "ds")
+        try write("home/.lmstudio/models/standalone.gguf", "gguf")
+        try write("home/.lmstudio/conversations/chat.json", "chat")
+        try write("home/.lmstudio/settings.json", "{}")
+        try write("home/.cache/lm-studio/models/flat-model/weights.gguf", "flat")
+
+        // Ollama (aggregated ~/.ollama/models with shared blobs + protected keys/history/config)
+        try write("home/.ollama/models/manifests/registry.ollama.ai/library/llama3/latest", "m1")
+        try write("home/.ollama/models/manifests/registry.ollama.ai/library/codellama/latest", "m2")
+        try write("home/.ollama/models/blobs/sha256-shared", "blob")
+        try write("home/.ollama/id_ed25519", "key")
+        try write("home/.ollama/history", "hist")
+        try write("home/.ollama/config.json", "{}")
+
+        // PyTorch Hub & dev package caches
+        try write("home/.cache/torch/hub/checkpoints/resnet.pt", "pt")
+        try write("home/.cargo/git/checkouts/crate/lib.rs", "rs")
+        try write("home/.cargo/credentials.toml", "token")
+        try write("home/Library/Caches/pip/http/wheel", "whl")
+        try write("home/Library/Caches/pypoetry/cache/pkg", "pkg")
+
+        // HF display name parsing edge cases
+        XCTAssertEqual(Places.huggingFaceDisplayName("models--meta-llama--Llama-3.1-8B-Instruct"), "meta-llama/Llama-3.1-8B-Instruct")
+        XCTAssertEqual(Places.huggingFaceDisplayName("models--gpt2"), "gpt2")
+        XCTAssertEqual(Places.huggingFaceDisplayName("models--org--a--b"), "org/a--b")
+        XCTAssertNil(Places.huggingFaceDisplayName("models--"))
+        XCTAssertNil(Places.huggingFaceDisplayName("models----foo"))
+        XCTAssertNil(Places.huggingFaceDisplayName("models--foo--"))
+        XCTAssertNil(Places.huggingFaceDisplayName("datasets--org--ds"))
+
+        let result = try scan()
+        func find(_ rel: String) -> Item? { result.items.first { $0.path == url(rel).path } }
+
+        let expectedXcode = [
+            "home/Library/Developer/Xcode/Archives/2026-12-01/MyApp.xcarchive",
+            "home/Library/Developer/Xcode/Archives/Direct.xcarchive",
+            "home/Library/Developer/Xcode/iOS DeviceSupport/18.2",
+            "home/Library/Developer/Xcode/watchOS DeviceSupport/11.2",
+            "home/Library/Developer/Xcode/visionOS DeviceSupport/2.2",
+            "home/Library/Developer/Xcode/tvOS DeviceSupport/18.2",
+            "home/Library/Developer/Xcode/UserData/Previews",
+            "home/Library/Developer/CoreSimulator/Caches",
+            "home/Library/Developer/XCTestDevices",
+        ]
+        for path in expectedXcode {
+            let entry = try XCTUnwrap(find(path), path)
+            XCTAssertEqual(entry.kind, .xcodeData, path)
+            XCTAssertEqual(entry.verdict, .review, path)
+            XCTAssertFalse(entry.isDisposable, path)
+        }
+
+        XCTAssertEqual(find("home/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct")?.label, "meta-llama/Llama-3.1-8B-Instruct")
+        XCTAssertEqual(find("home/.cache/huggingface/hub/models--gpt2")?.label, "gpt2")
+        XCTAssertEqual(find("home/.lmstudio/models/lmstudio-community/Qwen2.5-7B-GGUF")?.label, "lmstudio-community/Qwen2.5-7B-GGUF")
+        XCTAssertEqual(find("home/.lmstudio/models/standalone.gguf")?.label, "standalone.gguf")
+        XCTAssertEqual(find("home/.cache/lm-studio/models/flat-model")?.label, "flat-model")
+        let ollama = try XCTUnwrap(find("home/.ollama/models"))
+        XCTAssertEqual(ollama.reasons, [.sharedModelBlobs])
+        XCTAssertNil(find("home/.ollama/models/blobs/sha256-shared"))
+
+        for path in [
+            "home/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct",
+            "home/.cache/huggingface/hub/models--gpt2",
+            "home/.lmstudio/models/lmstudio-community/Qwen2.5-7B-GGUF",
+            "home/.lmstudio/models/standalone.gguf",
+            "home/.cache/lm-studio/models/flat-model",
+            "home/.ollama/models",
+            "home/.cache/torch/hub",
+        ] {
+            let entry = try XCTUnwrap(find(path), path)
+            XCTAssertEqual(entry.kind, .aiModel, path)
+            XCTAssertEqual(entry.verdict, .review, path)
+            XCTAssertFalse(entry.isDisposable, path)
+        }
+
+        for path in ["home/.cargo/git", "home/Library/Caches/pip", "home/Library/Caches/pypoetry"] {
+            let entry = try XCTUnwrap(find(path), path)
+            XCTAssertEqual(entry.kind, .cache, path)
+            XCTAssertEqual(entry.verdict, .review, path)
+            XCTAssertTrue(entry.reasons.contains(.costly), path)
+            XCTAssertFalse(entry.isDisposable, path)
+        }
+
+        // Auth, config, chats, parent HF dir, and unrelated folders must never appear.
+        for excluded in [
+            "home/.cache/huggingface",
+            "home/.cache/huggingface/token",
+            "home/.cache/huggingface/stored_tokens",
+            "home/.cache/huggingface/hub/.locks",
+            "home/.cache/huggingface/hub/datasets--org--ds",
+            "home/.lmstudio/conversations",
+            "home/.lmstudio/settings.json",
+            "home/.ollama/id_ed25519",
+            "home/.ollama/history",
+            "home/.ollama/config.json",
+            "home/.cargo/credentials.toml",
+            "home/Library/Developer/Xcode/UserData/CodeSnippets",
+        ] {
+            XCTAssertNil(find(excluded), "Sensitive path leaked: \(excluded)")
+        }
+    }
+
+    func testGitInspectorPassesGcAutoZeroAndGuardsUnknownScope() throws {
+        let args = GitInspector.commandArguments(path: "/repo", arguments: ["status"])
+        XCTAssertTrue(zip(args, args.dropFirst()).contains { $0 == "-c" && $1 == "gc.auto=0" })
+
+        try clone("tmp/gc/repo")
+        let git = try XCTUnwrap(GitInspector.shared)
+        XCTAssertEqual(git.lines(url("tmp/gc/repo").path, ["config", "--get", "gc.auto"]), ["0"])
+
+        func configData(_ triples: [(String, String, String)]) -> Data {
+            Data(triples.flatMap { [$0.0, $0.1, $0.2] }.joined(separator: "\0").utf8) + Data([0])
+        }
+        let trusted: Set<String> = ["/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig"]
+        XCTAssertFalse(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/tmp/evil/gitconfig", "filter.evil.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "blob:deadbeef", "hook.evil.command")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("local", "file:.git/config", "hook.evil.command")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: Data("unknown\0file:/x\0".utf8),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:./gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/Applications/Sub/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/Applications/NotApp/Contents/Developer/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+    }
 }

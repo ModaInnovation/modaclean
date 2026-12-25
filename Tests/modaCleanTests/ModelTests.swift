@@ -504,13 +504,169 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.selection.map(\.path), ["/tmp/video.mp4"])
         XCTAssertEqual(model.selected.freed, 200_000_000)
 
-        // Filtering out the selected file hides it from Large & Old selection.
+        // Filtering out the selected file drops its selection so Overview cannot delete hidden items.
         model.largeSizeFilter = .mb500
         XCTAssertTrue(model.selection.isEmpty)
-        model.largeSizeFilter = .mb100
+        model.page = .overview
+        XCTAssertEqual(model.selection.map(\.path), ["/tmp/cache"])
 
+        model.page = .largeFiles
+        model.largeSizeFilter = .mb100
+        XCTAssertTrue(model.selection.isEmpty, "Hidden selection must stay cleared after widening filter")
+        model.toggle(big)
         model.page = .overview
         XCTAssertEqual(Set(model.selection.map(\.path)), ["/tmp/cache", "/tmp/video.mp4"])
+    }
+
+    func testLargeFileFilterChangesDropHiddenSelectionsAndPreserveMacJunk() {
+        let now = Date()
+        let model = CleanModel(store: ScanStore(url: nil))
+        let cache = Item(id: 0, path: "/tmp/cache", kind: .appCache, label: "Cache", freed: 20_000_000, size: 20_000_000, verdict: .safe, reasons: [.appCache])
+        let trash = Item(id: 1, path: "/tmp/trash", kind: .trashItem, label: "trash.zip", freed: 10_000_000, size: 10_000_000, verdict: .review, reasons: [.inTrash])
+        let vid = Item(id: 2, path: "/tmp/clip.mp4", kind: .largeFile, label: "clip.mp4", freed: 200_000_000, size: 200_000_000, modified: now.addingTimeInterval(-10 * 86400), fileKind: .video, verdict: .review, reasons: [.largeFile])
+        let oldZip = Item(id: 3, path: "/tmp/old.zip", kind: .largeFile, label: "old.zip", freed: 600_000_000, size: 600_000_000, modified: now.addingTimeInterval(-120 * 86400), fileKind: .archive, verdict: .review, reasons: [.largeFile])
+        model.mode = .mac
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [cache, trash], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [vid, oldZip], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false, stats: ScanStats(), skippedFolders: []
+        ), date: now)
+
+        model.page = .macJunk
+        model.toggle(trash)
+        model.page = .largeFiles
+        model.toggle(vid)
+        model.toggle(oldZip)
+        model.largeSort = .name
+        XCTAssertEqual(Set(model.selection.map(\.path)), [vid.path, oldZip.path])
+
+        // Age filter drops vid; kind filter drops oldZip; Mac Junk selections remain intact.
+        model.largeAgeFilter = .days90
+        XCTAssertEqual(model.selection.map(\.path), [oldZip.path])
+        model.largeKindFilter = .video
+        XCTAssertTrue(model.selection.isEmpty)
+        model.largeAgeFilter = .any
+        model.largeKindFilter = .all
+        XCTAssertTrue(model.selection.isEmpty)
+
+        model.toggle(vid)
+        model.largeQuery = "nonexistent"
+        XCTAssertTrue(model.selection.isEmpty)
+        model.largeQuery = ""
+        model.page = .overview
+        XCTAssertEqual(Set(model.selection.map(\.path)), [cache.path, trash.path])
+    }
+
+    func testCustomFolderMapDrillDownAndParentNavigation() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let folderA = Item(id: 1, path: "/ext/a/sub", kind: .folderItem, label: "sub", freed: 300, size: 300, verdict: .review, reasons: [.customFolderEntry])
+        let leaf = Item(id: 2, path: "/ext/a/sub/file.mov", kind: .largeFile, label: "file.mov", freed: 200, size: 200, verdict: .review, reasons: [.largeFile])
+        let folderB = Item(id: 3, path: "/ext/b", kind: .folderItem, label: "b", freed: 100, size: 100, verdict: .review, reasons: [.customFolderEntry])
+        let rootA = Item(id: 0, path: "/ext/a", kind: .folderItem, label: "a", freed: 300, size: 300, verdict: .review, reasons: [.customFolderEntry])
+        model.page = .customFolder
+        model.showCustom(CustomFolderScanResult(
+            roots: ["/ext/a", "/ext/b"],
+            items: [rootA, folderB],
+            childrenByDirectory: ["/ext/a": [folderA], "/ext/a/sub": [leaf], "/ext/empty": []],
+            bundles: [], stats: ScanStats()
+        ), date: Date())
+
+        XCTAssertFalse(model.canNavigateCustomParent)
+        model.enterCustomFolder("/ext/empty")
+        XCTAssertNil(model.customCurrentPath)
+        model.open(MapTile(id: rootA.path, verdict: .review, items: [rootA], bytes: 300))
+        XCTAssertEqual(model.customCurrentPath, "/ext/a")
+        XCTAssertTrue(model.canNavigateCustomParent)
+        model.enterCustomFolder("/ext/empty")
+        XCTAssertEqual(model.customCurrentPath, "/ext/a")
+
+        model.open(MapTile(id: folderA.path, verdict: .review, items: [folderA], bytes: 300))
+        XCTAssertEqual(model.customCurrentPath, "/ext/a/sub")
+        XCTAssertEqual(model.customBreadcrumbs.map(\.name), ["a", "sub"])
+
+        model.open(MapTile(id: leaf.path, verdict: .review, items: [leaf], bytes: 200))
+        XCTAssertEqual(model.customCurrentPath, "/ext/a/sub")
+        XCTAssertEqual(model.focused, leaf.path)
+
+        model.navigateCustomParent()
+        XCTAssertEqual(model.customCurrentPath, "/ext/a")
+        model.navigateCustomParent()
+        XCTAssertNil(model.customCurrentPath)
+        XCTAssertFalse(model.canNavigateCustomParent)
+    }
+
+    func testDevBigHittersNeverAutoSelectedInModel() {
+        var xcode = item(0, "/x/Archive.xcarchive", .xcodeData, .review)
+        xcode.reasons = [.xcodeData]
+        var ai = item(1, "/x/models--org--m", .aiModel, .review)
+        ai.reasons = [.costly]
+        var ollama = item(2, "/x/.ollama/models", .aiModel, .review)
+        ollama.reasons = [.sharedModelBlobs]
+        var pip = item(3, "/x/pip", .cache, .review)
+        pip.reasons = [.costly, .regenerable]
+        var poetry = item(4, "/x/pypoetry", .cache, .review)
+        poetry.reasons = [.costly, .regenerable]
+        var cargoGit = item(5, "/x/.cargo/git", .cache, .review)
+        cargoGit.reasons = [.costly, .regenerable]
+        let model = model([xcode, ai, ollama, pip, poetry, cargoGit])
+        XCTAssertTrue(model.selection.isEmpty)
+        XCTAssertEqual(model.selected.count, 0)
+    }
+
+    func testSpaceMapReconciledHoverClearsMissingAndRefreshesUpdated() {
+        let a = item(0, "/a", .cache, .safe, freed: 100)
+        let b = item(1, "/b", .cache, .review, freed: 200)
+        let updatedA = item(0, "/a", .cache, .review, freed: 500)
+        let stale = MapTile(id: "/a", verdict: .safe, items: [a], bytes: 100)
+        let blocks = [MapBlock(id: "review", verdict: .review, items: [updatedA, b], limit: 10)]
+
+        let refreshed = SpaceMap.reconciledHover(stale, in: blocks)
+        XCTAssertEqual(refreshed?.id, "/a")
+        XCTAssertEqual(refreshed?.bytes, 500)
+        XCTAssertEqual(refreshed?.verdict, .review)
+
+        let gone = MapTile(id: "/missing", verdict: .safe, items: [a], bytes: 100)
+        XCTAssertNil(SpaceMap.reconciledHover(gone, in: blocks))
+        XCTAssertNil(SpaceMap.reconciledHover(nil, in: blocks))
+    }
+
+    func testDevSearchMatchesHumanLabels() {
+        let torch = Item(id: 0, path: "/home/.cache/torch/hub", kind: .aiModel, label: "PyTorch Hub", freed: 100, size: 100, verdict: .review, reasons: [.costly])
+        let poetry = Item(id: 1, path: "/home/Library/Caches/pypoetry", kind: .cache, label: "Poetry", freed: 100, size: 100, verdict: .review, reasons: [.costly, .regenerable])
+        let llama = Item(id: 2, path: "/home/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct", kind: .aiModel, label: "meta-llama/Llama-3.1-8B-Instruct", freed: 100, size: 100, verdict: .review, reasons: [.costly])
+        let model = model([torch, poetry, llama])
+        model.section = .review
+
+        model.query = "PyTorch"
+        XCTAssertEqual(model.all.map(\.path), [torch.path])
+        model.query = "Poetry"
+        XCTAssertEqual(model.all.map(\.path), [poetry.path])
+        model.query = "meta-llama/Llama"
+        XCTAssertEqual(model.all.map(\.path), [llama.path])
+    }
+
+    func testCommandLineScanDeduplicatesMacInstallers() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/modaclean-cli-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dmg = root.appendingPathComponent("home/Downloads/App.dmg")
+        let mov = root.appendingPathComponent("home/Movies/clip.mov")
+        for (file, days) in [(dmg, 14.0), (mov, 30.0)] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0x42, count: 8192).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -days * 86400)], ofItemAtPath: file.path)
+        }
+        var options = ScanOptions()
+        options.home = root.appendingPathComponent("home").path
+        options.temporaryRoots = []
+        options.userTemporary = nil
+        options.includeProtected = true
+        options.largeMinBytes = 4096
+        options.runningAppsOverride = []
+
+        let result = try XCTUnwrap(executeMacScan(options: options, support: root.appendingPathComponent("support")))
+        XCTAssertTrue(result.junk.items.contains { $0.path == dmg.path && $0.kind == .oldInstaller })
+        XCTAssertFalse(result.large.items.contains { $0.path == dmg.path })
+        XCTAssertTrue(result.large.items.contains { $0.path == mov.path && $0.kind == .largeFile })
     }
 
     func testCancelledInitialDevScanClearsPartialItems() async {

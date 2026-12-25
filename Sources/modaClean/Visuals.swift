@@ -120,6 +120,23 @@ struct SpaceMap: View {
         var id: String { tile.id }
     }
 
+    private struct TileSignature: Equatable {
+        let id: String
+        let bytes: Int64
+        let verdict: Verdict
+        let title: String
+        let count: Int
+    }
+
+    private var tileSignatures: [TileSignature] {
+        blocks.flatMap(\.tiles).map { TileSignature(id: $0.id, bytes: $0.bytes, verdict: $0.verdict, title: $0.title, count: $0.items.count) }
+    }
+
+    static func reconciledHover(_ current: MapTile?, in blocks: [MapBlock]) -> MapTile? {
+        guard let current else { return nil }
+        return blocks.flatMap(\.tiles).first { $0.id == current.id }
+    }
+
     var body: some View {
         GeometryReader { space in
             let (areas, tiles) = place(space.size)
@@ -151,8 +168,12 @@ struct SpaceMap: View {
             // 不能给每块挂 onHover：系统会按 offset 之前的位置算悬停区，所有块都叠在左上角，高亮就跑到别的块上。
             .onContinuousHover(coordinateSpace: .local) { phase in
                 let tile: MapTile? = if case .active(let point) = phase { tiles.first { $0.frame.contains(point) }?.tile } else { nil }
-                if hovered?.id != tile?.id { hovered = tile }
+                if hovered?.id != tile?.id || hovered?.bytes != tile?.bytes { hovered = tile }
             }
+            .onChange(of: tileSignatures) { _, _ in
+                hovered = Self.reconciledHover(hovered, in: blocks)
+            }
+            .onDisappear { hovered = nil }
         }
     }
 
@@ -182,6 +203,42 @@ struct SpaceMap: View {
         let side = min(cell.width, cell.height)
         func corner(_ outer: Bool) -> CGFloat { outer ? min(9, side * 0.3) : min(radius, side * 0.14) }
         return RectangleCornerRadii(topLeading: corner(top && left), bottomLeading: corner(bottom && left), bottomTrailing: corner(bottom && right), topTrailing: corner(top && right))
+    }
+}
+
+struct SpaceMapCaption: View {
+    let hovered: MapTile?
+    var hint: String = tr("面积就是能腾出的大小。实心会被清理，浅色先留着。点一块查看依据。", "Area is the space it frees. Solid will be cleaned, tinted stays. Click for details.")
+    var showPath = false
+    var height: CGFloat = 28
+    var drillable: ((Item) -> Bool)? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let tile = hovered {
+                Image(systemName: tile.symbol).foregroundStyle(tile.verdict.color)
+                Text(tile.title).fontWeight(.semibold).foregroundStyle(ModaTheme.ink).layoutPriority(1)
+                Text(Wording.size(tile.bytes)).monospacedDigit().fixedSize().layoutPriority(2)
+                if let item = tile.item {
+                    Text(showPath ? Wording.path(item.path) : Wording.subtitle(item))
+                        .truncationMode(.middle)
+                    if drillable?(item) == true {
+                        Spacer(minLength: 6)
+                        Text(tr("点击进入", "Click to open"))
+                            .foregroundStyle(ModaTheme.accentText)
+                            .fixedSize()
+                            .layoutPriority(1)
+                    }
+                }
+            } else {
+                Text(hint)
+            }
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(ModaTheme.quiet)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: height)
     }
 }
 

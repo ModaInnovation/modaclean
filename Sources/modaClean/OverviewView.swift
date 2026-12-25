@@ -141,7 +141,7 @@ struct OverviewView: View {
                 SpaceMap(blocks: model.overview, model: model, titled: true, hovered: $hovered) { model.open($0) }
                     .padding(.horizontal, -3)
                     .padding(.top, 14)
-                caption
+                SpaceMapCaption(hovered: hovered, height: 30)
             }
         }
     }
@@ -181,7 +181,7 @@ struct OverviewView: View {
                 SpaceMap(blocks: model.macOverview, model: model, titled: true, hovered: $hovered) { model.open($0) }
                     .padding(.horizontal, -3)
                     .padding(.top, 14)
-                caption
+                SpaceMapCaption(hovered: hovered, height: 30)
             }
         }
     }
@@ -251,22 +251,5 @@ struct OverviewView: View {
             Text(Wording.size(bytes)).font(.system(size: 18, weight: .semibold, design: .rounded).monospacedDigit()).foregroundStyle(color)
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private var caption: some View {
-        HStack(spacing: 6) {
-            if let tile = hovered {
-                Image(systemName: tile.symbol).foregroundStyle(tile.verdict.color)
-                Text(tile.title).fontWeight(.semibold).foregroundStyle(ModaTheme.ink)
-                Text(Wording.size(tile.bytes)).monospacedDigit()
-                if let item = tile.item { Text(Wording.subtitle(item)).truncationMode(.middle) }
-            } else {
-                Text(tr("面积就是能腾出的大小。实心会被清理，浅色先留着。点一块查看依据。", "Area is the space it frees. Solid will be cleaned, tinted stays. Click for details."))
-            }
-        }
-        .font(.system(size: 11.5))
-        .foregroundStyle(ModaTheme.quiet)
-        .lineLimit(1)
-        .frame(height: 30)
     }
 }

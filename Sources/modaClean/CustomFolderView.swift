@@ -164,17 +164,27 @@ struct CustomFolderView: View {
             resultsHeader
             breadcrumbsAndFilters
             if !model.customMap.isEmpty && model.customVisibleItems.count > 1 {
-                SpaceMap(blocks: model.customMap, model: model, hovered: $hovered) { tile in
-                    model.open(tile)
-                    focus = .list
+                VStack(alignment: .leading, spacing: 0) {
+                    SpaceMap(blocks: model.customMap, model: model, hovered: $hovered) { tile in
+                        model.open(tile)
+                        hovered = nil
+                        focus = .list
+                    }
+                    .frame(height: 132)
+                    SpaceMapCaption(
+                        hovered: hovered,
+                        hint: tr("悬停查看路径与大小，点目录块深入查看。", "Hover for path and size. Click a folder tile to open it."),
+                        showPath: true,
+                        drillable: { model.canDrillCustomFolder($0.path) }
+                    )
                 }
-                .frame(height: 132)
                 .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
             }
             Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
             resultsList
         }
+        .onChange(of: model.customCurrentPath) { hovered = nil }
     }
 
     private var resultsHeader: some View {
@@ -207,26 +217,36 @@ struct CustomFolderView: View {
     private var breadcrumbsAndFilters: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.customBreadcrumbs.count > 1 || model.customRoots.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        if model.customRoots.count > 1 {
-                            Button(tr("全部目录", "All folders")) { model.navigateCustomBreadcrumb(nil) }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(ModaTheme.accentText)
-                            Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(ModaTheme.textTertiary)
+                HStack(spacing: 8) {
+                    if model.canNavigateCustomParent {
+                        Button {
+                            model.navigateCustomParent()
+                        } label: {
+                            Label(tr("返回", "Back"), systemImage: "chevron.left")
                         }
-                        ForEach(Array(model.customBreadcrumbs.enumerated()), id: \.element.path) { index, crumb in
-                            if index > 0 {
+                        .buttonStyle(ActionStyle(size: .small))
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            if model.customRoots.count > 1 {
+                                Button(tr("全部目录", "All folders")) { model.navigateCustomBreadcrumb(nil) }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(ModaTheme.accentText)
                                 Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(ModaTheme.textTertiary)
                             }
-                            let isLast = index == model.customBreadcrumbs.count - 1
-                            Button(crumb.name) { model.navigateCustomBreadcrumb(crumb.path) }
-                                .buttonStyle(.plain)
-                                .fontWeight(isLast ? .semibold : .regular)
-                                .foregroundStyle(isLast ? ModaTheme.textPrimary : ModaTheme.accentText)
+                            ForEach(Array(model.customBreadcrumbs.enumerated()), id: \.element.path) { index, crumb in
+                                if index > 0 {
+                                    Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(ModaTheme.textTertiary)
+                                }
+                                let isLast = index == model.customBreadcrumbs.count - 1
+                                Button(crumb.name) { model.navigateCustomBreadcrumb(crumb.path) }
+                                    .buttonStyle(.plain)
+                                    .fontWeight(isLast ? .semibold : .regular)
+                                    .foregroundStyle(isLast ? ModaTheme.textPrimary : ModaTheme.accentText)
+                            }
                         }
+                        .font(ModaTypography.caption)
                     }
-                    .font(ModaTypography.caption)
                 }
             }
 
@@ -259,7 +279,7 @@ struct CustomFolderView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(items, id: \.path) { item in
-                        let canDrill = !(model.customResult?.childrenByDirectory[item.path]?.isEmpty ?? true)
+                        let canDrill = model.canDrillCustomFolder(item.path)
                         ItemRow(
                             item: item,
                             share: Double(item.size) / Double(maxSize),
@@ -297,7 +317,7 @@ struct CustomFolderView: View {
             }
             .onKeyPress(.return) {
                 guard let item = model.focusedItem else { return .ignored }
-                if model.customResult?.childrenByDirectory[item.path] != nil {
+                if model.canDrillCustomFolder(item.path) {
                     model.enterCustomFolder(item.path)
                 } else {
                     reveal(item)

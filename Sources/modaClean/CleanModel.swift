@@ -572,15 +572,16 @@ final class CleanModel {
             let outcome: MacScanResult? = await Task.detached(priority: .userInitiated) {
                 guard let junkOut = junkScanner.run() else { return nil }
                 guard let largeOut = fileScanner.run() else { return nil }
+                let dedupedLarge = MacScanResult.deduplicatingLarge(largeOut, against: junkOut.result)
                 var combined = ScanStats()
-                combined.files = junkOut.result.stats.files + largeOut.stats.files
-                combined.directories = junkOut.result.stats.directories + largeOut.stats.directories
-                combined.unreadable = junkOut.result.stats.unreadable + largeOut.stats.unreadable
+                combined.files = junkOut.result.stats.files + dedupedLarge.stats.files
+                combined.directories = junkOut.result.stats.directories + dedupedLarge.stats.directories
+                combined.unreadable = junkOut.result.stats.unreadable + dedupedLarge.stats.unreadable
                 combined.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-                let skipped = Array(Set(junkOut.result.skippedFolders + largeOut.skippedFolders)).sorted()
+                let skipped = Array(Set(junkOut.result.skippedFolders + dedupedLarge.skippedFolders)).sorted()
                 return MacScanResult(
                     junk: junkOut.result,
-                    large: largeOut,
+                    large: dedupedLarge,
                     trashUnreadable: junkOut.trashUnreadable,
                     stats: combined,
                     skippedFolders: skipped
@@ -698,8 +699,8 @@ final class CleanModel {
         macSkippedDownloads = result.skippedFolders.contains { $0.hasSuffix("/Downloads") }
         disk = .current()
         macJunkItems = Dictionary(result.junk.items.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
-        // 「下载」里的旧安装包两边都会扫到。只归系统垃圾，否则面积图里 ID 重复会错位，总量也会算两遍。
-        macLargeItems = result.large.items.filter { macJunkItems[$0.path] == nil }
+        // Keep installers discovered by both scans in System Junk only (prevents duplicate map IDs and double totals).
+        macLargeItems = MacScanResult.deduplicatingLarge(result.large, against: result.junk).items
         macLargeByPath = Dictionary(macLargeItems.map { ($0.path, $0) }, uniquingKeysWith: { $1 })
         let validKeys = Set(macJunkItems.keys).union(macLargeByPath.keys)
         macIncluded.formIntersection(validKeys)
@@ -728,8 +729,24 @@ final class CleanModel {
 
     func clearCustomFolderError() { customError = nil }
 
+    func canDrillCustomFolder(_ path: String) -> Bool {
+        !(customResult?.childrenByDirectory[path]?.isEmpty ?? true)
+    }
+
+    var canNavigateCustomParent: Bool {
+        customBreadcrumbs.count > 1 || (customRoots.count > 1 && customCurrentPath != nil)
+    }
+
+    func navigateCustomParent() {
+        if customBreadcrumbs.count > 1 {
+            navigateCustomBreadcrumb(customBreadcrumbs[customBreadcrumbs.count - 2].path)
+        } else if customRoots.count > 1 && customCurrentPath != nil {
+            navigateCustomBreadcrumb(nil)
+        }
+    }
+
     func enterCustomFolder(_ path: String) {
-        guard customResult?.childrenByDirectory[path] != nil else { return }
+        guard canDrillCustomFolder(path) else { return }
         customCurrentPath = path
         focused = nil
         rebuildCustom()
@@ -860,7 +877,11 @@ final class CleanModel {
     func open(_ tile: MapTile) {
         if page == .customFolder {
             if let item = tile.item {
-                focused = item.path
+                if canDrillCustomFolder(item.path) {
+                    enterCustomFolder(item.path)
+                } else {
+                    focused = item.path
+                }
             }
             return
         }
@@ -1135,7 +1156,14 @@ final class CleanModel {
         summaries = Dictionary(grouping: shown, by: { $0.verdict! }).mapValues { Summary(count: $0.count, freed: reclaimableDev($0)) }
         let text = query.trimmingCharacters(in: .whitespaces)
         let activeVerdict = section
-        let filtered = shown.filter { $0.verdict == activeVerdict && (text.isEmpty || $0.path.localizedCaseInsensitiveContains(text)) }
+        let filtered = shown.filter {
+            $0.verdict == activeVerdict && (
+                text.isEmpty
+                    || $0.path.localizedCaseInsensitiveContains(text)
+                    || $0.label.localizedCaseInsensitiveContains(text)
+                    || Wording.title($0).localizedCaseInsensitiveContains(text)
+            )
+        }
         let next = Dictionary(grouping: filtered, by: \.kind).map { kind, list in
             let sorted = list.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
             let small = sorted.firstIndex { $0.freed < Self.smallSize } ?? sorted.count
@@ -1204,6 +1232,14 @@ final class CleanModel {
         }
 
         filteredLargeFiles = filtered
+        let visiblePaths = Set(filtered.map(\.path))
+        // Drop hidden large-file selections immediately so filtered-out items are never silently cleaned from Overview.
+        for path in macLargeByPath.keys where !visiblePaths.contains(path) {
+            macIncluded.remove(path)
+        }
+        if page == .largeFiles, let focused, !visiblePaths.contains(focused) {
+            self.focused = nil
+        }
         macFilteredLargeSummary = Summary(count: filtered.count, freed: filtered.reduce(0) { $0 + $1.size })
         updateSelected()
     }

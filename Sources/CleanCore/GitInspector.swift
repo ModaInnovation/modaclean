@@ -17,10 +17,22 @@ struct GitInspector {
         "/usr/local/bin/git",
     ].first(where: FileManager.default.isExecutableFile).map(GitInspector.init)
 
+    static let baseConfigArguments = [
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+        "core.quotePath=false",
+        "log.showSignature=false",
+        "gc.auto=0",
+    ]
+
+    static func commandArguments(path: String, arguments: [String]) -> [String] {
+        ["-C", path] + baseConfigArguments.flatMap { ["-c", $0] } + arguments
+    }
+
     func run(_ path: String, _ arguments: [String], input: Data? = nil, timeout: TimeInterval = 30) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["-C", path] + ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.quotePath=false", "log.showSignature=false"].flatMap { ["-c", $0] } + arguments
+        process.arguments = Self.commandArguments(path: path, arguments: arguments)
         var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("GIT_") }
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment["GIT_NO_LAZY_FETCH"] = "1"
@@ -240,15 +252,65 @@ struct GitInspector {
     /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。
     /// 用户自己在全局配置里装的（例如 Git LFS）不算。
     func definesPrograms(_ path: String) -> Bool {
-        // 名称里可以有制表符等特殊字符，只能按 NUL 切分：范围、名称交替出现。
-        guard let output = run(path, ["config", "--show-scope", "--name-only", "--list", "-z"]) else { return true }
+        // 名称里可以有制表符等特殊字符，只能按 NUL 切分：范围、来源、名称交替出现。
+        guard let output = run(path, ["config", "--show-scope", "--show-origin", "--name-only", "--list", "-z"]) else { return true }
+        return Self.definesPrograms(inConfigOutput: output, trustedUnknownOrigins: Self.trustedUnknownOrigins(for: executable))
+    }
+
+    static func definesPrograms(inConfigOutput output: Data, trustedUnknownOrigins: Set<String>) -> Bool {
+        guard !output.isEmpty else { return false }
+        guard output.last == 0 else { return true }
         let fields = output.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
-        guard fields.count.isMultiple(of: 2) else { return true }
-        return stride(from: 0, to: fields.count, by: 2).contains { index in
-            // 只信任用户自己和系统的配置，其余范围一律当作仓库自带。
-            !["global", "system", "command"].contains(fields[index])
-                && ["filter.", "hook.", "lfs.extension.", "lfs.customtransfer."].contains(where: fields[index + 1].hasPrefix)
+        guard fields.count.isMultiple(of: 3) else { return true }
+        return stride(from: 0, to: fields.count, by: 3).contains { index in
+            let scope = fields[index]
+            let origin = fields[index + 1]
+            let name = fields[index + 2]
+            guard ["filter.", "hook.", "lfs.extension.", "lfs.customtransfer."].contains(where: name.hasPrefix) else {
+                return false
+            }
+            if ["global", "system", "command"].contains(scope) { return false }
+            if scope == "unknown" {
+                return !isTrustedUnknownOrigin(origin, trustedUnknownOrigins: trustedUnknownOrigins)
+            }
+            // 其余范围一律当作仓库自带。
+            return true
         }
+    }
+
+    private static func isRootOwnedUnwritableFile(_ path: String) -> Bool {
+        guard let id = Identity(path), !id.isSymlink, id.isRegularFile, id.owner == 0 else { return false }
+        return (id.mode & mode_t(S_IWGRP | S_IWOTH)) == 0
+    }
+
+    private static func trustedUnknownOrigins(for executable: String) -> Set<String> {
+        var candidates = [
+            "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+            "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
+        ]
+        if let selected = try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link") {
+            candidates.append(selected + "/usr/share/git-core/gitconfig")
+        }
+        let execPrefix = ((executable as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+        candidates.append(execPrefix + "/share/git-core/gitconfig")
+        return Set(candidates.compactMap { raw in
+            let canonical = Scanner.canonical(raw)
+            return isRootOwnedUnwritableFile(canonical) ? canonical : nil
+        })
+    }
+
+    private static func isTrustedUnknownOrigin(_ origin: String, trustedUnknownOrigins: Set<String>) -> Bool {
+        guard origin.hasPrefix("file:") else { return false }
+        let rawPath = String(origin.dropFirst(5))
+        guard rawPath.hasPrefix("/") else { return false }
+        let filePath = Scanner.canonical(rawPath)
+        if trustedUnknownOrigins.contains(filePath) { return true }
+        let prefix = "/Applications/"
+        let suffix = "/Contents/Developer/usr/share/git-core/gitconfig"
+        guard filePath.hasPrefix(prefix), filePath.hasSuffix(suffix) else { return false }
+        let bundle = filePath.dropFirst(prefix.count).dropLast(suffix.count)
+        guard !bundle.isEmpty, !bundle.contains("/"), bundle.hasSuffix(".app") else { return false }
+        return isRootOwnedUnwritableFile(filePath)
     }
 
     func inspect(_ path: String, _ style: Repository.Style) -> Repository {

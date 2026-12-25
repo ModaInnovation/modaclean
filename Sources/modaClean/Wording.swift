@@ -133,7 +133,7 @@ enum Wording {
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
-        case .temporary, .worktree, .cache, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem:
+        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem:
             return label
         case .browserClone:
             return label.split(separator: ".").last.map(String.init) ?? label
@@ -151,6 +151,17 @@ enum Wording {
             return "\(item.label) · \(path((item.path as NSString).deletingLastPathComponent))"
         case .cache, .browserClone, .appCache, .browserCache:
             return item.reasons.first.map(reason) ?? ""
+        case .xcodeData:
+            return item.reasons.first.map(reason) ?? path(item.path)
+        case .aiModel:
+            let detail = item.reasons.first.map(reason) ?? path(item.path)
+            if item.path.contains("/.cache/huggingface/hub/") {
+                return "Hugging Face · \(detail)"
+            }
+            if item.path.contains("/.lmstudio/models/") || item.path.contains("/.cache/lm-studio/models/") {
+                return "LM Studio · \(detail)"
+            }
+            return detail
         case .appLog:
             let parent = path((item.path as NSString).deletingLastPathComponent)
             if let why = item.reasons.first, case .appRunning = why { return reason(why) }
@@ -187,6 +198,8 @@ enum Wording {
         case .worktree: tr("工作树", "Worktrees")
         case .artifact: tr("依赖和构建产物", "Dependencies and build output")
         case .cache: tr("下载缓存", "Download caches")
+        case .xcodeData: tr("Xcode 与模拟器", "Xcode & Simulator")
+        case .aiModel: tr("本地 AI 模型", "Local AI Models")
         case .browserClone: tr("浏览器副本", "Browser copies")
         case .appCache: tr("应用缓存", "App Caches")
         case .browserCache: tr("浏览器缓存", "Browser Caches")
@@ -204,6 +217,8 @@ enum Wording {
         case .worktree: "arrow.triangle.branch"
         case .artifact: "shippingbox"
         case .cache: "arrow.down.circle"
+        case .xcodeData: "hammer"
+        case .aiModel: "cube.transparent"
         case .browserClone: "globe"
         case .appCache: "internaldrive"
         case .browserCache: "globe"
@@ -278,6 +293,8 @@ enum Wording {
         case .recentlyChanged: "clock"
         case .costly: "hourglass"
         case .tracked: "doc.text"
+        case .xcodeData: "hammer"
+        case .sharedModelBlobs: "square.stack.3d.up"
         case .regenerable: "arrow.clockwise"
         case .everythingPushed: "checkmark.icloud"
         case .merged: "arrow.triangle.merge"
@@ -370,6 +387,8 @@ enum Wording {
         case .recentlyChanged: tr("24 小时内改过", "Changed in the last 24 hours")
         case .costly: tr("重新下载比较慢", "Slow to download again")
         case .tracked: tr("里面有项目文件，不只是产物", "Holds project files, not just output")
+        case .xcodeData: tr("Xcode 构建、设备支持或模拟器数据，确认不再需要后移至废纸篓", "Xcode build, device support, or simulator data — review before moving to Trash")
+        case .sharedModelBlobs: tr("Ollama 模型共享内容寻址数据块，按整个 models 目录移至废纸篓以免破坏其他模型（删除单个模型请用 ollama rm）", "Ollama models share content-addressed blobs; moved together to Trash so other models aren’t corrupted (use ‘ollama rm’ to delete one model)")
         case .unreadable(let n): tr("\(n) 个文件夹读不到", "\(n) folder\(s(n)) can’t be read")
         case .regenerable: tr("需要时重新安装或构建即可恢复", "Comes back when you install or build again")
         case .everythingPushed: tr("内容都已推送到远端", "Everything is pushed to its remote")

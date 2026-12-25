@@ -246,7 +246,7 @@ public final class Cleaner: @unchecked Sendable {
         case .browserClone:
             return Activity.recent(runningAppsOverride: options.runningAppsOverride).runningBrowser(item.path).map(SkipReason.usedBy)
                 ?? checkDevRescan(item)
-        case .cache:
+        case .cache, .xcodeData, .aiModel:
             return Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path).map(SkipReason.usedBy)
                 ?? checkDevRescan(item)
         case .artifact:
@@ -456,8 +456,14 @@ public final class Cleaner: @unchecked Sendable {
         let inRoots = sameDeviceAsHome && (roots.contains { path.hasPrefix($0 + "/") } || temporary.map { path.hasPrefix($0 + "/") } == true)
 
         switch item.kind {
-        case .cache:
-            return sameDeviceAsHome && identity.isDirectory && Places.caches(home: home).contains { $0.path == path }
+        case .cache, .xcodeData, .aiModel:
+            return sameDeviceAsHome && Places.isAllowedDevEntry(
+                path: path,
+                kind: item.kind,
+                isDirectory: identity.isDirectory,
+                isRegularFile: identity.isRegularFile,
+                home: home
+            )
         case .browserClone:
             return sameDeviceAsHome && identity.isDirectory && name.hasSuffix(".code_sign_clone") && temporary.map { ($0 as NSString).deletingLastPathComponent + "/X" } == folder
         case .artifact:
@@ -837,12 +843,7 @@ extension Item {
     public var isDisposable: Bool {
         switch kind {
         case .artifact, .cache, .browserClone:
-            !reasons.contains { reason in
-                switch reason {
-                case .tracked, .unreadable, .ignoredFiles: true
-                default: false
-                }
-            }
+            !reasons.isEmpty && !reasons.contains { $0.verdict != .safe }
         case .browserCache:
             !reasons.contains { reason in
                 if case .unreadable = reason { return true }
@@ -852,7 +853,7 @@ extension Item {
             false
         case .temporary:
             reasons == [.leftover]
-        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem:
+        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem, .xcodeData, .aiModel:
             false
         }
     }
