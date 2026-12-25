@@ -163,9 +163,28 @@ public final class Scanner: @unchecked Sendable {
     }
 
     static func canonical(_ path: String) -> String {
-        guard let resolved = realpath(path, nil) else { return path }
-        defer { free(resolved) }
-        return String(cString: resolved)
+        guard !path.isEmpty else { return "" }
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        var current = standardized
+        var suffix: [String] = []
+        while current.count > 1 {
+            if let resolved = realpath(current, nil) {
+                defer { free(resolved) }
+                let base = String(cString: resolved)
+                guard !suffix.isEmpty else { return base }
+                let tail = suffix.reversed().joined(separator: "/")
+                return base == "/" ? "/" + tail : base + "/" + tail
+            }
+            suffix.append((current as NSString).lastPathComponent)
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current { break }
+            current = parent
+        }
+        return standardized
     }
 
     private func snapshot() -> ScanStats {
@@ -188,7 +207,7 @@ public final class Scanner: @unchecked Sendable {
             guard lstat(cache.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             let node = makeNode(cache.path, .cache, cache.label)
             // Go 把模糊测试攒下的输入也放在编译缓存里，那部分不能重新生成。
-            node.costly = cache.costly || access(cache.path + "/fuzz", F_OK) == 0
+            node.costly = cache.costly || access(cache.path + "/fuzz", F_OK) == 0 || Identity(cache.path + "/fuzz") != nil
             node.pending = 1
             jobs.append(Job(path: cache.path, node: node, mode: .opaque))
         }
@@ -197,10 +216,17 @@ public final class Scanner: @unchecked Sendable {
     }
 
     private func seed(_ targets: [Item]) {
+        let home = Self.canonical(options.home)
         stack = targets.map { target in
             let node = makeNode(target.path, target.kind, target.label, repository: target.kind == .artifact ? Self.enclosingRepository(target.path) : nil)
             node.leftover = target.reasons.contains(.leftover)
-            node.costly = target.reasons.contains(.costly)
+            if target.kind == .cache {
+                let canonicalPath = Self.canonical(target.path)
+                let placeCostly = Places.caches(home: home).first { Self.canonical($0.path) == canonicalPath }?.costly ?? false
+                node.costly = placeCostly || access(canonicalPath + "/fuzz", F_OK) == 0 || Identity(canonicalPath + "/fuzz") != nil
+            } else {
+                node.costly = target.reasons.contains(.costly)
+            }
             node.pending = 1
             return Job(path: target.path, node: node, mode: target.kind == .artifact ? .artifact : target.kind == .cache ? .opaque : target.kind == .browserClone ? .browserClone : .normal)
         }
@@ -443,14 +469,21 @@ public final class Scanner: @unchecked Sendable {
     static func gitFolder(of path: String) -> String? {
         guard let text = try? String(contentsOfFile: path + "/.git", encoding: .utf8), text.hasPrefix("gitdir:") else { return nil }
         let target = text.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)
-        return target.hasPrefix("/") ? target : ((path + "/" + target) as NSString).standardizingPath
+        return Self.canonical(target.hasPrefix("/") ? target : path + "/" + target)
+    }
+
+    static func alternates(in gitDir: String) -> [String] {
+        guard let text = try? String(contentsOfFile: gitDir + "/objects/info/alternates", encoding: .utf8) else { return [] }
+        return text.split(whereSeparator: \.isNewline).compactMap { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { return nil }
+            return Self.canonical(line.hasPrefix("/") ? line : gitDir + "/objects/" + line)
+        }
     }
 
     private func noteLoans(_ folder: String, owner: String) {
-        guard let text = try? String(contentsOfFile: folder + "/objects/info/alternates", encoding: .utf8) else { return }
-        let lenders = text.split(separator: "\n").filter { !$0.hasPrefix("#") }.map { line in
-            Self.canonical(line.hasPrefix("/") ? String(line) : folder + "/objects/" + line)
-        }
+        let lenders = Self.alternates(in: folder)
+        guard !lenders.isEmpty else { return }
         condition.withLock { loans += lenders.map { ($0, owner) } }
     }
 

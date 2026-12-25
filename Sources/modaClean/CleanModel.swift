@@ -778,7 +778,7 @@ final class CleanModel {
             return canSelect(item) && customIncluded.contains(item.path)
         }
         if item.kind == .largeFile || item.kind == .trashItem {
-            return includedSet(for: item).contains(item.path)
+            return canSelect(item) && includedSet(for: item).contains(item.path)
         }
         switch item.verdict {
         case .safe:
@@ -802,8 +802,8 @@ final class CleanModel {
 
     func set(_ list: [Item], _ on: Bool) {
         for item in list {
+            guard canSelect(item) else { continue }
             if page == .customFolder || item.kind == .folderItem {
-                guard canSelect(item) else { continue }
                 if on { customIncluded.insert(item.path) } else { customIncluded.remove(item.path) }
             } else if item.kind == .largeFile || item.kind == .trashItem || item.verdict == .review {
                 if on {

@@ -84,4 +84,86 @@ final class LargeFileTests: Fixture {
         try cleaner().restore(record)
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshMovie.path))
     }
+
+    func testGitProtectedRegularFilesInLargeFileScannerAndCleaner() throws {
+        try clone("home/repo")
+        try writeSized("home/repo/pushed.bin", bytes: 150_000)
+        try writeSized("home/repo/dirty.bin", bytes: 150_000)
+        try commit("home/repo", "add large files")
+        try git(url("home/repo"), "push", "-q", "origin", "main")
+        // Modify tracked file with same size and add untracked files (root + nested).
+        try Data(repeating: 0x55, count: 150_000).write(to: url("home/repo/dirty.bin"))
+        try writeSized("home/repo/untracked.bin", bytes: 150_000)
+        try writeSized("home/repo/newdir/nested.bin", bytes: 150_000)
+
+        try clone("home/unpushed")
+        try writeSized("home/unpushed/unpushed.bin", bytes: 150_000)
+        try commit("home/unpushed", "unpushed large file")
+
+        try FileManager.default.createDirectory(at: url("home/local"), withIntermediateDirectories: true)
+        try git(url("home/local"), "init", "-q", "-b", "main")
+        try writeSized("home/local/local.bin", bytes: 150_000)
+        try commit("home/local", "local only")
+
+        var opts = options
+        opts.largeMinBytes = 100_000
+        let result = try XCTUnwrap(LargeFileScanner(options: opts, support: support).run())
+        func find(_ label: String) throws -> Item {
+            try XCTUnwrap(result.items.first { $0.label == label }, label)
+        }
+
+        XCTAssertEqual(try find("pushed.bin").verdict, .review)
+        for name in ["dirty.bin", "untracked.bin", "nested.bin", "unpushed.bin", "local.bin"] {
+            XCTAssertEqual(try find(name).verdict, .keep, name)
+        }
+
+        var forged = try find("untracked.bin")
+        forged.verdict = .review
+        forged.reasons = [.largeFile]
+        XCTAssertEqual(cleaner().clean([forged]), [.skipped(.changed)])
+
+        // Dirtying a previously clean pushed large file blocks cleanup.
+        let pushed = try find("pushed.bin")
+        try Data(repeating: 0x66, count: 150_000).write(to: url("home/repo/pushed.bin"))
+        XCTAssertEqual(cleaner().clean([pushed]), [.skipped(.changed)])
+
+        // Adding an unpushed commit in the enclosing repo blocks cleanup of a tracked large file.
+        try git(url("home/repo"), "checkout", "--", "pushed.bin")
+        let freshResult = try XCTUnwrap(LargeFileScanner(options: opts, support: support).run())
+        let freshPushed = try XCTUnwrap(freshResult.items.first { $0.label == "pushed.bin" })
+        XCTAssertEqual(freshPushed.verdict, .review)
+        try write("home/repo/other.txt", "unpushed")
+        try commit("home/repo", "ahead of origin")
+        XCTAssertEqual(cleaner().clean([freshPushed]), [.skipped(.changed)])
+    }
+
+    func testEnclosingSnapshotCachesRepoStateAndRejectsWrongToplevel() throws {
+        try clone("home/repo")
+        try writeSized("home/repo/pushed.bin", bytes: 120_000)
+        try writeSized("home/repo/dirty.bin", bytes: 120_000)
+        try commit("home/repo", "add files")
+        try git(url("home/repo"), "push", "-q", "origin", "main")
+        try Data(repeating: 0x33, count: 120_000).write(to: url("home/repo/dirty.bin"))
+        try writeSized("home/repo/untracked.bin", bytes: 120_000)
+        try writeSized("home/repo/newdir/nested.bin", bytes: 120_000)
+
+        let gitInspector = try XCTUnwrap(GitInspector.shared)
+        let repoPath = Scanner.canonical(url("home/repo").path)
+        let snap = gitInspector.enclosingSnapshot(of: repoPath)
+        XCTAssertFalse(snap.failed)
+
+        let pushed = snap.subtreeStatus(for: repoPath + "/pushed.bin", in: repoPath)
+        XCTAssertTrue(pushed.tracked && pushed.modified == 0 && pushed.untracked == 0 && !pushed.failed)
+        let dirty = snap.subtreeStatus(for: repoPath + "/dirty.bin", in: repoPath)
+        XCTAssertTrue(dirty.tracked && dirty.modified == 1 && !dirty.failed)
+        let untracked = snap.subtreeStatus(for: repoPath + "/untracked.bin", in: repoPath)
+        XCTAssertTrue(!untracked.tracked && untracked.untracked == 1 && !untracked.failed)
+        let nested = snap.subtreeStatus(for: repoPath + "/newdir/nested.bin", in: repoPath)
+        XCTAssertTrue(!nested.tracked && nested.untracked == 1 && !nested.failed)
+
+        try clone("home/decoy")
+        try git(url("home/repo"), "config", "core.worktree", url("home/decoy").path)
+        XCTAssertTrue(gitInspector.enclosingSnapshot(of: repoPath).failed)
+        XCTAssertTrue(gitInspector.inspectSubtree(repoPath + "/pushed.bin", in: repoPath).failed)
+    }
 }

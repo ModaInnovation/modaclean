@@ -57,11 +57,29 @@ final class MacJunkTests: Fixture {
         // Exact unique paths.
         XCTAssertEqual(Set(result.items.map(\.path)).count, result.items.count)
 
+        XCTAssertFalse(appCache.isDisposable)
         let outcomes = cleaner().clean([appCache])
         guard case .done(let record)? = outcomes.first else { return XCTFail("\(outcomes)") }
         XCTAssertEqual(record.source, .macJunk)
-        XCTAssertEqual(record.method, .erased)
+        XCTAssertEqual(record.method, .trashed)
         XCTAssertFalse(FileManager.default.fileExists(atPath: appCache.path))
+        try cleaner().restore(record)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: appCache.path))
+
+        let chrome = try XCTUnwrap(browsers.first { $0.label == "Google Chrome" })
+        XCTAssertTrue(chrome.isDisposable)
+        var idleOpts = options
+        idleOpts.runningAppsOverride = []
+        let bin = bin
+        let chromeOutcomes = Cleaner(options: idleOpts, support: support, trash: { url in
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let target = bin.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: target)
+            return target
+        }).clean([chrome])
+        guard case .done(let chromeRecord)? = chromeOutcomes.first else { return XCTFail("browser cache clean failed: \(chromeOutcomes)") }
+        XCTAssertEqual(chromeRecord.method, .erased)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: chrome.path))
     }
 
     func testHardSafetyDenylistNeverScansOrAllowsForgedCleanup() throws {
@@ -333,5 +351,105 @@ final class MacJunkTests: Fixture {
             XCTAssertEqual((error as? CleanFailure)?.message, "changed")
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: dmg.path))
+    }
+
+    func testPlacesCachesCostlyAndGoBuildFuzzDowngradedToReview() throws {
+        let payload = Data(repeating: 0xAA, count: 16_000)
+        try writeDated("home/Library/Caches/ms-playwright/chromium/bin", payload)
+        try writeDated("home/Library/Caches/go-build/00/obj", payload)
+        try writeDated("home/Library/Caches/go-build/fuzz/corpus", payload)
+
+        let (result, _) = try scanJunk()
+        let playwright = try XCTUnwrap(result.items.first { $0.label == "ms-playwright" })
+        let goFuzz = try XCTUnwrap(result.items.first { $0.label == "go-build" })
+        XCTAssertEqual(playwright.verdict, .review)
+        XCTAssertTrue(playwright.reasons.contains(.costly))
+        XCTAssertFalse(playwright.isDisposable)
+        XCTAssertEqual(goFuzz.verdict, .review)
+        XCTAssertTrue(goFuzz.reasons.contains(.costly))
+        XCTAssertFalse(goFuzz.isDisposable)
+
+        guard case .done(let pwRecord)? = cleaner().clean([playwright]).first else { return XCTFail("expected costly cache to trash") }
+        XCTAssertEqual(pwRecord.method, .trashed)
+
+        // go-build without fuzz starts safe; adding fuzz before clean must block cleanup as changed.
+        try FileManager.default.removeItem(at: url("home/Library/Caches/go-build/fuzz"))
+        let (safeResult, _) = try scanJunk()
+        let goSafe = try XCTUnwrap(safeResult.items.first { $0.label == "go-build" })
+        XCTAssertEqual(goSafe.verdict, .safe)
+        try writeDated("home/Library/Caches/go-build/fuzz/x", payload)
+        XCTAssertEqual(cleaner().clean([goSafe]), [.skipped(.changed)])
+    }
+
+    func testExpandedDeniedThirdPartyCachesAndTrashRoutingForLogs() throws {
+        let payload = Data(repeating: 0xBC, count: 16_000)
+        let denied = [
+            "JetBrains",
+            "com.jetbrains.intellij",
+            "Google/DriveFS",
+            "Homebrew",
+            "pnpm",
+            "pip",
+            "uv",
+            "Dropbox",
+            "OneDrive",
+        ]
+        for name in denied {
+            XCTAssertTrue(SafetyPolicy.isDeniedCacheName(name), name)
+            try writeDated("home/Library/Caches/\(name)/data", payload)
+        }
+        XCTAssertFalse(SafetyPolicy.isDeniedCacheName("Google/Chrome"))
+        try writeDated("home/Library/Caches/Google/Chrome/data", payload)
+        XCTAssertTrue(SafetyPolicy.isDeniedPath(url("home/Library/Caches/Google/DriveFS").path, home: home.path, support: support.path))
+        XCTAssertTrue(SafetyPolicy.isDeniedPath(url("home/Library/Caches/JetBrains").path, home: home.path, support: support.path))
+
+        try writeDated("home/Library/Logs/old-app.log", payload, daysAgo: 2)
+        let (result, _) = try scanJunk()
+        for name in denied {
+            XCTAssertFalse(result.items.contains { $0.path.hasSuffix("/" + name) }, "denied cache leaked: \(name)")
+        }
+        XCTAssertTrue(result.items.contains { $0.kind == .browserCache && $0.label == "Google Chrome" })
+
+        let c = cleaner()
+        for name in ["Google/DriveFS", "JetBrains"] {
+            let full = url("home/Library/Caches/\(name)").path
+            var forged = Item(id: 0, path: full, kind: .appCache, label: name)
+            forged.verdict = .safe
+            forged.reasons = [.appCache]
+            forged.inode = Identity(full)?.inode ?? 0
+            XCTAssertEqual(c.clean([forged]), [.skipped(.notAllowed)], name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: full))
+        }
+
+        let log = try XCTUnwrap(result.items.first { $0.kind == .appLog && $0.label == "old-app.log" })
+        XCTAssertFalse(log.isDisposable)
+        guard case .done(let logRecord)? = c.clean([log]).first else { return XCTFail("log clean failed") }
+        XCTAssertEqual(logRecord.method, .trashed)
+        try c.restore(logRecord)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: log.path))
+    }
+
+    func testPkgDirectoryInstallerFreshnessUsesNestedNewest() throws {
+        let payload = Data(repeating: 0x3A, count: 16_000)
+        try writeDated("home/Downloads/OldApp.pkg/Contents/payload", payload, daysAgo: 14)
+        try writeDated("home/Downloads/EditedApp.pkg/Contents/payload", payload, daysAgo: 14)
+        let oldDate = Date(timeIntervalSinceNow: -14 * 86400)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url("home/Downloads/OldApp.pkg").path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url("home/Downloads/EditedApp.pkg").path)
+
+        let (result, _) = try scanJunk(protected: true)
+        let oldPkg = try XCTUnwrap(result.items.first { $0.label == "OldApp.pkg" })
+        let editedPkg = try XCTUnwrap(result.items.first { $0.label == "EditedApp.pkg" })
+        XCTAssertEqual(oldPkg.verdict, .safe)
+        XCTAssertEqual(editedPkg.verdict, .safe)
+
+        // Overwrite nested payload with same size while keeping top-level .pkg mtime unchanged.
+        try Data(repeating: 0x3B, count: 16_000).write(to: url("home/Downloads/EditedApp.pkg/Contents/payload"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url("home/Downloads/EditedApp.pkg").path)
+        XCTAssertEqual(cleaner().clean([editedPkg]), [.skipped(.changed)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: editedPkg.path))
+
+        guard case .done(let record)? = cleaner().clean([oldPkg]).first else { return XCTFail("untouched pkg should clean") }
+        XCTAssertEqual(record.method, .trashed)
     }
 }

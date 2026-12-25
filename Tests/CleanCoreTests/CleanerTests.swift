@@ -688,4 +688,239 @@ final class CleanerTests: Fixture {
         XCTAssertEqual(records.count, 1)
         XCTAssertEqual(try String(contentsOf: url("support/history.json.unreadable"), encoding: .utf8), "坏掉的记录")
     }
+
+    func testDiscardRejectsAncestorSymlinkSwapAndRollsBackOnTrashFailure() throws {
+        try write("home/victim/keep.txt", "safe")
+        try write("home/sub/target.bin", "payload")
+        let targetURL = url("home/sub/target.bin")
+        let targetID = try XCTUnwrap(Identity(targetURL.path))
+        let targetItem = Item(
+            id: 0,
+            path: targetURL.path,
+            kind: .largeFile,
+            label: "target.bin",
+            freed: 7,
+            size: 7,
+            files: 1,
+            inode: targetID.inode,
+            device: Int32(targetID.device),
+            verdict: .review,
+            reasons: [.largeFile]
+        )
+
+        // Swap ancestor directory to a symlink pointing at home/victim while preserving inode via hard link.
+        try FileManager.default.linkItem(at: targetURL, to: url("home/victim/target.bin"))
+        try FileManager.default.removeItem(at: url("home/sub"))
+        try FileManager.default.createSymbolicLink(at: url("home/sub"), withDestinationURL: url("home/victim"))
+        XCTAssertThrowsError(try cleaner().discard(targetItem, source: .largeFiles))
+        XCTAssertTrue(exists("home/victim/keep.txt"))
+        XCTAssertTrue(exists("home/victim/target.bin"))
+
+        // Trash failure must roll back the staged item to its original path with no leftover staging folder.
+        try write("home/Downloads/rollback.dmg", "installer")
+        let dmgURL = url("home/Downloads/rollback.dmg")
+        let dmgID = try XCTUnwrap(Identity(dmgURL.path))
+        let dmgItem = Item(
+            id: 1,
+            path: dmgURL.path,
+            kind: .oldInstaller,
+            label: "rollback.dmg",
+            freed: 9,
+            size: 9,
+            files: 1,
+            inode: dmgID.inode,
+            device: Int32(dmgID.device),
+            verdict: .safe,
+            reasons: [.oldInstaller(10)]
+        )
+        let failingCleaner = cleaner { _ in throw CleanFailure(message: "noTrash") }
+        XCTAssertThrowsError(try failingCleaner.discard(dmgItem, source: .macJunk)) { error in
+            XCTAssertEqual((error as? CleanFailure)?.message, "noTrash")
+        }
+        XCTAssertEqual(Identity(dmgURL.path)?.inode, dmgID.inode)
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Removing").path)) ?? [], [])
+
+        // Direct Trash call must receive the exact original URL (preserving Finder Put Back).
+        nonisolated(unsafe) var trashedURL: URL?
+        let capturingBin = bin
+        let capturingCleaner = cleaner { url in
+            trashedURL = url
+            try FileManager.default.createDirectory(at: capturingBin, withIntermediateDirectories: true)
+            let dest = capturingBin.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: dest)
+            return dest
+        }
+        _ = try capturingCleaner.discard(dmgItem, source: .macJunk)
+        XCTAssertEqual(trashedURL?.path, dmgURL.path)
+        XCTAssertEqual(trashedURL?.deletingLastPathComponent().path, dmgURL.deletingLastPathComponent().path)
+    }
+
+    func testRestoreRejectsAncestorSymlinkSwap() throws {
+        try write("home/victim/keep.txt", "safe")
+        try write("home/Downloads/old.dmg", "installer")
+        let oldDate = Date(timeIntervalSinceNow: -14 * 86400)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: url("home/Downloads/old.dmg").path)
+        let (result, _) = try XCTUnwrap(MacJunkScanner(options: { var o = options; o.includeProtected = true; return o }(), support: support).run())
+        let dmg = try XCTUnwrap(result.items.first { $0.label == "old.dmg" })
+        guard case .done(let record)? = cleaner().clean([dmg]).first else { return XCTFail() }
+
+        try FileManager.default.removeItem(at: url("home/Downloads"))
+        try FileManager.default.createSymbolicLink(at: url("home/Downloads"), withDestinationURL: url("home/victim"))
+        XCTAssertThrowsError(try cleaner().restore(record)) { error in
+            XCTAssertEqual(error as? Cleaner.RestoreFailure, .denied)
+        }
+        XCTAssertTrue(exists("home/victim/keep.txt"))
+        XCTAssertFalse(exists("home/victim/old.dmg"))
+
+        // Non-canonical /tmp/... trashPath still restores cleanly when destination is valid.
+        try FileManager.default.removeItem(at: url("home/Downloads"))
+        try FileManager.default.createDirectory(at: url("home/Downloads"), withIntermediateDirectories: true)
+        var nonCanonical = record
+        if let tp = record.trashPath, tp.hasPrefix("/private/tmp/") {
+            nonCanonical.trashPath = String(tp.dropFirst("/private".count))
+        }
+        try cleaner().restore(nonCanonical)
+        XCTAssertTrue(exists("home/Downloads/old.dmg"))
+
+        // Emptied-trash archive restore must reject symlinked ancestors before createDirectory/unpack.
+        try clone("tmp/archived/repo")
+        try write("tmp/archived/repo/data.txt", "precious")
+        guard case .done(let rescued) = cleaner().rescue(try item("tmp/archived")) else { return XCTFail() }
+        try FileManager.default.removeItem(at: bin)
+        try FileManager.default.createSymbolicLink(at: url("tmp/archived-link"), withDestinationURL: url("home/victim"))
+        var symlinkedRestore = rescued
+        symlinkedRestore.path = url("tmp/archived-link/sub/repo").path
+        XCTAssertThrowsError(try cleaner().restore(symlinkedRestore)) { error in
+            XCTAssertEqual(error as? Cleaner.RestoreFailure, .denied)
+        }
+        XCTAssertFalse(exists("home/victim/sub"))
+    }
+
+    func testStreamingManifestAndRescueCancellationTerminatesArchiver() throws {
+        let baseData = Data(repeating: 0x41, count: 1_200_000)
+        var flippedData = baseData
+        flippedData[1_100_000] = 0x42
+        for name in ["m1", "m2", "m3"] {
+            try FileManager.default.createDirectory(at: url("stream/\(name)"), withIntermediateDirectories: true)
+        }
+        try baseData.write(to: url("stream/m1/big.bin"))
+        try baseData.write(to: url("stream/m2/big.bin"))
+        try flippedData.write(to: url("stream/m3/big.bin"))
+        XCTAssertEqual(try Manifest(url("stream/m1").path, skipping: []), try Manifest(url("stream/m2").path, skipping: []))
+        XCTAssertNotEqual(try Manifest(url("stream/m1").path, skipping: []), try Manifest(url("stream/m3").path, skipping: []))
+        XCTAssertThrowsError(try Manifest(url("stream/m1").path, skipping: [], isCancelled: { true })) { error in
+            XCTAssertEqual((error as? CleanFailure)?.message, "cancelled")
+        }
+        // FIFO entries must never hang Manifest.init.
+        XCTAssertEqual(mkfifo(url("stream/m1/pipe").path, 0o600), 0)
+        _ = try Manifest(url("stream/m1").path, skipping: [])
+
+        // Create a real backup first so we can verify restore() still works after stop().
+        try clone("tmp/other/repo")
+        try write("tmp/other/repo/saved.txt", "saved")
+        guard case .done(let backupRecord) = cleaner().rescue(try item("tmp/other")) else { return XCTFail() }
+        try FileManager.default.removeItem(at: url("bin"))
+
+        let job = try messy()
+        try write("slow-aa.sh", "#!/bin/sh\nexec /bin/sleep 30\n")
+        chmod(url("slow-aa.sh").path, 0o755)
+        let cancelling = cleaner()
+        cancelling.archiver = url("slow-aa.sh").path
+        let savedBefore = ((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Rescued").path)) ?? []).count
+
+        let finished = DispatchSemaphore(value: 0)
+        let packing = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var outcome: CleanOutcome?
+        let started = Date()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outcome = cancelling.rescue(job) { stage in
+                if stage == .packing { packing.signal() }
+            }
+            finished.signal()
+        }
+        XCTAssertEqual(packing.wait(timeout: .now() + 5), .success)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+            cancelling.stop()
+        }
+        XCTAssertEqual(finished.wait(timeout: .now() + 5), .success)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
+        XCTAssertEqual(outcome, .failed("cancelled"))
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Working").path)) ?? [], [])
+        XCTAssertEqual(((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Rescued").path)) ?? []).count, savedBefore)
+        XCTAssertTrue(exists("tmp/job/repo/.env"))
+
+        // restore() must keep working even after stop() was called on the cleaner instance.
+        cancelling.archiver = "/usr/bin/aa"
+        XCTAssertTrue(try cancelling.restore(backupRecord))
+        XCTAssertTrue(exists("tmp/other/repo/saved.txt"))
+
+        // Concurrent stop() racing with rescue() must finish cleanly without crashing or leaving junk.
+        for _ in 0..<3 {
+            let racer = cleaner()
+            racer.archiver = url("slow-aa.sh").path
+            let group = DispatchGroup()
+            nonisolated(unsafe) var raceOutcome: CleanOutcome?
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                raceOutcome = racer.rescue(job)
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global().async {
+                Thread.sleep(forTimeInterval: 0.02)
+                racer.stop()
+                group.leave()
+            }
+            XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(raceOutcome, .failed("cancelled"))
+        }
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: support.appendingPathComponent("Working").path)) ?? [], [])
+    }
+
+    func testSymlinkedSupportDirectoryWorksForEraseRescueAndRestore() throws {
+        try FileManager.default.createDirectory(at: url("real-support"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url("sym-support"), withDestinationURL: url("real-support"))
+        let symBin = bin
+        let symCleaner = Cleaner(options: options, support: url("sym-support")) { itemURL in
+            try FileManager.default.createDirectory(at: symBin, withIntermediateDirectories: true)
+            let target = symBin.appendingPathComponent(itemURL.lastPathComponent)
+            try FileManager.default.moveItem(at: itemURL, to: target)
+            return target
+        }
+
+        let modules = try project()
+        guard case .done(let erased)? = symCleaner.clean([modules]).first else { return XCTFail("erase failed") }
+        XCTAssertEqual(erased.method, .erased)
+        XCTAssertFalse(exists("home/app/node_modules"))
+
+        let job = try messy()
+        guard case .done(let rescued) = symCleaner.rescue(job) else { return XCTFail("rescue failed") }
+        try FileManager.default.removeItem(at: symBin)
+        XCTAssertTrue(try symCleaner.restore(rescued))
+        XCTAssertTrue(exists("tmp/job/repo/.env"))
+    }
+
+    func testDevCacheGoBuildFuzzAddedAfterScanIsSkipped() throws {
+        try write("home/Library/Caches/go-build/00/obj", "compiled")
+        let goBuild = try item("home/Library/Caches/go-build")
+        XCTAssertEqual(goBuild.kind, .cache)
+        XCTAssertEqual(goBuild.verdict, .safe)
+
+        try write("home/Library/Caches/go-build/fuzz/corpus", "seed")
+        XCTAssertEqual(cleaner().clean([goBuild]), [.skipped(.changed)])
+        XCTAssertTrue(exists("home/Library/Caches/go-build/fuzz/corpus"))
+    }
+
+    func testCanonicalPrivatePathsInGitFolderAndWorktrees() throws {
+        try clone("home/project")
+        try git(url("home/project"), "config", "worktree.useRelativePaths", "true")
+        try worktree("home/trees/side", "-b", "side")
+        let gitFolder = try XCTUnwrap(Scanner.gitFolder(of: url("home/trees/side").path))
+        XCTAssertTrue(gitFolder.hasPrefix("/private/tmp/"), "Expected canonical /private/tmp prefix, got \(gitFolder)")
+
+        guard let record = assertDone(cleaner().clean([try item("home/trees/side")])) else { return }
+        try git(url("home/project"), "worktree", "prune", "--expire=now")
+        XCTAssertTrue(try cleaner().restore(record))
+        XCTAssertEqual(output("home/trees/side", "symbolic-ref", "HEAD"), "refs/heads/side\n")
+    }
 }

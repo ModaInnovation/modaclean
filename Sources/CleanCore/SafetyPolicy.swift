@@ -47,12 +47,36 @@ public enum SafetyPolicy {
         "familycircle",
         "com.modainnovation.modaclean",
         "modaclean",
+        "drivefs",
+        "google/drivefs",
+        "dropbox",
+        "onedrive",
+        "icloud",
+        "clouddocs",
+        "nextcloud",
+        "owncloud",
+        "jetbrains",
+        "homebrew",
+        "pnpm",
+        "pip",
+        "uv",
     ]
 
     /// Non-`com.apple.*` cache folder name prefixes inside `~/Library/Caches` that must never be touched (stored lowercase).
     public static let deniedCachePrefixes: [String] = [
         "com.modainnovation.modaclean",
+        "com.jetbrains.",
+        "com.google.drive",
+        "com.dropbox.",
+        "com.getdropbox.",
+        "com.microsoft.onedrive",
+        "com.box.desktop",
+        "com.box.sync",
+        "com.agilebits.",
+        "com.1password.",
     ]
+
+    private static let forbiddenCustomFolderPrefixes: [String] = ["/private", "/opt"]
 
     /// Bundle extensions treated as opaque packages so scanners never descend into their internals.
     public static let packageExtensions: [String] = [
@@ -106,6 +130,14 @@ public enum SafetyPolicy {
 
     public static func isDeniedCacheName(_ name: String) -> Bool {
         let lower = name.lowercased()
+        if isDeniedCacheToken(lower) { return true }
+        if lower.contains("/") {
+            return lower.split(separator: "/").contains { isDeniedCacheToken(String($0)) }
+        }
+        return false
+    }
+
+    private static func isDeniedCacheToken(_ lower: String) -> Bool {
         if lower.hasPrefix("com.apple.") {
             return !allowedAppleCaches.contains(lower)
         }
@@ -143,7 +175,11 @@ public enum SafetyPolicy {
         let cachesRoot = cleanHome + "/Library/Caches"
         if isInsideRoot(canonicalPath, root: cachesRoot) {
             let relative = String(canonicalPath.dropFirst(cachesRoot.count + 1))
-            if let first = relative.split(separator: "/").first, isDeniedCacheName(String(first)) {
+            let parts = relative.split(separator: "/")
+            if let first = parts.first, isDeniedCacheName(String(first)) {
+                return true
+            }
+            if parts.count >= 2, isDeniedCacheName("\(parts[0])/\(parts[1])") {
                 return true
             }
         }
@@ -169,6 +205,13 @@ public enum SafetyPolicy {
                 return true
             }
         }
+        if !isInsideSandboxRoot(canonicalPath, cleanHome: cleanHome, cleanSupport: cleanSupport) {
+            for prefix in forbiddenCustomFolderPrefixes {
+                if canonicalPath == prefix || isInsideRoot(canonicalPath, root: prefix) {
+                    return true
+                }
+            }
+        }
         // Refuse system Library, user Library, user Trash, and app support (or any ancestor containing support).
         let library = cleanHome + "/Library"
         let trash = cleanHome + "/.Trash"
@@ -178,6 +221,30 @@ public enum SafetyPolicy {
             return true
         }
         if isDeniedPath(canonicalPath, home: cleanHome, support: cleanSupport) { return true }
+        return false
+    }
+
+    private static func isInsideSandboxRoot(_ canonicalPath: String, cleanHome: String, cleanSupport: String) -> Bool {
+        #if DEBUG
+        if let raw = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"], !raw.isEmpty {
+            let sandbox = Scanner.canonical(raw)
+            if (isInsideRoot(sandbox, root: "/private/tmp") || isInsideRoot(sandbox, root: "/private/var/folders")),
+               isInsideRoot(canonicalPath, root: sandbox) {
+                return true
+            }
+        }
+        #endif
+        let homeParent = (cleanHome as NSString).deletingLastPathComponent
+        let supportParent = (cleanSupport as NSString).deletingLastPathComponent
+        if homeParent == supportParent,
+           isInsideRoot(homeParent, root: "/private/tmp") || isInsideRoot(homeParent, root: "/private/var/folders"),
+           isInsideRoot(canonicalPath, root: homeParent) {
+            return true
+        }
+        if (isInsideRoot(cleanHome, root: "/private/tmp") || isInsideRoot(cleanHome, root: "/private/var/folders")),
+           isInsideRoot(canonicalPath, root: cleanHome) {
+            return true
+        }
         return false
     }
 

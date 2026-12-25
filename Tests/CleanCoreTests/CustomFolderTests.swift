@@ -181,4 +181,157 @@ final class CustomFolderTests: Fixture {
         XCTAssertEqual(nested.verdict, .keep)
         XCTAssertTrue(nested.reasons.contains(.uncommitted(1)))
     }
+
+    func testBlocksPrivateAndOptPrefixesWhilePreservingSandboxRoots() throws {
+        let realHome = "/Users/demo"
+        let realSupport = "/Users/demo/Library/Application Support/modaClean"
+        for forbidden in ["/private", "/private/var", "/private/var/folders", "/private/var/folders/xx/yy/T", "/private/tmp", "/opt", "/opt/homebrew"] {
+            XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder(forbidden, home: realHome, support: realSupport), forbidden)
+            XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder(forbidden, home: home.path, support: support.path), forbidden)
+        }
+
+        XCTAssertThrowsError(try CustomFolderScanner(roots: ["/private/var/folders"], options: options, support: support).run()) { error in
+            guard case CustomFolderError.systemProtected = error else {
+                return XCTFail("Expected systemProtected for /private/var/folders, got \(error)")
+            }
+        }
+        let link = url("sym-to-var-folders")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/private/var/folders")
+        XCTAssertThrowsError(try CustomFolderScanner(roots: [link.path], options: options, support: support).run()) { error in
+            guard case CustomFolderError.systemProtected = error else {
+                return XCTFail("Expected systemProtected for symlink to /private/var/folders, got \(error)")
+            }
+        }
+        if FileManager.default.fileExists(atPath: "/opt") {
+            XCTAssertThrowsError(try CustomFolderScanner(roots: ["/opt"], options: options, support: support).run()) { error in
+                guard case CustomFolderError.systemProtected = error else {
+                    return XCTFail("Expected systemProtected for /opt, got \(error)")
+                }
+            }
+        }
+
+        try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
+        XCTAssertFalse(SafetyPolicy.isForbiddenCustomFolder(Scanner.canonical(customRoot.path), home: home.path, support: support.path))
+
+        #if DEBUG
+        let sandboxDir = URL(fileURLWithPath: "/private/tmp/modaclean-sandbox-\(UUID().uuidString)")
+        let sandboxWork = sandboxDir.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: sandboxWork, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandboxDir) }
+        let previous = ProcessInfo.processInfo.environment["MODACLEAN_SANDBOX"]
+        setenv("MODACLEAN_SANDBOX", sandboxDir.path, 1)
+        defer {
+            if let previous { setenv("MODACLEAN_SANDBOX", previous, 1) } else { unsetenv("MODACLEAN_SANDBOX") }
+        }
+        XCTAssertFalse(SafetyPolicy.isForbiddenCustomFolder(Scanner.canonical(sandboxWork.path), home: realHome, support: realSupport))
+        setenv("MODACLEAN_SANDBOX", "/opt", 1)
+        XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder("/opt/homebrew", home: realHome, support: realSupport))
+        setenv("MODACLEAN_SANDBOX", "/private", 1)
+        XCTAssertTrue(SafetyPolicy.isForbiddenCustomFolder("/private/var/folders", home: realHome, support: realSupport))
+        #endif
+    }
+
+    func testRegularFileGitProtectionInCustomFolderAndCleaner() throws {
+        try clone("external/repo")
+        try Data(repeating: 0x11, count: 1_100_000).write(to: customRoot.appendingPathComponent("repo/pushed-folder.bin"))
+        try Data(repeating: 0x22, count: 1_100_000).write(to: customRoot.appendingPathComponent("repo/dirty-folder.bin"))
+        try Data(repeating: 0x33, count: 2_100_000).write(to: customRoot.appendingPathComponent("repo/dirty-large.bin"))
+        try commit("external/repo", "add files")
+        try git(url("external/repo"), "push", "-q", "origin", "main")
+        try Data(repeating: 0x44, count: 1_100_000).write(to: customRoot.appendingPathComponent("repo/dirty-folder.bin"))
+        try Data(repeating: 0x55, count: 2_100_000).write(to: customRoot.appendingPathComponent("repo/dirty-large.bin"))
+        try Data(repeating: 0x66, count: 1_100_000).write(to: customRoot.appendingPathComponent("repo/untracked.bin"))
+
+        try clone("external/unpushed")
+        try Data(repeating: 0x77, count: 1_100_000).write(to: customRoot.appendingPathComponent("unpushed/unpushed.bin"))
+        try commit("external/unpushed", "local commit")
+
+        var opts = options
+        opts.customRoots = [customRoot.path]
+        opts.largeMinBytes = 2_000_000
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: opts, support: support).run())
+        let repoChildren = try XCTUnwrap(result.childrenByDirectory[Scanner.canonical(url("external/repo").path)])
+        let unpushedChildren = try XCTUnwrap(result.childrenByDirectory[Scanner.canonical(url("external/unpushed").path)])
+
+        let pushedFolder = try XCTUnwrap(repoChildren.first { $0.label == "pushed-folder.bin" })
+        let dirtyFolder = try XCTUnwrap(repoChildren.first { $0.label == "dirty-folder.bin" })
+        let dirtyLarge = try XCTUnwrap(repoChildren.first { $0.label == "dirty-large.bin" })
+        let untracked = try XCTUnwrap(repoChildren.first { $0.label == "untracked.bin" })
+        let unpushed = try XCTUnwrap(unpushedChildren.first { $0.label == "unpushed.bin" })
+
+        XCTAssertEqual(pushedFolder.kind, .folderItem)
+        XCTAssertEqual(pushedFolder.verdict, .review)
+        XCTAssertEqual(dirtyFolder.kind, .folderItem)
+        XCTAssertEqual(dirtyFolder.verdict, .keep)
+        XCTAssertEqual(dirtyLarge.kind, .largeFile)
+        XCTAssertEqual(dirtyLarge.verdict, .keep)
+        XCTAssertEqual(untracked.verdict, .keep)
+        XCTAssertEqual(unpushed.verdict, .keep)
+
+        // Modifying a previously clean tracked regular file blocks cleanup.
+        try Data(repeating: 0x99, count: 1_100_000).write(to: url("external/repo/pushed-folder.bin"))
+        XCTAssertEqual(cleaner().clean([pushedFolder], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+
+        // Adding an unpushed commit also blocks cleanup of a tracked regular file.
+        try git(url("external/repo"), "checkout", "--", "pushed-folder.bin")
+        let fresh = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: opts, support: support).run())
+        let freshPushed = try XCTUnwrap(fresh.childrenByDirectory[Scanner.canonical(url("external/repo").path)]?.first { $0.label == "pushed-folder.bin" })
+        try write("external/repo/note.txt", "ahead")
+        try commit("external/repo", "unpushed")
+        XCTAssertEqual(cleaner().clean([freshPushed], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+    }
+
+    func testAlternatesLenderProtectedInCustomFolder() throws {
+        try clone("external/wrapper/lender")
+        try git(customRoot, "clone", "-q", "--shared", "wrapper/lender", "borrower")
+
+        var opts = options
+        opts.customRoots = [customRoot.path]
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: opts, support: support).run())
+        let lender = try XCTUnwrap(result.items.first { $0.path == Scanner.canonical(url("external/wrapper/lender").path) })
+        let wrapper = try XCTUnwrap(result.items.first { $0.path == Scanner.canonical(url("external/wrapper").path) })
+
+        XCTAssertEqual(lender.verdict, .keep)
+        XCTAssertTrue(lender.reasons.contains(.lendsObjects))
+        XCTAssertEqual(wrapper.verdict, .keep)
+        XCTAssertTrue(wrapper.reasons.contains(.lendsObjects))
+
+        XCTAssertEqual(cleaner().clean([lender], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.notAllowed)])
+        XCTAssertEqual(cleaner().clean([wrapper], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.notAllowed)])
+        XCTAssertEqual(cleaner().rescue(lender, customRoots: [customRoot.path]), .skipped(.cannotRescue([.lendsObjects])))
+        XCTAssertEqual(cleaner().rescue(wrapper, customRoots: [customRoot.path]), .skipped(.cannotRescue([.lendsObjects])))
+    }
+
+    func testSubmoduleDirtyFileProtectedInCustomFolderAndCleaner() throws {
+        try clone("external/parent")
+        try git(url("external/parent"), "submodule", "--quiet", "add", url("origin.git").path, "sub")
+        try commit("external/parent", "add submodule")
+        try git(url("external/parent"), "push", "-q", "origin", "main")
+        try Data(repeating: 0xAB, count: 1_100_000).write(to: customRoot.appendingPathComponent("parent/sub/dirty.bin"))
+
+        var opts = options
+        opts.customRoots = [customRoot.path]
+        opts.largeMinBytes = 2_000_000
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: opts, support: support).run())
+        let subPath = Scanner.canonical(url("external/parent/sub").path)
+        let parentPath = Scanner.canonical(url("external/parent").path)
+        let subChildren = try XCTUnwrap(result.childrenByDirectory[subPath])
+        let dirtyFile = try XCTUnwrap(subChildren.first { $0.label == "dirty.bin" })
+        let subItem = try XCTUnwrap(result.items.first { $0.path == subPath })
+        let parentItem = try XCTUnwrap(result.items.first { $0.path == parentPath })
+
+        XCTAssertEqual(dirtyFile.verdict, .keep)
+        XCTAssertEqual(subItem.verdict, .keep)
+        XCTAssertEqual(parentItem.verdict, .keep)
+
+        var forgedFile = dirtyFile
+        forgedFile.verdict = .review
+        forgedFile.reasons = [.customFolderEntry]
+        var forgedSub = subItem
+        forgedSub.verdict = .review
+        forgedSub.reasons = [.customFolderEntry]
+        XCTAssertEqual(cleaner().clean([forgedFile], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+        XCTAssertEqual(cleaner().clean([forgedSub], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dirtyFile.path))
+    }
 }

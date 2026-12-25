@@ -597,6 +597,37 @@ final class ModelTests: XCTestCase {
         while model.devScanning { try? await Task.sleep(for: .milliseconds(10)) }
     }
 
+    func testKeptLargeFileCannotBeSelected() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let kept = Item(
+            id: 42,
+            path: "/tmp/repo/dirty.bin",
+            kind: .largeFile,
+            label: "dirty.bin",
+            freed: 200_000_000,
+            size: 200_000_000,
+            fileKind: .other,
+            verdict: .keep,
+            reasons: [.uncommitted(1)]
+        )
+        model.mode = .mac
+        model.page = .largeFiles
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [kept], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: ScanStats(),
+            skippedFolders: []
+        ), date: Date())
+
+        XCTAssertFalse(model.canSelect(kept))
+        model.toggle(kept)
+        XCTAssertFalse(model.isSelected(kept))
+        model.set([kept], true)
+        XCTAssertFalse(model.isSelected(kept))
+        XCTAssertTrue(model.selection.isEmpty)
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

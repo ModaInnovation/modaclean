@@ -18,6 +18,9 @@ public final class LargeFileScanner: @unchecked Sendable {
     private var stats = ScanStats()
     private var found: [Item] = []
     private var nextID = 0
+    private let repoLock = NSLock()
+    private var repoCache: [String: Repository] = [:]
+    private var snapshotCache: [String: GitInspector.EnclosingSnapshot] = [:]
     private let started = DispatchTime.now()
 
     public init(
@@ -44,6 +47,10 @@ public final class LargeFileScanner: @unchecked Sendable {
         let homeDevice = homeID.device
         let rescuedPath = support + "/Rescued"
         let floor = max(1, options.largeMinBytes)
+        repoLock.withLock {
+            repoCache = [:]
+            snapshotCache = [:]
+        }
 
         stack = [(home, true, nil)]
 
@@ -91,6 +98,7 @@ public final class LargeFileScanner: @unchecked Sendable {
             }
             let current = local.removeLast()
             var nextDirs: [(path: String, isHomeRoot: Bool, expected: Int?)] = []
+            var candidates: [(path: String, label: String, freed: Int64, size: Int64, id: Identity, modified: Int, ext: String)] = []
             var filesSeen = 0
 
             let complete = reader.read(current.path, expecting: current.expected) { ptr, entry in
@@ -126,33 +134,56 @@ public final class LargeFileScanner: @unchecked Sendable {
                     } else {
                         freed = entry.allocated
                     }
-                    let item = condition.withLock { () -> Item in
-                        let idNum = nextID
-                        nextID += 1
-                        let item = Item(
-                            id: idNum,
-                            path: canonical,
-                            kind: .largeFile,
-                            label: name,
-                            freed: freed,
-                            size: entry.allocated,
-                            files: 1,
-                            inode: id.inode,
-                            device: Int32(id.device),
-                            modified: Date(timeIntervalSince1970: TimeInterval(entry.modified)),
-                            accessed: id.accessed,
-                            mainType: ext.isEmpty ? nil : ext,
-                            fileKind: FileCategory.categorize(extension: ext),
-                            verdict: .review,
-                            reasons: [.largeFile]
-                        )
-                        found.append(item)
-                        return item
-                    }
-                    onEvent(.item(item))
+                    candidates.append((canonical, name, freed, entry.allocated, id, entry.modified, ext))
                 case .other:
                     break
                 }
+            }
+
+            // Inspect candidate files after DirectoryReader FD is closed.
+            for candidate in candidates {
+                if cancelled.load(ordering: .relaxed) { return }
+                var verdict: Verdict = .review
+                var reasons: [Reason] = [.largeFile]
+                if let enclosing = Scanner.enclosingRepository(candidate.path) {
+                    if cancelled.load(ordering: .relaxed) { return }
+                    let snap = snapshotCached(enclosing)
+                    if cancelled.load(ordering: .relaxed) { return }
+                    let protection = GitInspector.enclosingProtectionReasons(
+                        for: candidate.path,
+                        in: enclosing,
+                        snapshot: snap,
+                        inspectRepo: { self.inspectCached($0, style: $1) }
+                    )
+                    if !protection.isEmpty {
+                        verdict = .keep
+                        reasons = Judge.merge(protection)
+                    }
+                }
+                let item = condition.withLock { () -> Item in
+                    let idNum = nextID
+                    nextID += 1
+                    let item = Item(
+                        id: idNum,
+                        path: candidate.path,
+                        kind: .largeFile,
+                        label: candidate.label,
+                        freed: candidate.freed,
+                        size: candidate.size,
+                        files: 1,
+                        inode: candidate.id.inode,
+                        device: Int32(candidate.id.device),
+                        modified: Date(timeIntervalSince1970: TimeInterval(candidate.modified)),
+                        accessed: candidate.id.accessed,
+                        mainType: candidate.ext.isEmpty ? nil : candidate.ext,
+                        fileKind: FileCategory.categorize(extension: candidate.ext),
+                        verdict: verdict,
+                        reasons: reasons
+                    )
+                    found.append(item)
+                    return item
+                }
+                onEvent(.item(item))
             }
 
             progress.files += filesSeen
@@ -191,6 +222,33 @@ public final class LargeFileScanner: @unchecked Sendable {
             condition.broadcast()
         }
         condition.unlock()
+    }
+
+    private func inspectCached(_ repoPath: String, style: Repository.Style) -> Repository {
+        if let existing = repoLock.withLock({ repoCache[repoPath] }) { return existing }
+        let inspected: Repository
+        if let git = GitInspector.shared {
+            inspected = git.inspect(repoPath, style)
+        } else {
+            var failed = Repository(path: repoPath)
+            failed.failed = true
+            inspected = failed
+        }
+        return repoLock.withLock {
+            if let existing = repoCache[repoPath] { return existing }
+            repoCache[repoPath] = inspected
+            return inspected
+        }
+    }
+
+    private func snapshotCached(_ repoPath: String) -> GitInspector.EnclosingSnapshot {
+        if let existing = repoLock.withLock({ snapshotCache[repoPath] }) { return existing }
+        let snap = GitInspector.shared?.enclosingSnapshot(of: repoPath) ?? GitInspector.EnclosingSnapshot(failed: true)
+        return repoLock.withLock {
+            if let existing = snapshotCache[repoPath] { return existing }
+            snapshotCache[repoPath] = snap
+            return snap
+        }
     }
 
     private func add(_ progress: inout ScanStats) {
