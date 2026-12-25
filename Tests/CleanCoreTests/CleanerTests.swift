@@ -923,4 +923,72 @@ final class CleanerTests: Fixture {
         XCTAssertTrue(try cleaner().restore(record))
         XCTAssertEqual(output("home/trees/side", "symbolic-ref", "HEAD"), "refs/heads/side\n")
     }
+
+    func testXcodeAIAndCostlyDevCachesAreTrashRoutedAndRejectForgedAuthOrBlobs() throws {
+        try write("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive/Info.plist", "p")
+        try write("home/Library/Developer/Xcode/iOS DeviceSupport/18.2/sym", "s")
+        try write("home/.cache/huggingface/token", "hf_secret")
+        try write("home/.cache/huggingface/hub/models--org--demo/blobs/real", "weights")
+        try FileManager.default.createSymbolicLink(
+            atPath: url("home/.cache/huggingface/hub/models--org--demo/link").path,
+            withDestinationPath: "blobs/real"
+        )
+        try write("home/.lmstudio/models/pub/model/m.gguf", "m")
+        try write("home/.lmstudio/models/single.gguf", "g")
+        try write("home/.lmstudio/conversations/chat.json", "chat")
+        try write("home/.lmstudio/settings.json", "{}")
+        try write("home/.ollama/models/blobs/sha256-shared", "blob")
+        try write("home/.ollama/id_ed25519", "key")
+        try write("home/.cache/torch/hub/checkpoints/m.pt", "pt")
+        try write("home/.cargo/git/checkouts/a/lib.rs", "rs")
+        try write("home/.cargo/credentials.toml", "tok")
+        try write("home/Library/Caches/pip/http/whl", "whl")
+        try write("home/Library/Caches/pypoetry/cache/pkg", "pkg")
+        try write("home/Library/Developer/Xcode/UserData/CodeSnippets/s.codesnippet", "snip")
+
+        let scanned = try scan()
+        let targets = [
+            "home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive",
+            "home/Library/Developer/Xcode/iOS DeviceSupport/18.2",
+            "home/.cache/huggingface/hub/models--org--demo",
+            "home/.lmstudio/models/pub/model",
+            "home/.lmstudio/models/single.gguf",
+            "home/.ollama/models",
+            "home/.cache/torch/hub",
+            "home/.cargo/git",
+            "home/Library/Caches/pip",
+            "home/Library/Caches/pypoetry",
+        ]
+        for rel in targets {
+            let entry = try XCTUnwrap(scanned.items.first { $0.path == url(rel).path }, rel)
+            XCTAssertFalse(entry.isDisposable, rel)
+            guard case .done(let record)? = cleaner().clean([entry]).first else { return XCTFail("clean failed for \(rel)") }
+            XCTAssertEqual(record.method, .trashed, rel)
+            XCTAssertFalse(exists(rel), rel)
+            try cleaner().restore(record)
+            XCTAssertTrue(exists(rel), rel)
+        }
+        XCTAssertTrue(exists("home/.cache/huggingface/hub/models--org--demo/link"))
+        XCTAssertTrue(exists("home/.ollama/models/blobs/sha256-shared"))
+
+        let forgedPaths: [(String, Kind)] = [
+            ("home/.cache/huggingface", .cache),
+            ("home/.cache/huggingface/token", .aiModel),
+            ("home/.ollama/id_ed25519", .aiModel),
+            ("home/.ollama/models/blobs/sha256-shared", .aiModel),
+            ("home/.lmstudio/conversations", .aiModel),
+            ("home/.lmstudio/settings.json", .aiModel),
+            ("home/.cargo/credentials.toml", .cache),
+            ("home/Library/Developer/Xcode/UserData/CodeSnippets", .xcodeData),
+        ]
+        for (rel, kind) in forgedPaths {
+            let full = url(rel).path
+            var forged = Item(id: 0, path: full, kind: kind, label: "x")
+            forged.verdict = .review
+            forged.reasons = [.costly]
+            forged.inode = Identity(full)?.inode ?? 0
+            XCTAssertEqual(cleaner().clean([forged]), [.skipped(.notAllowed)], rel)
+            XCTAssertTrue(exists(rel), rel)
+        }
+    }
 }

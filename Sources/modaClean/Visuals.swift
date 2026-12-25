@@ -185,6 +185,41 @@ struct SpaceMap: View {
     }
 }
 
+struct SpaceMapCaption: View {
+    let hovered: MapTile?
+    var hint: String = tr("面积就是能腾出的大小。实心会被清理，浅色先留着。点一块查看依据。", "Area is the space it frees. Solid will be cleaned, tinted stays. Click for details.")
+    var showPath = false
+    var height: CGFloat = 28
+    var drillable: ((Item) -> Bool)? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let tile = hovered {
+                Image(systemName: tile.symbol).foregroundStyle(tile.verdict.color)
+                Text(tile.title).fontWeight(.semibold).foregroundStyle(ModaTheme.ink)
+                Text(Wording.size(tile.bytes)).monospacedDigit()
+                if let item = tile.item {
+                    Text(showPath ? Wording.path(item.path) : Wording.subtitle(item))
+                        .truncationMode(.middle)
+                    if drillable?(item) == true {
+                        Spacer(minLength: 6)
+                        Text(tr("点击进入", "Click to open"))
+                            .foregroundStyle(ModaTheme.accentText)
+                            .fixedSize()
+                    }
+                }
+            } else {
+                Text(hint)
+            }
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(ModaTheme.quiet)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: height)
+    }
+}
+
 private struct TileView: View {
     let tile: MapTile
     let depth: Double

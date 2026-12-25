@@ -39,6 +39,8 @@ public final class Scanner: @unchecked Sendable {
             case artifact
             /// 仓库的 .git 和下载缓存：只算大小。
             case opaque
+            /// Standalone regular file entry (e.g. direct `.gguf` inside LM Studio models).
+            case opaqueFile
         }
         var path: String
         var node: Node?
@@ -56,6 +58,7 @@ public final class Scanner: @unchecked Sendable {
         let parent: Node?
         let repository: String?
         var costly = false
+        var sharedModelBlobs = false
         var leftover = false
         let lock = NSLock()
         // 以下由 lock 保护。
@@ -202,14 +205,14 @@ public final class Scanner: @unchecked Sendable {
             jobs.append(Job(path: temporary, mode: .userTemporary))
             jobs.append(Job(path: (temporary as NSString).deletingLastPathComponent + "/X", mode: .browserClones))
         }
-        for cache in Places.caches(home: home) {
-            var info = stat()
-            guard lstat(cache.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
-            let node = makeNode(cache.path, .cache, cache.label)
+        for entry in Places.devEntries(home: home) {
+            guard let id = Identity(entry.path), !id.isSymlink, id.isDirectory || (entry.kind == .aiModel && id.isRegularFile) else { continue }
+            let node = makeNode(entry.path, entry.kind, entry.label)
             // Go 把模糊测试攒下的输入也放在编译缓存里，那部分不能重新生成。
-            node.costly = cache.costly || access(cache.path + "/fuzz", F_OK) == 0 || Identity(cache.path + "/fuzz") != nil
+            node.costly = entry.costly || (entry.kind == .cache && (access(entry.path + "/fuzz", F_OK) == 0 || Identity(entry.path + "/fuzz") != nil))
+            node.sharedModelBlobs = entry.sharedModelBlobs
             node.pending = 1
-            jobs.append(Job(path: cache.path, node: node, mode: .opaque))
+            jobs.append(Job(path: entry.path, node: node, mode: id.isRegularFile ? .opaqueFile : .opaque))
         }
         // 后进先出：先看临时文件夹和项目，最占时间的包缓存放到最后。
         stack = jobs.reversed()
@@ -217,18 +220,31 @@ public final class Scanner: @unchecked Sendable {
 
     private func seed(_ targets: [Item]) {
         let home = Self.canonical(options.home)
+        let ollamaModels = Self.canonical(home + "/.ollama/models")
         stack = targets.map { target in
             let node = makeNode(target.path, target.kind, target.label, repository: target.kind == .artifact ? Self.enclosingRepository(target.path) : nil)
             node.leftover = target.reasons.contains(.leftover)
+            let canonicalPath = Self.canonical(target.path)
             if target.kind == .cache {
-                let canonicalPath = Self.canonical(target.path)
                 let placeCostly = Places.caches(home: home).first { Self.canonical($0.path) == canonicalPath }?.costly ?? false
                 node.costly = placeCostly || access(canonicalPath + "/fuzz", F_OK) == 0 || Identity(canonicalPath + "/fuzz") != nil
+            } else if target.kind == .xcodeData {
+                node.costly = true
+            } else if target.kind == .aiModel {
+                node.costly = true
+                node.sharedModelBlobs = canonicalPath == ollamaModels
             } else {
                 node.costly = target.reasons.contains(.costly)
             }
             node.pending = 1
-            return Job(path: target.path, node: node, mode: target.kind == .artifact ? .artifact : target.kind == .cache ? .opaque : target.kind == .browserClone ? .browserClone : .normal)
+            let mode: Job.Mode = switch target.kind {
+            case .artifact: .artifact
+            case .cache, .xcodeData: .opaque
+            case .aiModel: Identity(target.path)?.isRegularFile == true ? .opaqueFile : .opaque
+            case .browserClone: .browserClone
+            default: .normal
+            }
+            return Job(path: target.path, node: node, mode: mode)
         }
     }
 
@@ -307,6 +323,28 @@ public final class Scanner: @unchecked Sendable {
     }
 
     private func visit(_ job: Job, _ reader: DirectoryReader) -> (Int, Bool, [Job]) {
+        if job.mode == .opaqueFile, let node = job.node {
+            let complete: Bool
+            let files: Int
+            if let id = Identity(job.path), !id.isSymlink, id.isRegularFile {
+                let alloc = DirectoryReader.allocatedSize(job.path) ?? 0
+                let modified = Int(id.modified.timeIntervalSince1970)
+                node.lock.withLock {
+                    node.files += 1
+                    node.size += alloc
+                    node.exclusive += alloc
+                    node.newest = max(node.newest, modified)
+                }
+                files = 1
+                complete = true
+            } else {
+                node.lock.withLock { node.unreadable += 1 }
+                files = 0
+                complete = false
+            }
+            finish(node)
+            return (files, complete, [])
+        }
         var directories: [(name: String, children: Int?)] = []
         var markers: Markers = []
         var gitFolder = false, gitFile = false
@@ -421,7 +459,7 @@ public final class Scanner: @unchecked Sendable {
     private func follow(_ name: String, job: Job, node: Node?, repository: String?, markers: Markers) -> Job? {
         let path = job.path + "/" + name
         switch job.mode {
-        case .opaque, .browserClone:
+        case .opaque, .opaqueFile, .browserClone:
             return Job(path: path, node: node, mode: job.mode, repository: repository)
         case .artifact:
             return Job(path: path, node: node, mode: name == ".git" ? .opaque : .artifact, repository: repository)
@@ -545,6 +583,7 @@ public final class Scanner: @unchecked Sendable {
         var facts = Judge.Facts(kind: node.kind)
         facts.unreadable = node.unreadable
         facts.costly = node.costly
+        facts.sharedModelBlobs = node.sharedModelBlobs
         facts.leftover = node.leftover
         facts.loose = node.loose
         if let modified = item.modified { facts.age = -modified.timeIntervalSinceNow }

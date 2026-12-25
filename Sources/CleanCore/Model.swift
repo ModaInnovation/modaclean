@@ -52,7 +52,12 @@ public enum Kind: String, Codable, Sendable, CaseIterable {
     case worktree
     /// Rebuildable build outputs and dependencies.
     case artifact
+    /// Download caches for package managers and toolchains.
     case cache
+    /// Xcode Archives, DeviceSupport, Previews, CoreSimulator caches, and XCTestDevices.
+    case xcodeData
+    /// Local AI model repositories and hubs (Hugging Face, LM Studio, Ollama, PyTorch).
+    case aiModel
     /// Code-signing clones left behind by browsers.
     case browserClone
     /// Mac System Junk: subdirectories inside ~/Library/Caches.
@@ -104,6 +109,9 @@ public enum Reason: Codable, Hashable, Sendable {
     case costly
     /// Build output folder contains Git-tracked files.
     case tracked
+    case xcodeData
+    /// Ollama stores models with shared content-addressed blobs under ~/.ollama/models.
+    case sharedModelBlobs
     case unreadable(Int)
     /// Worktree is explicitly locked.
     case locked
@@ -137,7 +145,7 @@ public enum Reason: Codable, Hashable, Sendable {
             .inUse
         case .uncommitted, .untracked, .localCommits, .stashes, .hiddenChanges, .lendsObjects, .noRemote, .originMissing, .hasWorktrees, .unchecked:
             .keep
-        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry:
+        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .xcodeData, .sharedModelBlobs, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry:
             .review
         case .regenerable, .everythingPushed, .merged, .leftover, .borrowsObjects, .appCache, .browserCache, .appLog, .oldInstaller:
             .safe
@@ -303,6 +311,14 @@ public struct MacScanResult: Codable, Sendable {
         self.trashUnreadable = trashUnreadable
         self.stats = stats
         self.skippedFolders = skippedFolders
+    }
+
+    /// Removes items from `large` that are already reported in `junk` (e.g. old installers in `~/Downloads`).
+    public static func deduplicatingLarge(_ large: ScanResult, against junk: ScanResult) -> ScanResult {
+        let junkPaths = Set(junk.items.map(\.path))
+        var deduped = large
+        deduped.items = large.items.filter { !junkPaths.contains($0.path) }
+        return deduped
     }
 }
 

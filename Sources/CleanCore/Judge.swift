@@ -11,6 +11,7 @@ enum Judge {
         /// 产物目录里有被 Git 跟踪的文件，说明它不只是产物。
         var tracked = false
         var costly = false
+        var sharedModelBlobs = false
         /// 已知由工具自动留下、不会再用到的临时内容。
         var leftover = false
         /// 临时文件夹里不属于任何仓库的文件数，Git 替它们作不了证。
@@ -30,6 +31,10 @@ enum Judge {
             reasons += facts.repositories.flatMap(self.reasons).filter(\.mattersOutside)
             if facts.costly { reasons.append(.costly) }
             reasons.append(.regenerable)
+        case .xcodeData:
+            reasons.append(.xcodeData)
+        case .aiModel:
+            reasons.append(facts.sharedModelBlobs ? .sharedModelBlobs : .costly)
         case .browserClone:
             reasons.append(.leftover)
         case .temporary, .worktree:

@@ -1,6 +1,33 @@
 import CleanCore
 import Foundation
 
+func combineMacScan(junkOut: (result: ScanResult, trashUnreadable: Bool), large: ScanResult, seconds: Double) -> MacScanResult {
+    let dedupedLarge = MacScanResult.deduplicatingLarge(large, against: junkOut.result)
+    var combinedStats = ScanStats()
+    combinedStats.files = junkOut.result.stats.files + dedupedLarge.stats.files
+    combinedStats.directories = junkOut.result.stats.directories + dedupedLarge.stats.directories
+    combinedStats.unreadable = junkOut.result.stats.unreadable + dedupedLarge.stats.unreadable
+    combinedStats.seconds = seconds
+    let skipped = Array(Set(junkOut.result.skippedFolders + dedupedLarge.skippedFolders)).sorted()
+    return MacScanResult(
+        junk: junkOut.result,
+        large: dedupedLarge,
+        trashUnreadable: junkOut.trashUnreadable,
+        stats: combinedStats,
+        skippedFolders: skipped
+    )
+}
+
+func executeMacScan(options: ScanOptions, support: URL) -> MacScanResult? {
+    let started = DispatchTime.now()
+    guard let junkOut = MacJunkScanner(options: options, support: support).run(),
+          let large = LargeFileScanner(options: options, support: support).run() else {
+        return nil
+    }
+    let seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+    return combineMacScan(junkOut: junkOut, large: large, seconds: seconds)
+}
+
 /// Read-only CLI entry point:
 /// `modaClean scan [--mode dev|mac] [--folder <path>] [--large-min-mb <n>] [--json] [--all]`
 func runCommandLineScan(_ arguments: [String]) {
@@ -87,43 +114,28 @@ func runCommandLineScan(_ arguments: [String]) {
     }
 
     if mode == .mac {
-        let started = DispatchTime.now()
-        guard let junkOut = MacJunkScanner(options: options, support: support).run(),
-              let large = LargeFileScanner(options: options, support: support).run() else {
+        guard let result = executeMacScan(options: options, support: support) else {
             exit(1)
         }
-        var combinedStats = ScanStats()
-        combinedStats.files = junkOut.result.stats.files + large.stats.files
-        combinedStats.directories = junkOut.result.stats.directories + large.stats.directories
-        combinedStats.unreadable = junkOut.result.stats.unreadable + large.stats.unreadable
-        combinedStats.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-        let skipped = Array(Set(junkOut.result.skippedFolders + large.skippedFolders)).sorted()
-        let result = MacScanResult(
-            junk: junkOut.result,
-            large: large,
-            trashUnreadable: junkOut.trashUnreadable,
-            stats: combinedStats,
-            skippedFolders: skipped
-        )
         if outputJSON {
             writeJSON(result)
             return
         }
-        print(String(format: "Mac mode: %.1f s, %d files, %d folders (trashUnreadable=%@)", combinedStats.seconds, combinedStats.files, combinedStats.directories, junkOut.trashUnreadable ? "true" : "false"))
+        print(String(format: "Mac mode: %.1f s, %d files, %d folders (trashUnreadable=%@)", result.stats.seconds, result.stats.files, result.stats.directories, result.trashUnreadable ? "true" : "false"))
         for verdict in Verdict.allCases {
-            let items = junkOut.result.items.filter { $0.verdict == verdict }
+            let items = result.junk.items.filter { $0.verdict == verdict }
             let total = items.reduce(Int64(0)) { $0 + $1.freed }
             print("\njunk/\(verdict.rawValue)  \(items.count) items, \(format(total))")
             for item in items.sorted(by: { $0.freed > $1.freed }).prefix(12) {
                 print("  \(format(item.freed))  \(item.kind.rawValue)  \(item.path)  \(item.reasons.map { "\($0)" }.joined(separator: " "))")
             }
         }
-        print("\nlargeFiles  \(large.items.count) items, \(format(large.items.reduce(0) { $0 + $1.size }))")
-        for item in large.items.prefix(12) {
+        print("\nlargeFiles  \(result.large.items.count) items, \(format(result.large.items.reduce(0) { $0 + $1.size }))")
+        for item in result.large.items.prefix(12) {
             print("  \(format(item.size))  \(item.fileKind?.rawValue ?? "other")  \(item.path)")
         }
-        if !skipped.isEmpty {
-            print("\nskippedFolders: \(skipped.joined(separator: ", "))")
+        if !result.skippedFolders.isEmpty {
+            print("\nskippedFolders: \(result.skippedFolders.joined(separator: ", "))")
         }
         return
     }

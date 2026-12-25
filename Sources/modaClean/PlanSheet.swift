@@ -206,6 +206,9 @@ struct PlanSheet: View {
                         if list.allSatisfy(model.willEraseDirectly) {
                             return tr("直接删除，可重新生成", "Deleted. Can be rebuilt")
                         }
+                        if list.contains(where: model.willEraseDirectly) {
+                            return tr("部分直接删除，部分移到废纸篓", "Some deleted, some moved to Trash")
+                        }
                         return tr("移到废纸篓，可恢复", "Moved to the Trash")
                     }()
                     line(Wording.symbol(kind), Wording.kind(kind), tr("\(list.count) 项", "\(list.count)"), note, danger: kind == .trashItem)

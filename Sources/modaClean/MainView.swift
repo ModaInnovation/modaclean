@@ -121,13 +121,20 @@ struct MainView: View {
 
     @ViewBuilder private var map: some View {
         if model.map.reduce(0, { $0 + $1.tiles.count }) > 2 {
-            SpaceMap(blocks: model.map, model: model, hovered: $hovered) { tile in
-                model.open(tile)
-                focus = .list
+            VStack(alignment: .leading, spacing: 0) {
+                SpaceMap(blocks: model.map, model: model, hovered: $hovered) { tile in
+                    model.open(tile)
+                    focus = .list
+                }
+                .frame(height: 138)
+                SpaceMapCaption(
+                    hovered: hovered,
+                    hint: tr("悬停查看路径与大小，点一块定位到列表。", "Hover for path and size. Click a tile to jump to it."),
+                    showPath: true
+                )
             }
-            .frame(height: 138)
             .padding(.horizontal, 18)
-            .padding(.bottom, 10)
+            .padding(.bottom, 6)
         }
     }
 
