@@ -12,6 +12,7 @@ public enum CleanSource: String, Codable, Sendable, CaseIterable, Hashable {
     case macJunk
     case largeFiles
     case customFolder
+    case apps
 }
 
 /// Coarse file category used for Large & Old filtering and display.
@@ -74,6 +75,10 @@ public enum Kind: String, Codable, Sendable, CaseIterable {
     case largeFile
     /// Entries discovered inside a user-chosen Custom Folder.
     case folderItem
+    /// An installed app. Only `Cleaner.uninstall` may move it.
+    case app
+    /// Something an app keeps in the user’s Library. Only `Cleaner.uninstall` may move it.
+    case appData
 }
 
 public enum Verdict: String, Codable, Sendable, CaseIterable {
@@ -213,6 +218,8 @@ public struct Item: Codable, Identifiable, Sendable {
     /// Nil while scanning is still inspecting this item.
     public var verdict: Verdict?
     public var reasons: [Reason] = []
+    /// The app this belongs to, for `.app` and `.appData`.
+    public var bundleID: String? = nil
 
     public init(
         id: Int,

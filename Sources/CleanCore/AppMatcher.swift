@@ -17,7 +17,6 @@ struct AppMatcher {
         "google/chrome dev": "com.google.chrome.dev",
         "google/chrome canary": "com.google.chrome.canary",
         "bravesoftware/brave-browser": "com.brave.browser",
-        "firefox": "org.mozilla.firefox",
         "docker desktop": "com.docker.docker",
         "com.docker.install": "com.docker.docker",
         "codex": "com.openai.codex",
@@ -28,7 +27,7 @@ struct AppMatcher {
     /// Folders named after a vendor, holding one folder per product.
     static let vendors: Set<String> = ["Google", "BraveSoftware", "Microsoft", "Adobe"]
     /// Separate products that share a prefix with the stable release.
-    private static let channels: Set<String> = ["canary", "beta", "dev", "nightly", "preview", "insiders"]
+    private static let channels: Set<String> = ["canary", "beta", "dev", "nightly", "preview", "insiders", "snapshot", "rc", "for"]
     private static let suffixes = [".plist", ".savedstate", ".binarycookies", ".shipit", "-updater", ".helper"]
 
     private let apps: [App]
@@ -44,17 +43,25 @@ struct AppMatcher {
     }
 
     /// Indices of the apps that own `entry`, a path relative to its Library folder. Several only when they share a bundle ID or name.
-    func owners(of entry: String) -> [Int] {
+    func owners(of entry: String) -> [Int] { match(entry).owners }
+
+    /// `certain` is false when only the app’s name matches, which another product could share.
+    func match(_ entry: String) -> (owners: [Int], certain: Bool) {
         let entry = entry.lowercased()
+        // Every Firefox edition keeps its profiles in the same folder.
+        if entry == "firefox" {
+            let editions = SafetyPolicy.firefoxBundleIDs.map { $0.lowercased() }
+            return (indices(editions.contains), true)
+        }
         if let id = Self.aliases[entry] {
             let exact = indices { $0 == id }
-            return exact.isEmpty ? indices { Self.withoutStore($0) == id } : exact
+            return (exact.isEmpty ? indices { Self.withoutStore($0) == id } : exact, true)
         }
         var name = entry.split(separator: "/").last.map(String.init) ?? entry
         let byID = owners(ofIdentifier: name)
-        if !byID.isEmpty { return byID }
+        if !byID.isEmpty { return (byID, true) }
         while let suffix = Self.suffixes.first(where: { name.hasSuffix($0) }) { name.removeLast(suffix.count) }
-        return byName[Self.normalize(name)] ?? []
+        return (byName[Self.normalize(name)] ?? [], false)
     }
 
     private func owners(ofIdentifier raw: String) -> [Int] {
@@ -65,17 +72,19 @@ struct AppMatcher {
         if parts.count > 2, parts[0].count == 10, parts[0].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) { name = parts.dropFirst().joined(separator: ".") }
         if name.hasPrefix("group.") { name.removeFirst(6) }
 
-        func fits(_ id: String) -> Bool {
-            guard id.contains(".") else { return false }
-            if name == id { return true }
-            guard name.hasPrefix(id + ".") else { return false }
-            return !Self.channels.contains(name.dropFirst(id.count + 1).split(separator: ".").first.map(String.init) ?? "")
-        }
+        func fits(_ id: String) -> Bool { id.contains(".") && Self.belongs(name, to: id) }
         for variant in [{ $0 }, Self.withoutStore] as [(String) -> String] {
             let longest = apps.map { variant($0.bundleID) }.filter(fits).max { $0.count < $1.count }
             if let longest { return indices { variant($0) == longest } }
         }
         return []
+    }
+
+    /// True for the bundle ID itself and its helpers, but not for another release channel. Both lowercased.
+    static func belongs(_ name: String, to id: String) -> Bool {
+        if name == id { return true }
+        guard name.hasPrefix(id + ".") else { return false }
+        return !channels.contains(name.dropFirst(id.count + 1).split(separator: ".").first.map(String.init) ?? "")
     }
 
     private func indices(_ matches: (String) -> Bool) -> [Int] { apps.indices.filter { matches(apps[$0].bundleID) } }

@@ -36,7 +36,7 @@ struct HistoryView: View {
                                 .frame(maxWidth: .infinity)
                         }
                     } else {
-                        let records = Array(model.history.reversed())
+                        let records = Self.rows(model.history)
                         ModaSettingsCard {
                             LazyVStack(spacing: 0) {
                                 ForEach(Array(records.enumerated()), id: \.element.id) { index, record in
@@ -56,8 +56,21 @@ struct HistoryView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    /// Newest first. An uninstall is one row, however many files went with the app.
+    static func rows(_ history: [CleanRecord]) -> [CleanRecord] {
+        let apps = Set(history.filter { $0.kind == .app }.compactMap(\.batch))
+        return history.reversed().filter { $0.kind == .app || !($0.batch.map(apps.contains) ?? false) }
+    }
+
+    /// Everything the row stands for.
+    private func members(_ record: CleanRecord) -> [CleanRecord] {
+        guard record.kind == .app, let batch = record.batch else { return [record] }
+        return model.history.filter { $0.batch == batch }
+    }
+
     private func row(_ record: CleanRecord) -> some View {
-        HStack(spacing: 10) {
+        let members = members(record), waiting = members.filter { $0.method == .trashed && !$0.restored }
+        return HStack(spacing: 10) {
             SymbolTile(
                 symbol: record.archive != nil ? "checkmark.shield" : Wording.symbol(record.kind),
                 color: record.method == .deletedFromTrash ? ModaTheme.danger : ModaTheme.accentText,
@@ -75,11 +88,11 @@ struct HistoryView: View {
                             .background(ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
                 }
-                Text(Wording.path(record.path)).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet).lineLimit(1).truncationMode(.middle)
+                Text(members.count > 1 ? tr("连同 \(members.count - 1) 项关联文件", "With \(members.count - 1) related item\(members.count == 2 ? "" : "s")") : Wording.path(record.path)).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 1) {
-                Text(Wording.size(record.freed)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                Text(Wording.size(members.reduce(0) { $0 + $1.freed })).font(.system(size: 12.5, weight: .medium).monospacedDigit())
                 Text("\(state(record)) · \(Wording.ago(record.date))").font(.system(size: 11)).foregroundStyle(ModaTheme.quiet)
             }
             HStack(spacing: 6) {
@@ -88,8 +101,8 @@ struct HistoryView: View {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: archive)])
                     }
                 }
-                if record.method == .trashed, !record.restored {
-                    Button(tr("放回原处", "Put back")) { putBack(record) }
+                if !waiting.isEmpty {
+                    Button(tr("放回原处", "Put back")) { putBack(record, waiting) }
                         .buttonStyle(ActionStyle(size: .small))
                         .disabled(restoring != nil || model.working)
                 }
@@ -110,10 +123,10 @@ struct HistoryView: View {
         }
     }
 
-    private func putBack(_ record: CleanRecord) {
+    private func putBack(_ record: CleanRecord, _ waiting: [CleanRecord]) {
         restoring = record.id
         Task {
-            problem = await model.restore(record)
+            problem = record.kind == .app ? await model.restoreUninstall(waiting) : await model.restore(record)
             restoring = nil
             if problem == nil { ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已放回原处", "Put back"), tone: .success) }
         }

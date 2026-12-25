@@ -175,7 +175,7 @@ struct AppsView: View {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
 }
 
-private struct AppIcon: View {
+struct AppIcon: View {
     let path: String
     let size: CGFloat
 
@@ -275,6 +275,7 @@ private struct UnclaimedRow: View {
 
 struct AppDetail: View {
     let model: CleanModel
+    let uninstall: (InstalledApp) -> Void
 
     var body: some View {
         SwiftUI.Group {
@@ -337,14 +338,23 @@ struct AppDetail: View {
                 if missing > 0 {
                     hint(tr("另有 \(missing) 个位置没有读取权限，未统计。", "\(missing) more location\(missing == 1 ? "" : "s") can’t be read and \(missing == 1 ? "isn’t" : "aren’t") counted."))
                 }
-                hint(tr("数据里可能有设置、登录状态和聊天记录，只能查看。", "Data can include settings, sign-ins, and messages, so it’s view only."))
+                hint(tr("数据里可能有设置、登录状态和聊天记录，只在卸载时由你选择要不要移走。", "Data can include settings, sign-ins, and messages. It only goes if you choose it when uninstalling."))
             }
         }
-        HStack(spacing: 8) {
-            Button(tr("在访达中显示", "Show in Finder")) { reveal(app.body) }
-            Button(tr("拷贝路径", "Copy path")) { copyPath(app.body) }
+        VStack(alignment: .leading, spacing: 8) {
+            if app.canUninstall {
+                Button(tr("卸载…", "Uninstall…")) { uninstall(app) }
+                    .buttonStyle(ActionStyle(destructive: true))
+                    .disabled(model.working)
+            } else if app.needsAdmin {
+                hint(tr("卸载这个应用需要管理员密码。请在访达中把它移到废纸篓。", "Removing this app takes an administrator password. Move it to the Trash in Finder."))
+            }
+            HStack(spacing: 8) {
+                Button(tr("在访达中显示", "Show in Finder")) { reveal(app.body) }
+                Button(tr("拷贝路径", "Copy path")) { copyPath(app.body) }
+            }
+            .buttonStyle(ActionStyle(size: .small))
         }
-        .buttonStyle(ActionStyle(size: .small))
     }
 
     private func hint(_ text: String) -> some View {
@@ -381,9 +391,5 @@ struct AppDetail: View {
         }
     }
 
-    /// Short location: `Caches/com.example` instead of the full path.
-    private func place(_ item: Item) -> String {
-        guard let library = item.path.range(of: "/Library/") else { return Wording.path(item.path) }
-        return String(item.path[library.upperBound...])
-    }
+    private func place(_ item: Item) -> String { Wording.place(item.path) }
 }

@@ -17,6 +17,12 @@ enum Wording {
         return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
+    /// Short location: `Caches/com.example` instead of the full path.
+    static func place(_ path: String) -> String {
+        guard let library = path.range(of: "/Library/") else { return self.path(path) }
+        return String(path[library.upperBound...])
+    }
+
     static func ago(_ date: Date) -> String {
         if -date.timeIntervalSinceNow < 60 { return tr("刚刚", "just now") }
         let formatter = RelativeDateTimeFormatter()
@@ -46,6 +52,7 @@ enum Wording {
         case .macJunk: tr("系统垃圾", "System Junk")
         case .largeFiles: tr("大文件", "Large & Old")
         case .customFolder: tr("指定目录", "Custom Folder")
+        case .apps: tr("应用", "Apps")
         }
     }
 
@@ -133,7 +140,7 @@ enum Wording {
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
-        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem:
+        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem, .app, .appData:
             return label
         case .browserClone:
             return label.split(separator: ".").last.map(String.init) ?? label
@@ -182,6 +189,8 @@ enum Wording {
             }
             return [tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
                     item.modified.map { ago($0) }].compactMap { $0 }.joined(separator: " · ")
+        case .app, .appData:
+            return path(item.path)
         case .temporary where item.reasons == [.notGit]:
             return [item.mainType.map { tr("主要是\(fileType($0))", "Mostly \(fileType($0))") },
                     tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
@@ -209,6 +218,8 @@ enum Wording {
         case .trashItem: tr("废纸篓", "Trash")
         case .largeFile: tr("大文件", "Large Files")
         case .folderItem: tr("文件夹与文件", "Folders & Files")
+        case .app: tr("应用", "Apps")
+        case .appData: tr("应用的关联文件", "App files")
         }
     }
 
@@ -228,6 +239,8 @@ enum Wording {
         case .trashItem: "trash"
         case .largeFile: "doc.badge.clock"
         case .folderItem: "folder"
+        case .app: "macwindow"
+        case .appData: "folder"
         }
     }
 
@@ -320,6 +333,7 @@ enum Wording {
         case .usedBy(let name): tr("\(name) 正在使用", "In use by \(name)")
         case .notAllowed: tr("不在允许清理的范围内", "Outside the places modaClean may touch")
         case .cannotRescue(let reasons): tr("没法保全：\(reasons.map(self.reason).joined(separator: "，"))", "Can’t be saved: \(reasons.map(self.reason).joined(separator: ", "))")
+        case .running: tr("正在运行，请先退出，包括菜单栏图标", "It’s running. Quit it first, including its menu bar icon")
         case .notEnoughSpace: tr("磁盘空间不够放备份", "Not enough space for the backup")
         }
     }
@@ -327,7 +341,8 @@ enum Wording {
     static func failure(_ message: String) -> String {
         switch message {
         case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
-        case "cancelled": tr("已取消，原文件夹没有动", "Cancelled, and the original wasn’t touched")
+        case "cancelled": tr("已停止，留在原处", "Stopped, so it was left in place")
+        case "denied": tr("macOS 不允许移动它，没有动。打开「完全磁盘访问权限」后可以再试。", "macOS didn’t allow moving it, so it was left alone. Turn on Full Disk Access and try again.")
         case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
         case "noTrash": tr("此卷宗不支持废纸篓，未删除任何文件。", "This volume doesn’t have a Trash, so nothing was deleted.")
         default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")

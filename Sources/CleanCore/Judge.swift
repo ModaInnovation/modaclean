@@ -59,6 +59,8 @@ enum Judge {
             }
         case .trashItem:
             reasons.append(.inTrash)
+        case .app, .appData:
+            break
         case .largeFile:
             reasons.append(.largeFile)
         case .folderItem:

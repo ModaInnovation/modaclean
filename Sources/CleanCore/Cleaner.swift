@@ -49,6 +49,8 @@ public struct CleanRecord: Codable, Identifiable, Sendable, Equatable {
     public var restored = false
     /// Mode/section that created this record (optional for backward compatibility).
     public var source: CleanSource? = nil
+    /// Shared by everything one uninstall moved, so it can be put back together.
+    public var batch: UUID? = nil
 
     public init(
         id: UUID = UUID(),
@@ -91,6 +93,8 @@ public enum SkipReason: Equatable, Sendable {
     /// Contains repository state that Rescue-before-Clean cannot safely archive.
     case cannotRescue([Reason])
     case notEnoughSpace
+    /// The app has to quit before it can be uninstalled.
+    case running
 }
 
 public enum CleanOutcome: Equatable, Sendable {
@@ -139,8 +143,10 @@ public final class Cleaner: @unchecked Sendable {
             try FileManager.default.trashItem(at: url, resultingItemURL: &result)
         } catch let error as CocoaError {
             switch error.code {
-            case .featureUnsupported, .fileWriteVolumeReadOnly, .fileWriteNoPermission:
+            case .featureUnsupported, .fileWriteVolumeReadOnly:
                 throw CleanFailure(message: "noTrash")
+            case .fileWriteNoPermission:
+                throw CleanFailure(message: "denied")
             default:
                 throw error
             }
@@ -207,6 +213,7 @@ public final class Cleaner: @unchecked Sendable {
         case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem: .macJunk
         case .largeFile: .largeFiles
         case .folderItem: .customFolder
+        case .app, .appData: .apps
         default: .devAI
         }
     }
@@ -376,6 +383,9 @@ public final class Cleaner: @unchecked Sendable {
                 }
             }
             return nil
+        case .app, .appData:
+            // Only `uninstall` may move these. It knows which app is leaving and who else is installed.
+            return .notAllowed
         }
     }
 
@@ -508,6 +518,8 @@ public final class Cleaner: @unchecked Sendable {
         case .folderItem:
             guard (identity.isDirectory || identity.isRegularFile), inCustomRoots else { return false }
             return !Self.hasPackageOrGitAncestor(path, stopRoots: validCustomRoots)
+        case .app, .appData:
+            return false
         }
     }
 
@@ -730,7 +742,7 @@ public final class Cleaner: @unchecked Sendable {
 
     // MARK: - Move to Trash
 
-    func discard(_ item: Item, archive: String? = nil, id: UUID = UUID(), source: CleanSource? = nil) throws -> CleanRecord {
+    func discard(_ item: Item, archive: String? = nil, id: UUID = UUID(), source: CleanSource? = nil, batch: UUID? = nil) throws -> CleanRecord {
         let linked = item.repositories.filter(\.linked).map(\.path)
         var links: [WorktreeLink] = []
         if !linked.isEmpty {
@@ -749,6 +761,7 @@ public final class Cleaner: @unchecked Sendable {
             archive: archive,
             source: source ?? Self.inferSource(for: item)
         )
+        record.batch = batch
         let verifyCode = Self.verifyNoSymlinkTarget(item.path, expectedInode: item.inode, expectedDevice: item.device.map { dev_t($0) })
         if verifyCode != 0 {
             GitInspector.shared?.reconnect(links, in: item.path)
@@ -853,7 +866,7 @@ extension Item {
             false
         case .temporary:
             reasons == [.leftover]
-        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem, .xcodeData, .aiModel:
+        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem, .xcodeData, .aiModel, .app, .appData:
             false
         }
     }

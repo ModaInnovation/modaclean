@@ -91,7 +91,7 @@ struct MainView: View {
                     if model.page == .folders {
                         FolderDetail(model: model)
                     } else if model.page == .apps {
-                        AppDetail(model: model)
+                        AppDetail(model: model) { sheet = .uninstall($0) }
                     } else {
                         DetailView(model: model) { sheet = .rescue($0) }
                     }
