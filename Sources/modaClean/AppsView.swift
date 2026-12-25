@@ -10,10 +10,12 @@ struct AppsView: View {
     @Bindable var apps: AppsModel
     let searchTrigger: Int
     @State private var hovered: MapTile?
-    @AppStorage("hideAppsAccessHint") private var hideAccessHint = false
+    @AppStorage("hideDiskAccessGuide") private var hideAccessHint = false
     @FocusState private var focus: Field?
 
     private enum Field { case list, search }
+    /// The steps take the map’s place while the user is turning on access.
+    private var guiding: Bool { model.access.asked && !model.access.granted && !hideAccessHint }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -31,6 +33,7 @@ struct AppsView: View {
                     onAction: { model.rescan() }
                 )
                 .frame(maxHeight: .infinity)
+                beforeScan
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -66,6 +69,13 @@ struct AppsView: View {
         .padding(.bottom, 10)
     }
 
+    @ViewBuilder private var beforeScan: some View {
+        if !model.access.granted, !hideAccessHint {
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
+                .padding(18)
+        }
+    }
+
     private var scanning: some View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large)
@@ -83,15 +93,10 @@ struct AppsView: View {
     private func results(_ result: AppsResult) -> some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                if !result.fullDiskAccess, !hideAccessHint {
-                    ModaInlineBanner(
-                        message: tr("带「+」的应用有一部分读不到。打开「完全磁盘访问权限」后重新扫描，就能算全。", "Apps marked + are partly unreadable. Turn on Full Disk Access, then scan again."),
-                        actionTitle: tr("打开系统设置", "Open System Settings"),
-                        onAction: openFullDiskAccess,
-                        onDismiss: { hideAccessHint = true }
-                    )
+                if !result.fullDiskAccess, !model.access.granted, !hideAccessHint {
+                    ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
                 }
-                if apps.map.first.map({ $0.tiles.count > 1 }) == true {
+                if !guiding, apps.map.first.map({ $0.tiles.count > 1 }) == true {
                     VStack(alignment: .leading, spacing: 0) {
                         SpaceMap(blocks: apps.map, model: model, hovered: $hovered) { tile in
                             model.open(tile)
@@ -169,10 +174,6 @@ struct AppsView: View {
     private func toggle(_ app: InstalledApp) {
         if check(app) == .on { model.set(app.caches, false) } else { model.set(app.caches.filter { $0.verdict == .safe }, true) }
     }
-}
-
-@MainActor func openFullDiskAccess() {
-    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
 }
 
 struct AppIcon: View {
@@ -337,6 +338,9 @@ struct AppDetail: View {
                 section(tr("数据", "Data"), app.dataSize, counted, shared: app.shared)
                 if missing > 0 {
                     hint(tr("另有 \(missing) 个位置没有读取权限，未统计。", "\(missing) more location\(missing == 1 ? "" : "s") can’t be read and \(missing == 1 ? "isn’t" : "aren’t") counted."))
+                    if !model.access.granted {
+                        Button(tr("去打开权限", "Turn on access")) { model.access.openSettings(from: model.page) }.buttonStyle(ActionStyle(size: .small))
+                    }
                 }
                 hint(tr("数据里可能有设置、登录状态和聊天记录，只在卸载时由你选择要不要移走。", "Data can include settings, sign-ins, and messages. It only goes if you choose it when uninstalling."))
             }

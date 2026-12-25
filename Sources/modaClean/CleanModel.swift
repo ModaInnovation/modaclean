@@ -338,6 +338,7 @@ final class CleanModel {
     let space: SpaceModel
     /// Installed apps and what each one keeps in the Library.
     let apps: AppsModel
+    let access: DiskAccess
 
     // MARK: - Derived Active Summary
 
@@ -385,7 +386,8 @@ final class CleanModel {
         options: ScanOptions = ScanOptions(),
         support: URL = Cleaner.defaultSupport,
         cleaner: Cleaner? = nil,
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        access: DiskAccess? = nil
     ) {
         self.store = store
         self.macStore = macStore
@@ -395,6 +397,7 @@ final class CleanModel {
         self.defaults = defaults
         space = SpaceModel(options: options)
         apps = AppsModel(options: options, support: support)
+        self.access = access ?? DiskAccess(defaults: defaults)
 
         if let rawMode = defaults?.string(forKey: Self.modeKey), let savedMode = CleanMode(rawValue: rawMode) {
             self.mode = savedMode
@@ -479,10 +482,31 @@ final class CleanModel {
         }
         refreshDerived()
 
+        access.monitor.onGranted = { [weak self] _ in self?.countWhatWasMissing() }
+        // Back from turning on Full Disk Access: return to the same page and finish the job.
+        if comeBack() { return }
+
         guard autoScanOnLaunch else { return }
         let activeDate = mode == .mac ? macScannedAt : devScannedAt
         if let activeDate, -activeDate.timeIntervalSinceNow < Self.refreshInterval { return }
         rescan()
+    }
+
+    private func comeBack() -> Bool {
+        guard let back = access.takeReturnPage() else { return false }
+        mode = .mac
+        page = back
+        if back != .general { rescan() }
+        return true
+    }
+
+    /// Access came on while the app was open, so results made without it are out of date.
+    private func countWhatWasMissing() {
+        // macOS can take a moment after launch to apply the switch, so this may still be the way back.
+        if !access.asked, comeBack() { return }
+        access.forgetPage()
+        if page == .folders, space.result?.fullDiskAccess == false { rescan() }
+        if page == .apps, apps.result?.fullDiskAccess == false { rescan() }
     }
 
     func setAutoScanOnLaunch(_ on: Bool) {

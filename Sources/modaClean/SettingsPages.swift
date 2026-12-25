@@ -86,6 +86,7 @@ struct GeneralPage: View {
                     .accessibilityLabel(tr("检查桌面、文稿和下载", "Include Desktop, Documents, and Downloads"))
                 }
             }
+            ModaSettingsSection(tr("权限", "Permissions")) { DiskAccessGuide(model: model) }
             ModaSettingsSection(tr("备份", "Backups")) {
                 let backups = model.backups
                 ModaSettingRow(
