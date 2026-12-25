@@ -1146,13 +1146,13 @@ final class CleanModel {
         }
     }
 
-    /// Puts back everything one uninstall moved. The app goes first, since its data is no use without it.
+    /// Puts back everything one uninstall moved. Each item stands alone: when the app has been installed again,
+    /// its old data must still come back.
     func restoreUninstall(_ records: [CleanRecord]) async -> String? {
         var problem: String?
         for record in records.sorted(by: { ($0.kind == .app ? 0 : 1) < ($1.kind == .app ? 0 : 1) }) {
             guard let failure = await restore(record) else { continue }
             problem = problem ?? "\(Wording.title(record)): \(failure)"
-            if record.kind == .app { break }
         }
         if apps.result != nil { apps.scan() }
         return problem

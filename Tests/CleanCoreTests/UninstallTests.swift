@@ -92,6 +92,26 @@ final class UninstallTests: Fixture {
         XCTAssertFalse(FileManager.default.fileExists(atPath: bin.path))
     }
 
+    func testAnotherReleaseChannelDoesNotCountAsRunning() throws {
+        try seed()
+        let beta = quiet([RunningAppInfo(name: "Tool Beta", bundleIdentifier: "com.acme.tool.beta")])
+        guard case .done = cleaner(beta).uninstall(try app().uninstallItems[0], related: [])[0] else { return XCTFail() }
+    }
+
+    func testStoppingLeavesTheRestAndSaysSo() throws {
+        try seed()
+        let tool = try app(), early = cleaner()
+        XCTAssertEqual(early.uninstall(tool.uninstallItems[0], related: related(tool)) { if case .started = $0 { early.stop() } }, [.failed("cancelled")])
+        XCTAssertTrue(exists("apps/Tool.app"))
+
+        let late = cleaner()
+        let outcomes = late.uninstall(tool.uninstallItems[0], related: related(tool)) { if case .finished = $0 { late.stop() } }
+        XCTAssertFalse(exists("apps/Tool.app"))
+        XCTAssertEqual(outcomes.count, tool.uninstallItems.count)
+        XCTAssertTrue(outcomes.dropFirst().allSatisfy { $0 == .failed("cancelled") })
+        for item in related(tool) { XCTAssertTrue(FileManager.default.fileExists(atPath: item.path), item.path) }
+    }
+
     func testRefusesAnythingTheAppDoesNotSolelyOwn() throws {
         try seed()
         try install("apps/Other.app", "com.acme.other")

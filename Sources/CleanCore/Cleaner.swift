@@ -143,8 +143,10 @@ public final class Cleaner: @unchecked Sendable {
             try FileManager.default.trashItem(at: url, resultingItemURL: &result)
         } catch let error as CocoaError {
             switch error.code {
-            case .featureUnsupported, .fileWriteVolumeReadOnly, .fileWriteNoPermission:
+            case .featureUnsupported, .fileWriteVolumeReadOnly:
                 throw CleanFailure(message: "noTrash")
+            case .fileWriteNoPermission:
+                throw CleanFailure(message: "denied")
             default:
                 throw error
             }

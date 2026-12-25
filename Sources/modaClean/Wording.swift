@@ -341,7 +341,8 @@ enum Wording {
     static func failure(_ message: String) -> String {
         switch message {
         case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
-        case "cancelled": tr("已取消，原文件夹没有动", "Cancelled, and the original wasn’t touched")
+        case "cancelled": tr("已停止，留在原处", "Stopped, so it was left in place")
+        case "denied": tr("macOS 不允许移动它，没有动。打开「完全磁盘访问权限」后可以再试。", "macOS didn’t allow moving it, so it was left alone. Turn on Full Disk Access and try again.")
         case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
         case "noTrash": tr("此卷宗不支持废纸篓，未删除任何文件。", "This volume doesn’t have a Trash, so nothing was deleted.")
         default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")

@@ -759,6 +759,45 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.apps.visible.last?.cacheSize, 120_000_000)
     }
 
+    func testOldDataComesBackEvenWhenTheAppWasInstalledAgain() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/modaclean-uninstall-\(UUID().uuidString)"), files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        func install() throws {
+            let contents = root.appendingPathComponent("apps/Tool.app/Contents")
+            try files.createDirectory(at: contents, withIntermediateDirectories: true)
+            try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.acme.tool"], format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        }
+        let data = root.appendingPathComponent("home/Library/Application Support/com.acme.tool"), bin = root.appendingPathComponent("bin")
+        try install()
+        for folder in [data, bin] { try files.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try Data("kept".utf8).write(to: data.appendingPathComponent("db"))
+
+        var options = ScanOptions()
+        options.home = root.appendingPathComponent("home").path
+        options.applicationFolders = [root.appendingPathComponent("apps").path]
+        options.runningAppsOverride = []
+        let support = root.appendingPathComponent("support")
+        let cleaner = Cleaner(options: options, support: support) { file in
+            let target = bin.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.moveItem(at: file, to: target)
+            return target
+        }
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, cleaner: cleaner)
+        let result = try XCTUnwrap(AppsScanner(options: options, support: support, fullDiskAccess: true).run())
+        model.mode = .mac
+        model.page = .apps
+        model.apps.show(result, date: Date())
+        await model.uninstall(result.apps[0], picked: [data.path])
+        XCTAssertFalse(files.fileExists(atPath: data.path))
+        XCTAssertTrue(model.apps.visible.isEmpty)
+        XCTAssertEqual(HistoryView.rows(model.history).count, 1)
+
+        try install()
+        let problem = await model.restoreUninstall(model.history)
+        XCTAssertNotNil(problem, "the new copy stays, and we say why the old one didn’t come back")
+        XCTAssertEqual(try String(contentsOf: data.appendingPathComponent("db"), encoding: .utf8), "kept")
+    }
+
     func testAnUninstallIsOneHistoryRow() {
         let batch = UUID()
         func record(_ kind: Kind, _ label: String, _ batch: UUID?) -> CleanRecord {

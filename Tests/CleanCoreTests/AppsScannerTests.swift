@@ -53,6 +53,13 @@ final class AppsScannerTests: Fixture {
         }
     }
 
+    func testFirefoxEditionsShareTheirProfiles() {
+        let both = AppMatcher([.init(bundleID: "org.mozilla.firefox", names: ["Firefox"]), .init(bundleID: "org.mozilla.firefoxdeveloperedition", names: ["Firefox Developer Edition"])])
+        XCTAssertEqual(both.owners(of: "Firefox"), [0, 1])
+        XCTAssertEqual(AppMatcher([.init(bundleID: "org.mozilla.nightly", names: ["Firefox Nightly"])]).owners(of: "Firefox"), [0])
+        XCTAssertEqual(AppMatcher([.init(bundleID: "com.acme.tool", names: ["Tool"])]).owners(of: "Firefox"), [])
+    }
+
     func testLongestBundleIDWins() {
         let matcher = AppMatcher([.init(bundleID: "com.acme.tool", names: ["Tool"]), .init(bundleID: "com.acme.tool.pro", names: ["Tool Pro"])])
         XCTAssertEqual(matcher.owners(of: "com.acme.tool.pro.helper"), [1])

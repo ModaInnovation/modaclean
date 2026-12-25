@@ -88,7 +88,7 @@ struct Activity {
     func isRunning(app path: String, bundleID: String) -> Bool {
         let id = bundleID.lowercased()
         return runningApps.contains((path as NSString).lastPathComponent)
-            || runningAppInfos.contains { $0.bundleIdentifier.map { $0.lowercased() == id || $0.lowercased().hasPrefix(id + ".") } ?? false }
+            || runningAppInfos.contains { $0.bundleIdentifier.map { AppMatcher.belongs($0.lowercased(), to: id) } ?? false }
             || user(of: path) != nil
     }
 

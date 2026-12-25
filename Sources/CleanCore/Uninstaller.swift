@@ -37,13 +37,13 @@ extension Cleaner {
         let matcher = AppsScanner.matcher(installed), target = installed.firstIndex { $0.app.path == app.path }
         let approved = related.map { ($0, approve($0, for: app, matcher: matcher, target: target)) }
 
-        var outcomes = [move(app)]
+        var outcomes = [isStopped ? .failed("cancelled") : move(app)]
         onEvent(.finished(app, outcomes[0]))
         guard case .done = outcomes[0] else { return outcomes }
         for (item, fresh) in approved {
-            if isStopped { break }
             onEvent(.started(item))
-            let outcome = fresh.map(move) ?? .skipped(Identity(item.path) == nil ? .missing : .notAllowed)
+            // Stopping leaves the rest in place, and the summary says so.
+            let outcome = isStopped ? .failed("cancelled") : fresh.map(move) ?? .skipped(Identity(item.path) == nil ? .missing : .notAllowed)
             onEvent(.finished(item, outcome))
             outcomes.append(outcome)
         }
