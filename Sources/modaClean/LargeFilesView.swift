@@ -108,7 +108,7 @@ struct LargeFilesView: View {
                             item: item,
                             share: Double(item.size) / Double(maxSize),
                             selected: model.isSelected(item),
-                            selectable: true,
+                            selectable: model.canSelect(item),
                             focused: model.focused == item.path,
                             showQuickLook: true,
                             useTotalSize: true,
@@ -131,7 +131,7 @@ struct LargeFilesView: View {
             .onKeyPress(.upArrow) { model.move(-1); return .handled }
             .onKeyPress(.downArrow) { model.move(1); return .handled }
             .onKeyPress(.space) {
-                guard let item = model.focusedItem else { return .ignored }
+                guard let item = model.focusedItem, model.canSelect(item) else { return .ignored }
                 model.toggle(item)
                 return .handled
             }

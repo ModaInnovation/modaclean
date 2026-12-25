@@ -18,6 +18,8 @@ public final class LargeFileScanner: @unchecked Sendable {
     private var stats = ScanStats()
     private var found: [Item] = []
     private var nextID = 0
+    private let repoLock = NSLock()
+    private var repoCache: [String: Repository] = [:]
     private let started = DispatchTime.now()
 
     public init(
@@ -44,6 +46,7 @@ public final class LargeFileScanner: @unchecked Sendable {
         let homeDevice = homeID.device
         let rescuedPath = support + "/Rescued"
         let floor = max(1, options.largeMinBytes)
+        repoLock.withLock { repoCache = [:] }
 
         stack = [(home, true, nil)]
 
@@ -126,6 +129,19 @@ public final class LargeFileScanner: @unchecked Sendable {
                     } else {
                         freed = entry.allocated
                     }
+                    var verdict: Verdict = .review
+                    var reasons: [Reason] = [.largeFile]
+                    if let enclosing = Scanner.enclosingRepository(canonical) {
+                        let protection = GitInspector.enclosingProtectionReasons(
+                            for: canonical,
+                            in: enclosing,
+                            inspectRepo: { self.inspectCached($0, style: $1) }
+                        )
+                        if !protection.isEmpty {
+                            verdict = .keep
+                            reasons = Judge.merge(protection)
+                        }
+                    }
                     let item = condition.withLock { () -> Item in
                         let idNum = nextID
                         nextID += 1
@@ -143,8 +159,8 @@ public final class LargeFileScanner: @unchecked Sendable {
                             accessed: id.accessed,
                             mainType: ext.isEmpty ? nil : ext,
                             fileKind: FileCategory.categorize(extension: ext),
-                            verdict: .review,
-                            reasons: [.largeFile]
+                            verdict: verdict,
+                            reasons: reasons
                         )
                         found.append(item)
                         return item
@@ -191,6 +207,23 @@ public final class LargeFileScanner: @unchecked Sendable {
             condition.broadcast()
         }
         condition.unlock()
+    }
+
+    private func inspectCached(_ repoPath: String, style: Repository.Style) -> Repository {
+        if let existing = repoLock.withLock({ repoCache[repoPath] }) { return existing }
+        let inspected: Repository
+        if let git = GitInspector.shared {
+            inspected = git.inspect(repoPath, style)
+        } else {
+            var failed = Repository(path: repoPath)
+            failed.failed = true
+            inspected = failed
+        }
+        return repoLock.withLock {
+            if let existing = repoCache[repoPath] { return existing }
+            repoCache[repoPath] = inspected
+            return inspected
+        }
     }
 
     private func add(_ progress: inout ScanStats) {

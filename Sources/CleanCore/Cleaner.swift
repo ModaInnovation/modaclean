@@ -124,7 +124,11 @@ public final class Cleaner: @unchecked Sendable {
     var archiver = "/usr/bin/aa"
     var siblingStageOverride = false
     private let eraser = OperationQueue()
-    private let stopped = Atomic(false)
+    let stopped = Atomic(false)
+    var isStopped: Bool { stopped.load(ordering: .relaxed) }
+    let activeLock = NSLock()
+    var activeProcess: Process?
+    var activeScanner: Scanner?
     private let leftovers: [URL]
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
@@ -188,7 +192,12 @@ public final class Cleaner: @unchecked Sendable {
         return outcomes
     }
 
-    public func stop() { stopped.store(true, ordering: .relaxed) }
+    public func stop() {
+        stopped.store(true, ordering: .relaxed)
+        let (process, scanner) = activeLock.withLock { (activeProcess, activeScanner) }
+        if let process, process.isRunning { process.terminate() }
+        scanner?.cancel()
+    }
 
     private static func inferSource(for item: Item) -> CleanSource {
         switch item.kind {
@@ -260,8 +269,11 @@ public final class Cleaner: @unchecked Sendable {
                 if freshMod.timeIntervalSince(prevMod) > 1 { return .changed }
             }
             if fresh.files != item.files || fresh.size != item.size { return .changed }
-            if item.verdict == .safe, fresh.unreadable > 0 { return .changed }
-            if item.verdict == .review, fresh.unreadable == 0 { return .changed }
+            let isCostly = MacJunkScanner.isCostlyCache(path: item.path, home: home)
+            let hadUnreadable = item.reasons.contains { if case .unreadable = $0 { return true }; return false }
+            let hadCostly = item.reasons.contains(.costly)
+            if (fresh.unreadable > 0) != hadUnreadable || isCostly != hadCostly { return .changed }
+            if item.verdict == .review, !hadUnreadable, !hadCostly { return .changed }
             return nil
         case .appLog:
             let activeLog: String? = identity.isDirectory
@@ -292,12 +304,17 @@ public final class Cleaner: @unchecked Sendable {
             if identity.isDirectory {
                 let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader)
                 guard !fresh.hasSymlinkEscape else { return .notAllowed }
-                if let prevMod = item.modified, abs(identity.modified.timeIntervalSince(prevMod)) > 1 { return .changed }
+                let freshMod = fresh.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(fresh.newest)) : identity.modified
+                if let prevMod = item.modified, abs(freshMod.timeIntervalSince(prevMod)) > 1 { return .changed }
                 if fresh.files != item.files || fresh.size != item.size { return .changed }
             } else {
                 if let prevMod = item.modified, abs(identity.modified.timeIntervalSince(prevMod)) > 1 { return .changed }
                 let size = DirectoryReader.allocatedSize(item.path) ?? -1
                 if size != item.size { return .changed }
+                if item.kind == .largeFile, let enclosing = Scanner.enclosingRepository(item.path),
+                   !GitInspector.enclosingProtectionReasons(for: item.path, in: enclosing).isEmpty {
+                    return .changed
+                }
             }
             return nil
         case .trashItem:
@@ -342,25 +359,18 @@ public final class Cleaner: @unchecked Sendable {
                         return .changed
                     }
                 }
-                if let enclosing = Scanner.enclosingRepository(item.path) {
-                    guard let git = GitInspector.shared else { return .changed }
-                    let subtree = git.inspectSubtree(item.path, in: enclosing)
-                    if subtree.failed || subtree.modified > 0 || subtree.untracked > 0 { return .changed }
-                    if subtree.tracked {
-                        let style: Repository.Style = Scanner.isLinkedWorktree(enclosing) ? .linked : .standalone
-                        let parentRepo = git.inspect(enclosing, style)
-                        if parentRepo.failed || parentRepo.missingOrigin != nil
-                            || (parentRepo.remote == nil && !parentRepo.linked)
-                            || parentRepo.stashes > 0 || parentRepo.hidden > 0
-                            || (parentRepo.localCommits > 0 && !parentRepo.merged) {
-                            return .changed
-                        }
-                    }
+                if let enclosing = Scanner.enclosingRepository(item.path),
+                   !GitInspector.enclosingProtectionReasons(for: item.path, in: enclosing).isEmpty {
+                    return .changed
                 }
             } else {
                 if let prevMod = item.modified, abs(identity.modified.timeIntervalSince(prevMod)) > 1 { return .changed }
                 let size = DirectoryReader.allocatedSize(item.path) ?? -1
                 if size != item.size { return .changed }
+                if let enclosing = Scanner.enclosingRepository(item.path),
+                   !GitInspector.enclosingProtectionReasons(for: item.path, in: enclosing).isEmpty {
+                    return .changed
+                }
             }
             return nil
         }
@@ -392,7 +402,7 @@ public final class Cleaner: @unchecked Sendable {
         }
     }
 
-    func rescan(_ item: Item) -> ScanResult? {
+    func rescan(_ item: Item, cancellable: Bool = false) -> ScanResult? {
         var options = options
         if item.kind == .folderItem {
             var proxy = item
@@ -401,7 +411,20 @@ public final class Cleaner: @unchecked Sendable {
         } else {
             options.targets = [item]
         }
-        return Scanner(options: options).run()
+        guard cancellable else { return Scanner(options: options).run() }
+        let scanner = Scanner(options: options)
+        let registered = activeLock.withLock { () -> Bool in
+            if isStopped { return false }
+            activeScanner = scanner
+            return true
+        }
+        guard registered else { return nil }
+        defer {
+            activeLock.withLock {
+                if activeScanner === scanner { activeScanner = nil }
+            }
+        }
+        return scanner.run()
     }
 
     /// Independent authorization gate guarding against forged or stale scan results.
@@ -412,7 +435,7 @@ public final class Cleaner: @unchecked Sendable {
               Scanner.canonical(path) == path,
               path != home,
               !home.hasPrefix(path + "/"),
-              !SafetyPolicy.isDeniedPath(path, home: home, support: support.path),
+              item.kind == .cache || !SafetyPolicy.isDeniedPath(path, home: home, support: support.path),
               let outer = Identity(folder), outer.device == identity.device else {
             return false
         }
@@ -452,7 +475,7 @@ public final class Cleaner: @unchecked Sendable {
             if top.lowercased() == "firefox" { return false }
             if components.count == 1, SafetyPolicy.browserContainerNames.contains(top) { return false }
             if SafetyPolicy.isAllowedBrowserCachePath(path, cachesRoot: cachesRoot) { return false }
-            guard !SafetyPolicy.isDeniedCacheName(top) else { return false }
+            guard !SafetyPolicy.isDeniedCacheName(top), !SafetyPolicy.isDeniedCacheName(relative) else { return false }
             return !SafetyPolicy.isDeniedCacheName(name)
         case .browserCache:
             let cachesRoot = Scanner.canonical(home + "/Library/Caches")
@@ -516,7 +539,15 @@ public final class Cleaner: @unchecked Sendable {
 
     public func resume() {
         for folder in leftovers {
-            if folder.lastPathComponent.hasPrefix("pending-") { _ = try? trash(folder) } else { Self.eraseTree(folder.path) }
+            if folder.lastPathComponent.hasPrefix("pending-trash-") {
+                let children = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+                for child in children { _ = try? trash(child) }
+                rmdir(folder.path)
+            } else if folder.lastPathComponent.hasPrefix("pending-") {
+                _ = try? trash(folder)
+            } else {
+                Self.eraseTree(folder.path)
+            }
         }
     }
 
@@ -659,10 +690,45 @@ public final class Cleaner: @unchecked Sendable {
             GitInspector.shared?.reconnect(links, in: item.path)
             throw CleanFailure(message: "changed")
         }
+        let parentFolder = (item.path as NSString).deletingLastPathComponent
+        var parentStat = stat()
+        let parentKnown = stat(parentFolder, &parentStat) == 0
+        let sameVolumeAsSupport = Identity(support.deletingLastPathComponent().path)?.device == live.device
+        let stageParent = sameVolumeAsSupport
+            ? staging.appendingPathComponent("pending-trash-" + id.uuidString)
+            : URL(fileURLWithPath: parentFolder).appendingPathComponent(".modaclean-trash-" + id.uuidString)
+        do {
+            try FileManager.default.createDirectory(at: stageParent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            GitInspector.shared?.reconnect(links, in: item.path)
+            throw error
+        }
+        let canonicalStageParent = Scanner.canonical(stageParent.path)
+        let stagedPath = canonicalStageParent + "/" + (item.path as NSString).lastPathComponent
+        defer { rmdir(canonicalStageParent) }
+        do {
+            try Self.move(item.path, stagedPath)
+        } catch {
+            GitInspector.shared?.reconnect(links, in: item.path)
+            throw error
+        }
+        guard let stagedID = Identity(stagedPath),
+              !stagedID.isSymlink,
+              stagedID.inode == item.inode,
+              stagedID.device == live.device else {
+            try? Self.move(stagedPath, item.path)
+            GitInspector.shared?.reconnect(links, in: item.path)
+            throw CleanFailure(message: "changed")
+        }
         do {
             if archive != nil { History(support).append(record) }
-            record.trashPath = try trash(URL(fileURLWithPath: item.path)).path
-        } catch where Identity(item.path)?.inode == item.inode {
+            record.trashPath = try trash(URL(fileURLWithPath: stagedPath)).path
+        } catch where Identity(stagedPath)?.inode == item.inode {
+            try? Self.move(stagedPath, item.path)
+            if parentKnown {
+                var times = [parentStat.st_atimespec, parentStat.st_mtimespec]
+                utimensat(AT_FDCWD, parentFolder, &times, 0)
+            }
             GitInspector.shared?.reconnect(links, in: item.path)
             throw error
         } catch {
@@ -683,10 +749,12 @@ public final class Cleaner: @unchecked Sendable {
         let folder = (record.path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         errno = 0
-        let mine = record.trashPath.flatMap(Identity.init)?.inode == record.inode
-        let moved = mine && renamex_np(record.trashPath!, record.path, UInt32(RENAME_EXCL)) == 0, code = errno
+        let mine = record.trashPath.flatMap(Identity.init).map { !$0.isSymlink && $0.inode == record.inode } ?? false
+        let moved = mine && renamex_np(record.trashPath!, record.path, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0, code = errno
         if moved {
             // Restored directly from Trash.
+        } else if !moved && code == ELOOP {
+            throw RestoreFailure.denied
         } else if let archive = record.archive, FileManager.default.fileExists(atPath: archive) {
             try unpack(archive, to: record.path)
         } else {
@@ -723,11 +791,13 @@ extension Item {
                 default: false
                 }
             }
-        case .appCache, .browserCache, .appLog:
+        case .browserCache:
             !reasons.contains { reason in
                 if case .unreadable = reason { return true }
                 return false
             }
+        case .appCache, .appLog:
+            false
         case .temporary:
             reasons == [.leftover]
         case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem:

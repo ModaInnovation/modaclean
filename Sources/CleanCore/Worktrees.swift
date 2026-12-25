@@ -66,8 +66,8 @@ extension GitInspector {
         guard let record = Scanner.gitFolder(of: path), let text = try? String(contentsOfFile: record + "/gitdir", encoding: .utf8) else { return false }
         let target = text.trimmingCharacters(in: .whitespacesAndNewlines)
         // 新版 Git 可以存相对路径，相对的是记录自己所在的位置。
-        let full = target.hasPrefix("/") ? target : ((record + "/" + target) as NSString).standardizingPath
-        return Scanner.canonical(full) == Scanner.canonical(path + "/.git")
+        let full = Scanner.canonical(target.hasPrefix("/") ? target : record + "/" + target)
+        return full == Scanner.canonical(path + "/.git")
     }
 
     /// 分支已经在别处检出或往前走了，就保持脱离状态，不强行抢占。
@@ -80,18 +80,21 @@ extension GitInspector {
 
     /// 借一个空目录登记新记录，再把它指到放回来的文件夹。只写 .git 和暂存区，不改用户的文件。
     private func register(_ link: WorktreeLink, _ path: String) -> Bool {
-        let spare = FileManager.default.temporaryDirectory.appendingPathComponent("modaclean-" + UUID().uuidString)
-        let folder = spare.appendingPathComponent((path as NSString).lastPathComponent).path
-        defer { try? FileManager.default.removeItem(at: spare) }
-        guard !definesPrograms(link.common), (try? FileManager.default.createDirectory(at: spare, withIntermediateDirectories: true)) != nil,
-              run(link.common, ["worktree", "add", "--no-checkout", "--detach", folder, link.commit]) != nil,
+        let rawSpare = FileManager.default.temporaryDirectory.appendingPathComponent("modaclean-" + UUID().uuidString)
+        guard !definesPrograms(link.common), (try? FileManager.default.createDirectory(at: rawSpare, withIntermediateDirectories: true)) != nil else { return false }
+        let spare = Scanner.canonical(rawSpare.path)
+        let canonicalPath = Scanner.canonical(path)
+        let folder = spare + "/" + (canonicalPath as NSString).lastPathComponent
+        defer { try? FileManager.default.removeItem(atPath: spare) }
+        guard run(link.common, ["worktree", "add", "--no-checkout", "--detach", folder, link.commit]) != nil,
               let record = Scanner.gitFolder(of: folder) else { return false }
+        let canonicalRecord = Scanner.canonical(record)
         // 只改刚登记的这一条。`worktree repair` 会顺手改动仓库里的其他记录，不能用。
         do {
-            try Data((path + "/.git\n").utf8).write(to: URL(fileURLWithPath: record + "/gitdir"), options: .atomic)
-            try Data("gitdir: \(record)\n".utf8).write(to: URL(fileURLWithPath: path + "/.git"), options: .atomic)
+            try Data((canonicalPath + "/.git\n").utf8).write(to: URL(fileURLWithPath: canonicalRecord + "/gitdir"), options: .atomic)
+            try Data("gitdir: \(canonicalRecord)\n".utf8).write(to: URL(fileURLWithPath: canonicalPath + "/.git"), options: .atomic)
         } catch { return false }
-        return owns(path) && run(path, ["reset", "--quiet", "--mixed"]) != nil
+        return owns(canonicalPath) && run(canonicalPath, ["reset", "--quiet", "--mixed"]) != nil
     }
 
     /// 只有工作树自己引用的提交，记录一清就会被 Git 回收，给它留个引用。

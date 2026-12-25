@@ -73,10 +73,13 @@ struct GitInspector {
         guard directory.hasPrefix(repository + "/"), !definesPrograms(repository) else {
             return SubtreeStatus(failed: true)
         }
+        let isRegularFile = Identity(directory)?.isRegularFile == true
         let rel = String(directory.dropFirst(repository.count + 1))
         let tracked = hasTrackedFiles(directory, in: repository)
         guard let data = run(repository, [
-            "status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
+            "status", "--porcelain=v2",
+            isRegularFile ? "--untracked-files=all" : "--untracked-files=normal",
+            "--ignore-submodules=dirty", "-z",
             "--", ":(top,icase,literal)" + rel,
         ]) else {
             return SubtreeStatus(tracked: tracked, failed: true)
@@ -97,6 +100,43 @@ struct GitInspector {
             }
         }
         return result
+    }
+
+    static func enclosingProtectionReasons(
+        for path: String,
+        in enclosingRepository: String
+    ) -> [Reason] {
+        guard let git = GitInspector.shared else { return [.unchecked] }
+        return enclosingProtectionReasons(for: path, in: enclosingRepository) { git.inspect($0, $1) }
+    }
+
+    static func enclosingProtectionReasons(
+        for path: String,
+        in enclosingRepository: String,
+        inspectRepo: (String, Repository.Style) -> Repository
+    ) -> [Reason] {
+        guard let git = GitInspector.shared else { return [.unchecked] }
+        let subtree = git.inspectSubtree(path, in: enclosingRepository)
+        if subtree.failed { return [.unchecked] }
+        var reasons: [Reason] = []
+        if subtree.modified > 0 { reasons.append(.uncommitted(subtree.modified)) }
+        if subtree.untracked > 0 { reasons.append(.untracked(subtree.untracked)) }
+        if subtree.tracked {
+            let style: Repository.Style = Scanner.isLinkedWorktree(enclosingRepository) ? .linked : .standalone
+            let parentRepo = inspectRepo(enclosingRepository, style)
+            if parentRepo.failed { reasons.append(.unchecked) }
+            if let missing = parentRepo.missingOrigin {
+                reasons.append(.originMissing(missing))
+            } else if parentRepo.remote == nil && !parentRepo.linked {
+                reasons.append(.noRemote)
+            }
+            if parentRepo.stashes > 0 { reasons.append(.stashes(parentRepo.stashes)) }
+            if parentRepo.hidden > 0 { reasons.append(.hiddenChanges(parentRepo.hidden)) }
+            if parentRepo.localCommits > 0 && !parentRepo.merged {
+                reasons.append(.localCommits(parentRepo.localCommits))
+            }
+        }
+        return reasons
     }
 
     /// 仓库自带的过滤程序会在比对文件内容时被执行，命令行参数无法可靠地逐个关掉。

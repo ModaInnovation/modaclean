@@ -219,7 +219,8 @@ public final class MacJunkScanner: @unchecked Sendable {
                 identity: id,
                 rootDevice: rootDevice,
                 activity: activity,
-                reader: reader
+                reader: reader,
+                costly: Self.isCostlyCache(path: canonical, home: home)
             ) {
                 items.append(item)
                 onEvent(.item(item))
@@ -290,11 +291,12 @@ public final class MacJunkScanner: @unchecked Sendable {
             let subPath = containerPath + "/" + sub
             guard let id = Identity(subPath), !id.isSymlink, id.isDirectory, id.device == rootDevice else { continue }
             let canonical = Scanner.canonical(subPath)
+            let relative = containerName + "/" + sub
             guard SafetyPolicy.isInsideRoot(canonical, root: cachesRoot),
                   !SafetyPolicy.isDeniedCacheName(sub),
+                  !SafetyPolicy.isDeniedCacheName(relative),
                   !SafetyPolicy.isDeniedPath(canonical, home: home, support: support),
                   seenPaths.insert(canonical).inserted else { continue }
-            let relative = containerName + "/" + sub
             if let spec = SafetyPolicy.browserCaches.first(where: { $0.relativePath == relative }) {
                 if let item = buildCacheItem(
                     path: canonical,
@@ -336,7 +338,8 @@ public final class MacJunkScanner: @unchecked Sendable {
         activity: Activity,
         reader: DirectoryReader,
         browserBundleIDs: [String] = [],
-        browserNames: [String] = []
+        browserNames: [String] = [],
+        costly: Bool = false
     ) -> Item? {
         let measured = Self.measureTree(path, rootDevice: rootDevice, reader: reader) { isCancelled }
         stats.files += measured.files
@@ -351,8 +354,9 @@ public final class MacJunkScanner: @unchecked Sendable {
         if let app = activity.runningApp(forCacheName: cacheName, path: path, browserBundleIDs: browserBundleIDs, browserNames: browserNames) {
             reasons.append(.appRunning(app))
             verdict = .inUse
-        } else if measured.unreadable > 0 {
-            reasons.append(.unreadable(measured.unreadable))
+        } else if measured.unreadable > 0 || costly {
+            if measured.unreadable > 0 { reasons.append(.unreadable(measured.unreadable)) }
+            if costly { reasons.append(.costly) }
             reasons.append(kind == .browserCache ? .browserCache : .appCache)
             verdict = .review
         } else {
@@ -497,7 +501,7 @@ public final class MacJunkScanner: @unchecked Sendable {
             }
 
             guard !isCancelled, measured.size > 0 else { continue }
-            let modifiedDate = id.modified
+            let modifiedDate = entry.isDir && measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : id.modified
             let age = now.timeIntervalSince(modifiedDate)
             let reasons: [Reason]
             let verdict: Verdict
@@ -614,6 +618,17 @@ public final class MacJunkScanner: @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    static func isCostlyCache(path: String, home: String) -> Bool {
+        let canonical = Scanner.canonical(path)
+        let cleanHome = Scanner.canonical(home)
+        for cache in Places.caches(home: cleanHome) where Scanner.canonical(cache.path) == canonical {
+            if cache.costly || access(canonical + "/fuzz", F_OK) == 0 || Identity(canonical + "/fuzz") != nil {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func isSafeChildDirectory(_ path: String, expectedParent: String, home: String) -> Bool {
         guard let id = Identity(path), !id.isSymlink, id.isDirectory else { return false }
