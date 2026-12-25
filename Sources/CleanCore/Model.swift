@@ -119,6 +119,8 @@ public enum Reason: Codable, Hashable, Sendable {
     case inTrash
     case largeFile
     case customFolderEntry
+    /// Left out of Folder Sizes because macOS doesn’t allow reading it yet.
+    case notCounted
     // Safe to clean
     case regenerable
     case everythingPushed
@@ -145,7 +147,7 @@ public enum Reason: Codable, Hashable, Sendable {
             .inUse
         case .uncommitted, .untracked, .localCommits, .stashes, .hiddenChanges, .lendsObjects, .noRemote, .originMissing, .hasWorktrees, .unchecked:
             .keep
-        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .xcodeData, .sharedModelBlobs, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry:
+        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .xcodeData, .sharedModelBlobs, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry, .notCounted:
             .review
         case .regenerable, .everythingPushed, .merged, .leftover, .borrowsObjects, .appCache, .browserCache, .appLog, .oldInstaller:
             .safe

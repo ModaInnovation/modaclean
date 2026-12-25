@@ -217,37 +217,12 @@ struct CustomFolderView: View {
     private var breadcrumbsAndFilters: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.customBreadcrumbs.count > 1 || model.customRoots.count > 1 {
-                HStack(spacing: 8) {
-                    if model.canNavigateCustomParent {
-                        Button {
-                            model.navigateCustomParent()
-                        } label: {
-                            Label(tr("返回", "Back"), systemImage: "chevron.left")
-                        }
-                        .buttonStyle(ActionStyle(size: .small))
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            if model.customRoots.count > 1 {
-                                Button(tr("全部目录", "All folders")) { model.navigateCustomBreadcrumb(nil) }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(ModaTheme.accentText)
-                                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(ModaTheme.textTertiary)
-                            }
-                            ForEach(Array(model.customBreadcrumbs.enumerated()), id: \.element.path) { index, crumb in
-                                if index > 0 {
-                                    Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(ModaTheme.textTertiary)
-                                }
-                                let isLast = index == model.customBreadcrumbs.count - 1
-                                Button(crumb.name) { model.navigateCustomBreadcrumb(crumb.path) }
-                                    .buttonStyle(.plain)
-                                    .fontWeight(isLast ? .semibold : .regular)
-                                    .foregroundStyle(isLast ? ModaTheme.textPrimary : ModaTheme.accentText)
-                            }
-                        }
-                        .font(ModaTypography.caption)
-                    }
-                }
+                BreadcrumbBar(
+                    crumbs: (model.customRoots.count > 1 ? [(name: tr("全部目录", "All folders"), path: nil)] : [])
+                        + model.customBreadcrumbs.map { (name: $0.name, path: Optional($0.path)) },
+                    back: model.canNavigateCustomParent ? { model.navigateCustomParent() } : nil,
+                    open: { model.navigateCustomBreadcrumb($0) }
+                )
             }
 
             HStack(spacing: 8) {

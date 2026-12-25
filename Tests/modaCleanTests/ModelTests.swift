@@ -288,7 +288,8 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Page.adjacent(to: .overview, delta: -1, mode: .mac), .overview)
         XCTAssertEqual(Page.adjacent(to: .overview, delta: 1, mode: .mac), .macJunk)
         XCTAssertEqual(Page.adjacent(to: .macJunk, delta: 1, mode: .mac), .largeFiles)
-        XCTAssertEqual(Page.adjacent(to: .largeFiles, delta: 1, mode: .mac), .customFolder)
+        XCTAssertEqual(Page.adjacent(to: .largeFiles, delta: 1, mode: .mac), .folders)
+        XCTAssertEqual(Page.adjacent(to: .folders, delta: 1, mode: .mac), .customFolder)
         XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .mac), .history)
         XCTAssertEqual(Page.adjacent(to: .history, delta: 1, mode: .mac), .general)
         XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .mac), .general)
@@ -418,6 +419,17 @@ final class ModelTests: XCTestCase {
         demo.page = .customFolder
         demo.focused = customItems[0].path
         try await render(MainView(model: demo), true, "\(directory)/04-custom-folder-zh-dark.png", AppController.windowSize)
+
+        // 5. Folder Sizes, first level (zh-Hans Light) and inside Library (EN Dark)
+        demo.page = .folders
+        demo.space.show(folders(), date: now)
+        demo.focused = "/Users/demo/Projects"
+        try await render(MainView(model: demo), false, "\(directory)/05-folders-zh-light.png", AppController.windowSize)
+        ModaLocale.shared.preference = .english
+        demo.openFolder("/Users/demo/Library")
+        demo.focused = "/Users/demo/Library/Caches"
+        try await render(MainView(model: demo), true, "\(directory)/06-folders-library-en-dark.png", AppController.windowSize)
+        try await render(MainView(model: demo), false, "\(directory)/07-folders-smallest-en-light.png", CGSize(width: 940, height: 580))
 
         // Self-check extras (General settings & Trash warning sheet) — cleaned up or kept separate.
         if ProcessInfo.processInfo.environment["MODACLEAN_RENDER_EXTRAS"] == "1" {
@@ -593,6 +605,76 @@ final class ModelTests: XCTestCase {
         model.navigateCustomParent()
         XCTAssertNil(model.customCurrentPath)
         XCTAssertFalse(model.canNavigateCustomParent)
+    }
+
+    private func folder(_ path: String, _ size: Int64, file: Bool = false, counted: Bool = true) -> Item {
+        var item = Item(id: 0, path: path, kind: .folderItem, label: (path as NSString).lastPathComponent, size: size, files: file ? 1 : 40)
+        item.modified = Date(timeIntervalSinceNow: -5 * 86400)
+        if file { item.fileKind = FileCategory.categorize(extension: (path as NSString).pathExtension) }
+        if !counted { item.reasons = [.notCounted] }
+        return item
+    }
+
+    private func folders(home: String = "/Users/demo") -> SpaceResult {
+        SpaceResult(home: home, total: 249_000_000_000, files: 2_184_000, children: [
+            SpaceResult.top: [folder(home + "/Library", 128_000_000_000), folder("/Applications", 49_000_000_000), folder(home + "/Projects", 38_000_000_000), folder(home + "/Movies", 21_000_000_000), folder(home + "/.ollama", 9_000_000_000), folder(home + "/disk.iso", 3_000_000_000, file: true), folder(home + "/Documents", 0, counted: false)],
+            home + "/Library": [folder(home + "/Library/Application Support", 62_000_000_000), folder(home + "/Library/Caches", 44_000_000_000), folder(home + "/Library/Developer", 18_000_000_000), folder(home + "/Library/Containers", 0, counted: false)],
+            home + "/Projects": [folder(home + "/Projects/web", 38_000_000_000)],
+            home + "/Projects/web": [folder(home + "/Projects/web/demo.mov", 38_000_000_000, file: true)],
+            "/Applications": [folder("/Applications/Xcode.app", 12_000_000_000)],
+        ], fullDiskAccess: false, skippedProtected: true)
+    }
+
+    func testFolderSizesBrowsing() throws {
+        let model = CleanModel(store: ScanStore(url: nil))
+        model.mode = .mac
+        model.page = .folders
+        model.space.show(folders(), date: Date())
+        XCTAssertEqual(model.space.crumbs.count, 1)
+        XCTAssertEqual(model.space.smallerSize, 1_000_000_000)
+
+        let projects = try XCTUnwrap(model.space.visible.first { $0.label == "Projects" })
+        model.open(MapTile(id: projects.path, verdict: .safe, items: [projects], bytes: 1))
+        model.openFolder(projects.path + "/web")
+        XCTAssertEqual(model.space.crumbs.compactMap(\.path), [projects.path, projects.path + "/web"])
+        XCTAssertEqual(model.space.currentSize, 38_000_000_000)
+        model.openFolder(projects.path + "/web/demo.mov")
+        XCTAssertEqual(model.space.current, projects.path + "/web", "files don’t open")
+
+        model.leaveFolder()
+        XCTAssertEqual(model.focused, projects.path + "/web")
+        model.leaveFolder()
+        model.leaveFolder()
+        XCTAssertEqual(model.space.current, SpaceResult.top)
+
+        model.openFolder("/Applications")
+        XCTAssertEqual(model.space.crumbs.compactMap(\.path), ["/Applications"])
+        model.leaveFolder()
+
+        // Cleaning the open folder’s only child leaves nothing to show, so the view moves up.
+        model.openFolder(projects.path)
+        model.space.forget([projects.path + "/web"])
+        XCTAssertEqual(model.space.current, SpaceResult.top)
+        XCTAssertEqual(model.space.currentSize, 211_000_000_000)
+    }
+
+    func testFolderSizesNeverSelectsAndOnlyHandsOverSafeFolders() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        model.mode = .mac
+        model.page = .folders
+        let result = folders()
+        model.space.show(result, date: Date())
+        let all = result.children.values.flatMap { $0 }
+        model.set(all, true)
+        XCTAssertTrue(all.allSatisfy { !model.canSelect($0) && !model.isSelected($0) })
+        XCTAssertTrue(model.selection.isEmpty)
+
+        func target(_ path: String) -> String? { all.first { $0.path == path }.flatMap(model.space.cleanableFolder) }
+        XCTAssertEqual(target("/Users/demo/Projects"), "/Users/demo/Projects")
+        XCTAssertEqual(target("/Users/demo/Projects/web/demo.mov"), "/Users/demo/Projects/web")
+        for path in ["/Users/demo/Library", "/Users/demo/Library/Caches", "/Applications", "/Applications/Xcode.app", "/Users/demo/disk.iso", "/Users/demo/Documents"] {
+            XCTAssertNil(target(path), path)
+        }
     }
 
     func testDevBigHittersNeverAutoSelectedInModel() {
@@ -788,6 +870,8 @@ final class ModelTests: XCTestCase {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []
         let frame = CGRect(origin: .zero, size: size ?? host.fittingSize)
+        // Same as the real window: content never resizes it.
+        host.sizingOptions = []
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.backgroundColor = ModaTheme.nsCanvas
