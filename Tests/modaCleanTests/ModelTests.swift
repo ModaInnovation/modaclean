@@ -439,6 +439,25 @@ final class ModelTests: XCTestCase {
         ModaLocale.shared.preference = .system
     }
 
+    func testInstallerFoundByBothMacScansIsShownAndCountedOnce() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        let path = "/Users/demo/Downloads/Demo.dmg"
+        let installer = Item(id: 0, path: path, kind: .oldInstaller, label: "Demo.dmg", freed: 240_000_000, size: 240_000_000, files: 1, verdict: .safe, reasons: [.oldInstaller(30)])
+        let sameFile = Item(id: 0, path: path, kind: .largeFile, label: "Demo.dmg", freed: 240_000_000, size: 240_000_000, files: 1, verdict: .review, reasons: [.largeFile])
+        let video = Item(id: 1, path: "/Users/demo/Movies/a.mov", kind: .largeFile, label: "a.mov", freed: 900_000_000, size: 900_000_000, files: 1, verdict: .review, reasons: [.largeFile])
+        model.mode = .mac
+        model.showMac(MacScanResult(
+            junk: ScanResult(items: [installer], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [video, sameFile], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false, stats: ScanStats(), skippedFolders: []
+        ), date: Date())
+
+        let ids = model.macOverview.flatMap(\.tiles).map(\.id)
+        XCTAssertEqual(ids.count, Set(ids).count, "Duplicate tile IDs make SwiftUI draw both tiles in one place")
+        XCTAssertEqual(model.found, 1_140_000_000)
+        XCTAssertEqual(model.macLargeSummary.count, 1)
+    }
+
     func testCustomFolderNeverAutoSelectsAndDeduplicatesParentChild() {
         let model = CleanModel(store: ScanStore(url: nil))
         let parent = Item(id: 1, path: "/ext/app", kind: .folderItem, label: "app", freed: 200, size: 200, verdict: .review, reasons: [.customFolderEntry])
