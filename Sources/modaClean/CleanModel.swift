@@ -746,7 +746,7 @@ final class CleanModel {
     }
 
     func enterCustomFolder(_ path: String) {
-        guard customResult?.childrenByDirectory[path] != nil else { return }
+        guard canDrillCustomFolder(path) else { return }
         customCurrentPath = path
         focused = nil
         rebuildCustom()
@@ -1156,7 +1156,14 @@ final class CleanModel {
         summaries = Dictionary(grouping: shown, by: { $0.verdict! }).mapValues { Summary(count: $0.count, freed: reclaimableDev($0)) }
         let text = query.trimmingCharacters(in: .whitespaces)
         let activeVerdict = section
-        let filtered = shown.filter { $0.verdict == activeVerdict && (text.isEmpty || $0.path.localizedCaseInsensitiveContains(text)) }
+        let filtered = shown.filter {
+            $0.verdict == activeVerdict && (
+                text.isEmpty
+                    || $0.path.localizedCaseInsensitiveContains(text)
+                    || $0.label.localizedCaseInsensitiveContains(text)
+                    || Wording.title($0).localizedCaseInsensitiveContains(text)
+            )
+        }
         let next = Dictionary(grouping: filtered, by: \.kind).map { kind, list in
             let sorted = list.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
             let small = sorted.firstIndex { $0.freed < Self.smallSize } ?? sorted.count

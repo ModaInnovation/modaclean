@@ -991,4 +991,51 @@ final class CleanerTests: Fixture {
             XCTAssertTrue(exists(rel), rel)
         }
     }
+
+    func testSymlinkedCachePathNeverAuthorizesTargetAndEmptyReasonsNotDisposable() throws {
+        try write("home/precious/keep.txt", "do not delete")
+        try FileManager.default.createDirectory(at: url("home/Library/Developer/Xcode/Archives/Direct.xcarchive/Products"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/Library/Caches"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/.ollama"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: url("home/Library/Developer/Xcode/DerivedData"), withDestinationURL: url("home/precious"))
+        try FileManager.default.createSymbolicLink(at: url("home/Library/Caches/Yarn"), withDestinationURL: url("home/precious"))
+        try FileManager.default.createSymbolicLink(at: url("home/.ollama/models"), withDestinationURL: url("home/precious"))
+
+        let precious = Scanner.canonical(url("home/precious").path)
+        XCTAssertFalse(Places.isAllowedDevEntry(path: precious, kind: .cache, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertFalse(Places.isAllowedDevEntry(path: precious, kind: .aiModel, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertFalse(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/Direct.xcarchive/Products").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertTrue(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/Direct.xcarchive").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+        XCTAssertTrue(Places.isAllowedDevEntry(path: Scanner.canonical(url("home/Library/Developer/Xcode/Archives/2026-12-01/App.xcarchive").path), kind: .xcodeData, isDirectory: true, isRegularFile: false, home: home.path))
+
+        let targetID = try XCTUnwrap(Identity(precious))
+        let symlinkID = try XCTUnwrap(Identity(url("home/Library/Developer/Xcode/DerivedData").path))
+        var forgedTarget = Item(id: 0, path: precious, kind: .cache, label: "Xcode DerivedData")
+        forgedTarget.verdict = .safe
+        forgedTarget.reasons = [.regenerable]
+        forgedTarget.inode = targetID.inode
+        var forgedSymlink = Item(id: 1, path: url("home/Library/Developer/Xcode/DerivedData").path, kind: .cache, label: "Xcode DerivedData")
+        forgedSymlink.verdict = .safe
+        forgedSymlink.reasons = [.regenerable]
+        forgedSymlink.inode = symlinkID.inode
+
+        XCTAssertEqual(cleaner().clean([forgedTarget]), [.skipped(.notAllowed)])
+        XCTAssertEqual(cleaner().clean([forgedSymlink]), [.skipped(.notAllowed)])
+        XCTAssertTrue(exists("home/precious/keep.txt"))
+
+        let symlinkRescan = cleaner().rescan(forgedSymlink)?.items.first { $0.path == forgedSymlink.path }
+        XCTAssertNotEqual(symlinkRescan?.verdict, .safe)
+
+        var forgedOllama = Item(id: 2, path: precious, kind: .aiModel, label: "Ollama models")
+        forgedOllama.verdict = .review
+        forgedOllama.reasons = [.costly]
+        forgedOllama.inode = targetID.inode
+        let ollamaRescan = cleaner().rescan(forgedOllama)?.items.first { $0.path == precious }
+        XCTAssertFalse(ollamaRescan?.reasons.contains(.sharedModelBlobs) == true)
+
+        for kind in [Kind.cache, .artifact, .browserClone] {
+            XCTAssertFalse(Item(id: 0, path: "/tmp/x", kind: kind, label: "x", verdict: .safe, reasons: []).isDisposable)
+        }
+    }
 }

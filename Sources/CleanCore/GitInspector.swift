@@ -278,6 +278,11 @@ struct GitInspector {
         }
     }
 
+    private static func isRootOwnedUnwritableFile(_ path: String) -> Bool {
+        guard let id = Identity(path), !id.isSymlink, id.isRegularFile, id.owner == 0 else { return false }
+        return (id.mode & mode_t(S_IWGRP | S_IWOTH)) == 0
+    }
+
     private static func trustedUnknownOrigins(for executable: String) -> Set<String> {
         var candidates = [
             "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
@@ -290,18 +295,22 @@ struct GitInspector {
         candidates.append(execPrefix + "/share/git-core/gitconfig")
         return Set(candidates.compactMap { raw in
             let canonical = Scanner.canonical(raw)
-            guard let id = Identity(canonical), !id.isSymlink, id.owner == 0 else { return nil }
-            return canonical
+            return isRootOwnedUnwritableFile(canonical) ? canonical : nil
         })
     }
 
     private static func isTrustedUnknownOrigin(_ origin: String, trustedUnknownOrigins: Set<String>) -> Bool {
         guard origin.hasPrefix("file:") else { return false }
-        let filePath = Scanner.canonical(String(origin.dropFirst(5)))
+        let rawPath = String(origin.dropFirst(5))
+        guard rawPath.hasPrefix("/") else { return false }
+        let filePath = Scanner.canonical(rawPath)
         if trustedUnknownOrigins.contains(filePath) { return true }
-        return filePath.hasPrefix("/Applications/")
-            && filePath.hasSuffix("/Contents/Developer/usr/share/git-core/gitconfig")
-            && Identity(filePath).map({ !$0.isSymlink && $0.owner == 0 }) == true
+        let prefix = "/Applications/"
+        let suffix = "/Contents/Developer/usr/share/git-core/gitconfig"
+        guard filePath.hasPrefix(prefix), filePath.hasSuffix(suffix) else { return false }
+        let bundle = filePath.dropFirst(prefix.count).dropLast(suffix.count)
+        guard !bundle.isEmpty, !bundle.contains("/"), bundle.hasSuffix(".app") else { return false }
+        return isRootOwnedUnwritableFile(filePath)
     }
 
     func inspect(_ path: String, _ style: Repository.Style) -> Repository {

@@ -220,13 +220,13 @@ public final class Scanner: @unchecked Sendable {
 
     private func seed(_ targets: [Item]) {
         let home = Self.canonical(options.home)
-        let ollamaModels = Self.canonical(home + "/.ollama/models")
+        let ollamaModels = home + "/.ollama/models"
         stack = targets.map { target in
             let node = makeNode(target.path, target.kind, target.label, repository: target.kind == .artifact ? Self.enclosingRepository(target.path) : nil)
             node.leftover = target.reasons.contains(.leftover)
             let canonicalPath = Self.canonical(target.path)
             if target.kind == .cache {
-                let placeCostly = Places.caches(home: home).first { Self.canonical($0.path) == canonicalPath }?.costly ?? false
+                let placeCostly = Places.caches(home: home).first { $0.path == canonicalPath }?.costly ?? false
                 node.costly = placeCostly || access(canonicalPath + "/fuzz", F_OK) == 0 || Identity(canonicalPath + "/fuzz") != nil
             } else if target.kind == .xcodeData {
                 node.costly = true

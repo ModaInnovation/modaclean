@@ -843,7 +843,7 @@ extension Item {
     public var isDisposable: Bool {
         switch kind {
         case .artifact, .cache, .browserClone:
-            !reasons.contains { $0.verdict != .safe }
+            !reasons.isEmpty && !reasons.contains { $0.verdict != .safe }
         case .browserCache:
             !reasons.contains { reason in
                 if case .unreadable = reason { return true }

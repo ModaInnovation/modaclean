@@ -567,14 +567,18 @@ final class ModelTests: XCTestCase {
         model.showCustom(CustomFolderScanResult(
             roots: ["/ext/a", "/ext/b"],
             items: [rootA, folderB],
-            childrenByDirectory: ["/ext/a": [folderA], "/ext/a/sub": [leaf]],
+            childrenByDirectory: ["/ext/a": [folderA], "/ext/a/sub": [leaf], "/ext/empty": []],
             bundles: [], stats: ScanStats()
         ), date: Date())
 
         XCTAssertFalse(model.canNavigateCustomParent)
+        model.enterCustomFolder("/ext/empty")
+        XCTAssertNil(model.customCurrentPath)
         model.open(MapTile(id: rootA.path, verdict: .review, items: [rootA], bytes: 300))
         XCTAssertEqual(model.customCurrentPath, "/ext/a")
         XCTAssertTrue(model.canNavigateCustomParent)
+        model.enterCustomFolder("/ext/empty")
+        XCTAssertEqual(model.customCurrentPath, "/ext/a")
 
         model.open(MapTile(id: folderA.path, verdict: .review, items: [folderA], bytes: 300))
         XCTAssertEqual(model.customCurrentPath, "/ext/a/sub")
@@ -607,6 +611,38 @@ final class ModelTests: XCTestCase {
         let model = model([xcode, ai, ollama, pip, poetry, cargoGit])
         XCTAssertTrue(model.selection.isEmpty)
         XCTAssertEqual(model.selected.count, 0)
+    }
+
+    func testSpaceMapReconciledHoverClearsMissingAndRefreshesUpdated() {
+        let a = item(0, "/a", .cache, .safe, freed: 100)
+        let b = item(1, "/b", .cache, .review, freed: 200)
+        let updatedA = item(0, "/a", .cache, .review, freed: 500)
+        let stale = MapTile(id: "/a", verdict: .safe, items: [a], bytes: 100)
+        let blocks = [MapBlock(id: "review", verdict: .review, items: [updatedA, b], limit: 10)]
+
+        let refreshed = SpaceMap.reconciledHover(stale, in: blocks)
+        XCTAssertEqual(refreshed?.id, "/a")
+        XCTAssertEqual(refreshed?.bytes, 500)
+        XCTAssertEqual(refreshed?.verdict, .review)
+
+        let gone = MapTile(id: "/missing", verdict: .safe, items: [a], bytes: 100)
+        XCTAssertNil(SpaceMap.reconciledHover(gone, in: blocks))
+        XCTAssertNil(SpaceMap.reconciledHover(nil, in: blocks))
+    }
+
+    func testDevSearchMatchesHumanLabels() {
+        let torch = Item(id: 0, path: "/home/.cache/torch/hub", kind: .aiModel, label: "PyTorch Hub", freed: 100, size: 100, verdict: .review, reasons: [.costly])
+        let poetry = Item(id: 1, path: "/home/Library/Caches/pypoetry", kind: .cache, label: "Poetry", freed: 100, size: 100, verdict: .review, reasons: [.costly, .regenerable])
+        let llama = Item(id: 2, path: "/home/.cache/huggingface/hub/models--meta-llama--Llama-3.1-8B-Instruct", kind: .aiModel, label: "meta-llama/Llama-3.1-8B-Instruct", freed: 100, size: 100, verdict: .review, reasons: [.costly])
+        let model = model([torch, poetry, llama])
+        model.section = .review
+
+        model.query = "PyTorch"
+        XCTAssertEqual(model.all.map(\.path), [torch.path])
+        model.query = "Poetry"
+        XCTAssertEqual(model.all.map(\.path), [poetry.path])
+        model.query = "meta-llama/Llama"
+        XCTAssertEqual(model.all.map(\.path), [llama.path])
     }
 
     func testCommandLineScanDeduplicatesMacInstallers() throws {

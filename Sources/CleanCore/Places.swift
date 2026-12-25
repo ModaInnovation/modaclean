@@ -195,13 +195,13 @@ enum Places {
         let cleanHome = Scanner.canonical(home)
         switch kind {
         case .cache:
-            return isDirectory && caches(home: cleanHome).contains { Scanner.canonical($0.path) == path }
+            return isDirectory && caches(home: cleanHome).contains { $0.path == path }
         case .xcodeData:
             guard isDirectory else { return false }
             if xcodeSingleRoots.contains(where: { cleanHome + "/" + $0.relative == path }) { return true }
             if deviceSupportRoots.contains(where: { relativeComponents(of: path, under: cleanHome + "/" + $0.relative)?.count == 1 }) { return true }
             if let parts = relativeComponents(of: path, under: cleanHome + "/" + xcodeArchivesRoot) {
-                return parts.count == 1 || parts.count == 2
+                return parts.count == 1 || (parts.count == 2 && !parts[0].lowercased().hasSuffix(".xcarchive"))
             }
             return false
         case .aiModel:

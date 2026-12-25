@@ -569,5 +569,21 @@ final class ScannerTests: Fixture {
             inConfigOutput: Data("unknown\0file:/x\0".utf8),
             trustedUnknownOrigins: trusted
         ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:./gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/Applications/Sub/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
+        XCTAssertTrue(GitInspector.definesPrograms(
+            inConfigOutput: configData([("unknown", "file:/Applications/NotApp/Contents/Developer/usr/share/git-core/gitconfig", "filter.lfs.clean")]),
+            trustedUnknownOrigins: trusted
+        ))
     }
 }
