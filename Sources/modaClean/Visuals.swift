@@ -279,7 +279,7 @@ private struct TileView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(tile.title), \(Wording.size(tile.bytes)), \(tile.verdict.title)")
+        .accessibilityLabel(tile.items.contains { $0.verdict != nil } ? "\(tile.title), \(Wording.size(tile.bytes)), \(tile.verdict.title)" : "\(tile.title), \(Wording.size(tile.bytes))")
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 

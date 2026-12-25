@@ -184,6 +184,7 @@ enum Page: Hashable {
     case verdict(Verdict)
     case macJunk
     case largeFiles
+    case folders
     case customFolder
     case history
     case general
@@ -194,7 +195,7 @@ enum Page: Hashable {
         case .devAI:
             [.overview] + Verdict.allCases.map(Page.verdict) + [.customFolder, .history, .general, .updates]
         case .mac:
-            [.overview, .macJunk, .largeFiles, .customFolder, .history, .general, .updates]
+            [.overview, .macJunk, .largeFiles, .folders, .customFolder, .history, .general, .updates]
         }
     }
 
@@ -332,6 +333,9 @@ final class CleanModel {
     private(set) var customVisibleItems: [Item] = []
     private(set) var customMap: [MapBlock] = []
 
+    /// Folder sizes. View only: nothing here can be selected or cleaned.
+    let space: SpaceModel
+
     // MARK: - Derived Active Summary
 
     private(set) var selected = Summary()
@@ -385,6 +389,7 @@ final class CleanModel {
         self.support = support
         self.cleaner = cleaner ?? Cleaner(options: options, support: support)
         self.defaults = defaults
+        space = SpaceModel(options: options)
 
         if let rawMode = defaults?.string(forKey: Self.modeKey), let savedMode = CleanMode(rawValue: rawMode) {
             self.mode = savedMode
@@ -399,16 +404,19 @@ final class CleanModel {
 
     var scanning: Bool {
         if page == .customFolder { return customScanning }
+        if page == .folders { return space.scanning }
         return mode == .mac ? macScanning : devScanning
     }
 
     var scannedAt: Date? {
         if page == .customFolder { return customScannedAt }
+        if page == .folders { return space.scannedAt }
         return mode == .mac ? macScannedAt : devScannedAt
     }
 
     var stats: ScanStats {
         if page == .customFolder { return customStats }
+        if page == .folders { return space.stats }
         return mode == .mac ? macStats : devStats
     }
 
@@ -488,6 +496,10 @@ final class CleanModel {
         }
         if page == .customFolder {
             if !customRoots.isEmpty { scanCustomFolders(customRoots) }
+            return
+        }
+        if page == .folders {
+            if progress == nil { space.scan(includingProtected: includesProtected) }
             return
         }
         switch mode {
@@ -662,6 +674,10 @@ final class CleanModel {
             customScanner = nil
             return
         }
+        if page == .folders {
+            space.cancel()
+            return
+        }
         switch mode {
         case .devAI:
             devScanner?.cancel()
@@ -676,6 +692,7 @@ final class CleanModel {
         macJunkScanner?.cancel()
         largeScanner?.cancel()
         customScanner?.cancel()
+        space.cancel()
     }
 
     // MARK: - Populating Results
@@ -874,7 +891,31 @@ final class CleanModel {
         }
     }
 
+    /// Hands a folder to Custom Folder, which checks for unsaved work before anything can be cleaned.
+    func inspect(_ item: Item) {
+        guard let folder = space.cleanableFolder(for: item) else { return }
+        page = .customFolder
+        scanCustomFolders([folder])
+    }
+
+    func openFolder(_ path: String) {
+        guard space.open(path) else { return }
+        focused = nil
+    }
+
+    /// Goes up one level and keeps the folder just left in focus.
+    func leaveFolder() {
+        let left = space.current
+        guard space.leave() else { return }
+        focused = left
+    }
+
     func open(_ tile: MapTile) {
+        if page == .folders {
+            guard let item = tile.item else { return }
+            if space.canOpen(item.path) { openFolder(item.path) } else { focused = item.path }
+            return
+        }
         if page == .customFolder {
             if let item = tile.item {
                 if canDrillCustomFolder(item.path) {
@@ -1019,6 +1060,7 @@ final class CleanModel {
 
     private func forget(_ paths: Set<String>, in scope: CleanTargetScope) {
         guard !paths.isEmpty else { return }
+        space.forget(paths)
         switch scope {
         case .customFolder:
             guard var custom = customResult else { return }
@@ -1068,6 +1110,8 @@ final class CleanModel {
             macJunkGroups.flatMap { $0.main + (expanded.contains($0.kind) ? $0.small : []) }
         case .largeFiles:
             filteredLargeFiles
+        case .folders:
+            space.visible
         case .customFolder:
             customVisibleItems
         default:
@@ -1081,6 +1125,8 @@ final class CleanModel {
             macJunkGroups.flatMap { $0.main + $0.small }
         case .largeFiles:
             filteredLargeFiles
+        case .folders:
+            space.visible
         case .customFolder:
             customVisibleItems
         default:
@@ -1094,6 +1140,7 @@ final class CleanModel {
         case .macJunk: return macJunkItems[focused]
         case .largeFiles: return macLargeByPath[focused]
         case .customFolder: return customItemsByPath[focused]
+        case .folders: return space.visible.first { $0.path == focused }
         default: return devItems[focused]
         }
     }
@@ -1109,6 +1156,8 @@ final class CleanModel {
 
     var selection: [Item] {
         switch page {
+        case .folders:
+            return []
         case .customFolder:
             let selected = customItemsByPath.values.filter { isSelected($0) }
             let paths = Set(selected.map(\.path))
@@ -1143,6 +1192,7 @@ final class CleanModel {
         case .macJunk: rebuildMac()
         case .largeFiles: rebuildLargeFiles()
         case .customFolder: rebuildCustom()
+        case .folders: break
         default:
             if mode == .devAI { rebuildDev() } else { rebuildMac(); rebuildLargeFiles() }
         }

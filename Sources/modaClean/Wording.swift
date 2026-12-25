@@ -174,6 +174,7 @@ enum Wording {
             let parent = path((item.path as NSString).deletingLastPathComponent)
             return [item.modified.map { ago($0) }, parent].compactMap { $0 }.joined(separator: " · ")
         case .folderItem:
+            if item.reasons == [.notCounted] { return reason(.notCounted) }
             if !item.repositories.isEmpty {
                 let source = item.repositories.first?.remote?.split(separator: "/").last.map(String.init)
                 let why = item.reasons.first.map(reason)
@@ -260,6 +261,7 @@ enum Wording {
         case .folderItem:
             if !item.repositories.isEmpty { return "externaldrive" }
             if let cat = item.fileKind { return categorySymbol(cat) }
+            if item.path.hasSuffix(".app") { return "app" }
             return "folder"
         case .temporary:
             guard let type = item.mainType else { return item.repositories.isEmpty ? "folder" : "externaldrive" }
@@ -307,6 +309,7 @@ enum Wording {
         case .inTrash: "trash"
         case .largeFile: "doc.badge.clock"
         case .customFolderEntry: "folder"
+        case .notCounted: "lock"
         }
     }
 
@@ -401,6 +404,7 @@ enum Wording {
         case .recentInstaller: tr("最近 7 天下载的安装包，默认不选", "Downloaded within the last 7 days — unchecked by default")
         case .inTrash: tr("已在废纸篓中，选中后将永久删除（无法撤销）", "Already in Trash — selecting will permanently delete it (cannot be undone)")
         case .largeFile: tr("大文件，请确认后再移至废纸篓", "Large file — review carefully before moving to Trash")
+        case .notCounted: tr("没有读取权限", "No permission to read")
         case .customFolderEntry: tr("所选目录中的文件或文件夹，将移至废纸篓", "Folder or file inside selected directory — moves to Trash")
         }
     }

@@ -22,6 +22,8 @@ struct MainView: View {
             true
         case .customFolder:
             model.customResult != nil
+        case .folders:
+            model.space.result != nil
         default:
             false
         }
@@ -29,7 +31,7 @@ struct MainView: View {
 
     private var showsFooter: Bool {
         switch model.page {
-        case .general, .updates, .history:
+        case .general, .updates, .history, .folders:
             return false
         case .overview:
             return model.scannedAt != nil && !model.scanning
@@ -53,6 +55,8 @@ struct MainView: View {
                     MacJunkView(model: model, searchTrigger: searchTrigger)
                 case .largeFiles:
                     LargeFilesView(model: model, searchTrigger: searchTrigger)
+                case .folders:
+                    FoldersView(model: model)
                 case .customFolder:
                     CustomFolderView(model: model, searchTrigger: searchTrigger)
                 case .history:
@@ -77,8 +81,14 @@ struct MainView: View {
             .background(ModaTheme.surfaceWindow)
             if showsInspector {
                 Rectangle().fill(ModaTheme.separator).frame(width: 0.75)
-                DetailView(model: model) { sheet = .rescue($0) }
-                    .frame(width: 280)
+                SwiftUI.Group {
+                    if model.page == .folders {
+                        FolderDetail(model: model)
+                    } else {
+                        DetailView(model: model) { sheet = .rescue($0) }
+                    }
+                }
+                .frame(width: 280)
             }
         }
         .foregroundStyle(ModaTheme.textPrimary)
@@ -96,6 +106,8 @@ struct MainView: View {
                         focus = .search
                     case .macJunk, .largeFiles, .customFolder:
                         searchTrigger += 1
+                    case .folders:
+                        break
                     default:
                         if model.mode == .mac {
                             model.page = .macJunk
@@ -488,6 +500,13 @@ private struct Sidebar: View {
         ) { model.page = .largeFiles }
 
         SidebarRow(
+            title: tr("大目录", "Folder Sizes"),
+            symbol: "chart.pie",
+            note: model.space.result.map { tr("共 \(Wording.size($0.total))", "\(Wording.size($0.total)) in total") } ?? tr("尚未扫描", "Not scanned"),
+            selected: model.page == .folders
+        ) { model.page = .folders }
+
+        SidebarRow(
             title: tr("指定目录", "Custom Folder"),
             symbol: "folder.badge.plus",
             note: model.customResult == nil ? tr("拖入或选择", "Choose or drop") : tr("\(model.customResult!.roots.count) 个目录", "\(model.customResult!.roots.count) folder\(model.customResult!.roots.count == 1 ? "" : "s")"),
@@ -759,6 +778,8 @@ struct ItemRow: View, Equatable {
     var showQuickLook: Bool = false
     var useTotalSize: Bool = false
     var titleOverride: String? = nil
+    /// For lists that only show sizes: no check mark and no verdict color.
+    var viewOnly = false
     let toggle: () -> Void
     let focus: () -> Void
     var onDoubleClick: (() -> Void)? = nil
@@ -776,8 +797,11 @@ struct ItemRow: View, Equatable {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         let bytes = useTotalSize ? item.size : item.freed
         let displayTitle = titleOverride ?? Wording.title(item)
+        let uncounted = item.reasons == [.notCounted]
         HStack(spacing: 8) {
-            if selectable {
+            if viewOnly {
+                EmptyView()
+            } else if selectable {
                 CheckMark(state: selected ? .on : .off, label: displayTitle, action: toggle)
             } else {
                 Image(systemName: item.verdict == .inUse ? "play.circle" : "lock")
@@ -786,7 +810,7 @@ struct ItemRow: View, Equatable {
                     .frame(width: 16)
                     .accessibilityHidden(true)
             }
-            SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 28).padding(.leading, 2)
+            SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? (viewOnly && !uncounted ? .safe : .inUse), size: 28).padding(.leading, 2)
             VStack(alignment: .leading, spacing: 1) {
                 Text(displayTitle).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Text(Wording.subtitle(item))
@@ -797,8 +821,12 @@ struct ItemRow: View, Equatable {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 5) {
-                Text(Wording.size(bytes)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                SizeBar(share: share, verdict: item.verdict ?? .inUse)
+                if uncounted {
+                    Text(tr("未统计", "Not counted")).font(.system(size: 12.5)).foregroundStyle(ModaTheme.quiet)
+                } else {
+                    Text(Wording.size(bytes)).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                    SizeBar(share: share, verdict: item.verdict ?? (viewOnly ? .safe : .inUse))
+                }
             }
             if let trailingAction {
                 Button(action: trailingAction) {
