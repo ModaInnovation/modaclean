@@ -24,6 +24,8 @@ struct MainView: View {
             model.customResult != nil
         case .folders:
             model.space.result != nil
+        case .apps:
+            model.apps.result != nil
         default:
             false
         }
@@ -37,6 +39,8 @@ struct MainView: View {
             return model.scannedAt != nil && !model.scanning
         case .customFolder:
             return model.customResult != nil
+        case .apps:
+            return model.apps.result != nil && !model.apps.scanning
         default:
             return true
         }
@@ -57,6 +61,8 @@ struct MainView: View {
                     LargeFilesView(model: model, searchTrigger: searchTrigger)
                 case .folders:
                     FoldersView(model: model)
+                case .apps:
+                    AppsView(model: model, apps: model.apps, searchTrigger: searchTrigger)
                 case .customFolder:
                     CustomFolderView(model: model, searchTrigger: searchTrigger)
                 case .history:
@@ -84,6 +90,8 @@ struct MainView: View {
                 SwiftUI.Group {
                     if model.page == .folders {
                         FolderDetail(model: model)
+                    } else if model.page == .apps {
+                        AppDetail(model: model)
                     } else {
                         DetailView(model: model) { sheet = .rescue($0) }
                     }
@@ -104,7 +112,7 @@ struct MainView: View {
                     switch model.page {
                     case .verdict:
                         focus = .search
-                    case .macJunk, .largeFiles, .customFolder:
+                    case .macJunk, .largeFiles, .customFolder, .apps:
                         searchTrigger += 1
                     case .folders:
                         break
@@ -505,6 +513,13 @@ private struct Sidebar: View {
             note: model.space.result.map { tr("共 \(Wording.size($0.total))", "\(Wording.size($0.total)) in total") } ?? tr("尚未扫描", "Not scanned"),
             selected: model.page == .folders
         ) { model.page = .folders }
+
+        SidebarRow(
+            title: tr("应用", "Apps"),
+            symbol: "square.grid.3x3",
+            note: model.apps.result.map { tr("\($0.apps.count) 个 · \(Wording.size(model.apps.total))", "\($0.apps.count) · \(Wording.size(model.apps.total))") } ?? tr("尚未扫描", "Not scanned"),
+            selected: model.page == .apps
+        ) { model.page = .apps }
 
         SidebarRow(
             title: tr("指定目录", "Custom Folder"),

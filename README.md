@@ -26,6 +26,7 @@ It scans as soon as you open it, with no folders to pick. Every item comes with 
 - **Save the work, then clean** packs uncommitted or unpushed work, verifies the backup, and only then moves the original away.
 - **History** puts back anything that went to the Trash or was saved.
 - **Folder Sizes** shows which folders take up the most space across your home folder and Applications, largest first. It’s view only.
+- **Apps** adds up what each app really takes: the app, its caches, and its data. Caches can go; data is view only.
 - **Real sizes** count data shared between copies only when every copy goes, so the number you see is the space you get.
 
 Desktop, Documents and Downloads are skipped until you turn them on. Scanning doesn’t read file contents or the text of your conversations. The app goes online only to check for updates, which you can turn off in **Updates**.

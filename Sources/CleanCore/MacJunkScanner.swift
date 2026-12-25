@@ -126,6 +126,21 @@ public final class MacJunkScanner: @unchecked Sendable {
         )
     }
 
+    /// Just the caches and logs, judged exactly as in System Junk. Nil when cancelled.
+    func cachesAndLogs() -> [Item]? {
+        let home = Scanner.canonical(options.home), reader = DirectoryReader()
+        let activity = Activity.current(runningAppsOverride: options.runningAppsOverride)
+        var items: [Item] = [], seen: Set<String> = []
+        let caches = home + "/Library/Caches", logs = home + "/Library/Logs"
+        if Self.isSafeChildDirectory(caches, expectedParent: home + "/Library", home: home) {
+            scanCaches(root: Scanner.canonical(caches), home: home, activity: activity, reader: reader, seenPaths: &seen, into: &items)
+        }
+        if Self.isSafeChildDirectory(logs, expectedParent: home + "/Library", home: home) {
+            scanLogs(root: Scanner.canonical(logs), home: home, now: Date(), activity: activity, reader: reader, into: &items)
+        }
+        return isCancelled ? nil : items
+    }
+
     private var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
 
     private func snapshot() -> ScanStats {

@@ -289,7 +289,8 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Page.adjacent(to: .overview, delta: 1, mode: .mac), .macJunk)
         XCTAssertEqual(Page.adjacent(to: .macJunk, delta: 1, mode: .mac), .largeFiles)
         XCTAssertEqual(Page.adjacent(to: .largeFiles, delta: 1, mode: .mac), .folders)
-        XCTAssertEqual(Page.adjacent(to: .folders, delta: 1, mode: .mac), .customFolder)
+        XCTAssertEqual(Page.adjacent(to: .folders, delta: 1, mode: .mac), .apps)
+        XCTAssertEqual(Page.adjacent(to: .apps, delta: 1, mode: .mac), .customFolder)
         XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .mac), .history)
         XCTAssertEqual(Page.adjacent(to: .history, delta: 1, mode: .mac), .general)
         XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .mac), .general)
@@ -430,6 +431,19 @@ final class ModelTests: XCTestCase {
         demo.focused = "/Users/demo/Library/Caches"
         try await render(MainView(model: demo), true, "\(directory)/06-folders-library-en-dark.png", AppController.windowSize)
         try await render(MainView(model: demo), false, "\(directory)/07-folders-smallest-en-light.png", CGSize(width: 940, height: 580))
+
+        // 8. Apps (zh-Hans Light, EN Dark, smallest window)
+        ModaLocale.shared.preference = .chinese
+        demo.page = .apps
+        demo.apps.show(demoApps(), date: now)
+        demo.set(demoApps().apps[3].caches, true)
+        demo.focused = "/System/Applications/Messages.app"
+        try await render(MainView(model: demo), false, "\(directory)/08-apps-zh-light.png", AppController.windowSize)
+        ModaLocale.shared.preference = .english
+        demo.focused = "/System/Applications/Notes.app"
+        try await render(MainView(model: demo), true, "\(directory)/09-apps-en-dark.png", AppController.windowSize)
+        demo.focused = AppsModel.unclaimed
+        try await render(MainView(model: demo), false, "\(directory)/10-apps-unclaimed-smallest-en-light.png", CGSize(width: 940, height: 580))
 
         // Self-check extras (General settings & Trash warning sheet) — cleaned up or kept separate.
         if ProcessInfo.processInfo.environment["MODACLEAN_RENDER_EXTRAS"] == "1" {
@@ -675,6 +689,62 @@ final class ModelTests: XCTestCase {
         for path in ["/Users/demo/Library", "/Users/demo/Library/Caches", "/Applications", "/Applications/Xcode.app", "/Users/demo/disk.iso", "/Users/demo/Documents"] {
             XCTAssertNil(target(path), path)
         }
+    }
+
+    private func demoApps() -> AppsResult {
+        let library = "/Users/demo/Library/"
+        func cache(_ name: String, _ size: Int64, _ verdict: Verdict = .safe) -> Item {
+            Item(id: 0, path: library + "Caches/" + name, kind: .appCache, label: name, freed: size, size: size, files: 900, verdict: verdict, reasons: [verdict == .inUse ? .appRunning("Chat") : .appCache])
+        }
+        func app(_ path: String, _ name: String, _ id: String, _ size: Int64, _ caches: [Item] = [], _ data: [Item] = [], shared: Set<String> = []) -> InstalledApp {
+            InstalledApp(path: path, name: name, bundleID: id, version: "4.2", body: folder(path, size), caches: caches, data: data, shared: shared)
+        }
+        let common = cache("com.acme.photo", 2_070_000_000)
+        return AppsResult(apps: [
+            app("/System/Applications/Messages.app", "Chat", "com.acme.chat", 2_240_000_000, [cache("ChatShell", 2_530_000_000, .inUse)], [folder(library + "Application Support/ChatShell", 10_090_000_000), folder(library + "Containers/com.acme.chat", 0, counted: false)]),
+            app("/System/Applications/Photos.app", "Photo 2027", "com.acme.photo", 6_580_000_000, [common], shared: [common.path]),
+            app("/System/Applications/Preview.app", "Photo 2026", "com.acme.photo", 6_460_000_000, [common], shared: [common.path]),
+            app("/System/Applications/Notes.app", "Notes", "com.acme.notes", 940_000_000, [cache("com.acme.notes", 480_000_000), cache("com.acme.notes.ShipIt", 120_000_000)], [folder(library + "Application Support/Notes", 510_000_000)]),
+        ], unclaimed: [folder(library + "Caches/go-build", 20_900_000_000), folder(library + "Application Support/Old App", 850_000_000)], fullDiskAccess: false)
+    }
+
+    func testAppsPageSelectsOnlyCachesAndNothingByDefault() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        model.mode = .mac
+        model.page = .apps
+        let result = demoApps()
+        model.apps.show(result, date: Date())
+        XCTAssertTrue(model.selection.isEmpty, "nothing is picked for you")
+
+        for app in result.apps { model.set([app.body] + app.data + app.caches, true) }
+        model.set(result.unclaimed, true)
+        XCTAssertEqual(Set(model.selection.map(\.label)), ["com.acme.photo", "com.acme.notes", "com.acme.notes.ShipIt"], "running apps and data are left out, shared caches appear once")
+        XCTAssertEqual(model.selected.freed, 2_670_000_000)
+
+        // The choice stays on this page, and leaving System Junk’s own selection alone.
+        model.page = .macJunk
+        XCTAssertTrue(model.selection.isEmpty)
+        model.page = .apps
+        XCTAssertEqual(model.selected.count, 3)
+    }
+
+    func testAppsKeyboardFilterAndForget() {
+        let model = CleanModel(store: ScanStore(url: nil))
+        model.mode = .mac
+        model.page = .apps
+        model.apps.show(demoApps(), date: Date())
+        model.move(-1)
+        XCTAssertEqual(model.focused, AppsModel.unclaimed)
+        model.move(-1)
+        XCTAssertEqual(model.focusedItem?.path, "/System/Applications/Notes.app")
+
+        model.apps.query = "photo"
+        XCTAssertEqual(model.apps.visible.map(\.name), ["Photo 2027", "Photo 2026"])
+        XCTAssertFalse(model.apps.showsUnclaimed)
+        model.apps.query = ""
+
+        model.apps.forget(["/Users/demo/Library/Caches/com.acme.notes"])
+        XCTAssertEqual(model.apps.visible.last?.cacheSize, 120_000_000)
     }
 
     func testDevBigHittersNeverAutoSelectedInModel() {
