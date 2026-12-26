@@ -808,11 +808,14 @@ final class CleanerTests: Fixture {
         let cleaner = cleaner()
         let finished = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var outcome: CleanOutcome?
+        GitTestHooks.beginHold()
+        defer { GitTestHooks.endHold() }
         DispatchQueue.global(qos: .userInitiated).async {
             outcome = cleaner.rescue(job)
             finished.signal()
         }
-        XCTAssertTrue(waitForChildGit(), "clean/rescue never spawned git")
+        XCTAssertTrue(GitTestHooks.waitUntilSpawned(timeout: 3), "clean/rescue never spawned git")
+        XCTAssertFalse(childGitPIDs().isEmpty, "git child exited before cancel could observe it")
         let cancelledAt = Date()
         cleaner.stop()
         XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
