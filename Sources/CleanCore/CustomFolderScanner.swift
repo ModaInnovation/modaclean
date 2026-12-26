@@ -9,18 +9,25 @@ public final class CustomFolderScanner: @unchecked Sendable {
     private static let childMinBytes: Int64 = 1_000_000
     private static let maxChildrenPerDir = 200
 
+    private struct ShareKey: Hashable {
+        var id: UInt64
+        var hardLink: Bool
+    }
+
     private final class DirNode {
         let id: Int
         let parentID: Int?
         let path: String
         let parentPath: String?
         let isRoot: Bool
-        let isPackage: Bool
+        var isPackage: Bool
         let isArtifact: Bool
         let artifactLabel: String?
-        let repositoryRoot: String?
-        let repoStyle: Repository.Style?
-        let isLinkedWorktree: Bool
+        var repositoryRoot: String?
+        var repoStyle: Repository.Style?
+        var isLinkedWorktree: Bool
+        let lock = NSLock()
+        var pending = 0
         var size: Int64 = 0
         var freed: Int64 = 0
         var files: Int = 0
@@ -29,6 +36,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
         var childDirs: [DirNode] = []
         var directFiles: [Item] = []
         var builtItem: Item?
+        var shareCounts: [ShareKey: (bytes: Int64, count: UInt32, total: UInt32)] = [:]
+        var opaqueMeasure = false
 
         init(
             id: Int,
@@ -57,16 +66,37 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
     }
 
+    private struct Job {
+        enum Mode { case normal, opaque }
+        var path: String
+        var node: DirNode?
+        var owner: DirNode
+        var parent: DirNode?
+        var isRoot: Bool
+        var home: String
+        var rootDevice: dev_t
+        var enclosingRepo: String?
+        var expected: Int?
+        var mode: Mode
+    }
+
     private let roots: [String]
     private let options: ScanOptions
     private let support: String
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let cancelled = Atomic(false)
     private let gitSession = GitSession()
-    private var nextID = 0
+    private let gitLookup = GitLookup()
+    private let nextID = Atomic(0)
+    private let statsLock = NSLock()
     private var stats = ScanStats()
+    private let loansLock = NSLock()
     private var loans: [(lender: String, borrower: String)] = []
     private let started = DispatchTime.now()
+    private let condition = NSCondition()
+    private var stack: [Job] = []
+    private let idle = Atomic(0)
+    private let checks = OperationQueue()
 
     public init(
         roots: [String],
@@ -78,11 +108,15 @@ public final class CustomFolderScanner: @unchecked Sendable {
         self.options = options
         self.support = Scanner.canonical(support.path)
         self.onEvent = onEvent
+        checks.maxConcurrentOperationCount = 6
+        checks.qualityOfService = .userInitiated
     }
 
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
         gitSession.cancel()
+        condition.withLock { condition.broadcast() }
+        checks.cancelAllOperations()
     }
 
     /// Validates a user-provided folder path before scanning.
@@ -103,6 +137,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
 
     public func run() throws -> CustomFolderScanResult? {
         gitSession.reset()
+        gitLookup.reset()
         return try GitSessions.bind(gitSession) { try runBound() }
     }
 
@@ -118,39 +153,71 @@ public final class CustomFolderScanner: @unchecked Sendable {
         guard !validatedRoots.isEmpty else { return nil }
 
         let activity = Activity.current(runningAppsOverride: options.runningAppsOverride)
-        let reader = DirectoryReader()
-
-        var allItems: [Item] = []
-        var childrenByDirectory: [String: [Item]] = [:]
-        var specialItemsByPath: [String: Item] = [:]
-        var repoCache: [String: Repository] = [:]
-        var snapshotCache: [String: GitInspector.EnclosingSnapshot] = [:]
-        loans = []
+        var rootNodes: [DirNode] = []
+        var seedJobs: [Job] = []
+        loansLock.withLock { loans = [] }
+        statsLock.withLock { stats = ScanStats() }
+        nextID.store(0, ordering: .relaxed)
 
         for rootPath in validatedRoots {
             if isCancelled { return nil }
             guard let rootDevice = Identity(rootPath)?.device else { continue }
             let enclosingRepo = Scanner.enclosingRepository(rootPath)
-            guard let rootNode = scanDirectory(
+            let rootNode = DirNode(
+                id: allocID(),
+                parentID: nil,
                 path: rootPath,
                 parentPath: nil,
-                parentID: nil,
+                isRoot: true,
+                repositoryRoot: enclosingRepo
+            )
+            rootNode.pending = 1
+            rootNodes.append(rootNode)
+            seedJobs.append(Job(
+                path: rootPath,
+                node: rootNode,
+                owner: rootNode,
+                parent: nil,
                 isRoot: true,
                 home: home,
                 rootDevice: rootDevice,
                 enclosingRepo: enclosingRepo,
-                isArtifact: false,
-                artifactLabel: nil,
-                reader: reader
-            ) else {
-                return nil
+                expected: nil,
+                mode: .normal
+            ))
+        }
+        guard !rootNodes.isEmpty else { return nil }
+
+        condition.withLock { stack = seedJobs.reversed() }
+        let walkers = DispatchGroup()
+        let threads = max(1, options.threads)
+        for _ in 0..<threads {
+            walkers.enter()
+            let thread = Thread { [self] in
+                walk()
+                walkers.leave()
             }
+            thread.qualityOfService = .userInitiated
+            thread.stackSize = 1 << 20
+            thread.start()
+        }
+        while walkers.wait(timeout: .now() + .milliseconds(100)) == .timedOut { onEvent(.progress(snapshot())) }
+        guard !isCancelled else { return nil }
+
+        prefetchGit(rootNodes: rootNodes)
+        checks.waitUntilAllOperationsAreFinished()
+        guard !isCancelled else { return nil }
+
+        var allItems: [Item] = []
+        var childrenByDirectory: [String: [Item]] = [:]
+        var specialItemsByPath: [String: Item] = [:]
+
+        for rootNode in rootNodes {
+            if isCancelled { return nil }
             rollup(rootNode)
             buildItems(
                 from: rootNode,
                 activity: activity,
-                repoCache: &repoCache,
-                snapshotCache: &snapshotCache,
                 childrenByDirectory: &childrenByDirectory,
                 specialItemsByPath: &specialItemsByPath
             )
@@ -158,8 +225,9 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
         guard !isCancelled else { return nil }
 
+        let loanSnapshot = loansLock.withLock { loans }
         holdLenders(
-            loans: loans,
+            loans: loanSnapshot,
             childrenByDirectory: &childrenByDirectory,
             specialItemsByPath: &specialItemsByPath
         )
@@ -190,59 +258,186 @@ public final class CustomFolderScanner: @unchecked Sendable {
         )
     }
 
-    private var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
+    private var isCancelled: Bool { cancelled.load(ordering: .relaxed) || gitSession.isCancelled }
 
     private func snapshot() -> ScanStats {
-        var copy = stats
-        copy.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
-        return copy
+        statsLock.withLock {
+            var copy = stats
+            copy.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+            return copy
+        }
     }
 
     private func allocID() -> Int {
-        defer { nextID += 1 }
-        return nextID
+        nextID.add(1, ordering: .relaxed).oldValue
     }
 
-    // MARK: - Recursive Walk
+    // MARK: - Concurrent Walk
 
-    private func scanDirectory(
-        path: String,
-        parentPath: String?,
-        parentID: Int?,
-        isRoot: Bool,
-        home: String,
-        rootDevice: dev_t,
-        enclosingRepo: String?,
-        isArtifact: Bool,
-        artifactLabel: String?,
-        reader: DirectoryReader
-    ) -> DirNode? {
-        if isCancelled { return nil }
-        guard let dirID = Identity(path), !dirID.isSymlink, dirID.isDirectory, dirID.device == rootDevice else {
-            return nil
+    private func walk() {
+        let reader = DirectoryReader()
+        var local: [Job] = []
+        var progress = ScanStats()
+        while !isCancelled {
+            if local.isEmpty {
+                guard let job = take() else { return }
+                local.append(job)
+            }
+            visit(local.removeLast(), reader, progress: &progress)
+            if local.count > 1, idle.load(ordering: .relaxed) > 0 || progress.directories >= 512 {
+                share(&local)
+            }
         }
+    }
+
+    private func take() -> Job? {
+        condition.lock()
+        defer { condition.unlock() }
+        idle.add(1, ordering: .relaxed)
+        while stack.isEmpty {
+            if idle.load(ordering: .relaxed) == max(1, options.threads) || isCancelled {
+                condition.broadcast()
+                return nil
+            }
+            condition.wait()
+        }
+        idle.subtract(1, ordering: .relaxed)
+        return stack.removeLast()
+    }
+
+    private func share(_ local: inout [Job]) {
+        condition.lock()
+        if idle.load(ordering: .relaxed) > 0 {
+            let half = local.count / 2
+            stack += local.prefix(half)
+            local.removeFirst(half)
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    private func enqueue(_ jobs: [Job]) {
+        guard !jobs.isEmpty else { return }
+        condition.lock()
+        stack.append(contentsOf: jobs)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func visit(_ job: Job, _ reader: DirectoryReader, progress: inout ScanStats) {
+        if isCancelled { return }
+        if job.mode == .opaque {
+            visitOpaque(job, reader, progress: &progress)
+            finish(job.owner)
+            return
+        }
+        visitNormal(job, reader, progress: &progress)
+        if let node = job.node { finish(node) }
+    }
+
+    private func visitOpaque(_ job: Job, _ reader: DirectoryReader, progress: inout ScanStats) {
+        let owner = job.owner
+        var subdirs: [(name: String, expected: Int?)] = []
+        var files = 0
+        var size: Int64 = 0
+        var freed: Int64 = 0
+        var newest = 0
+        var unreadable = 0
+        var shares: [ShareKey: (bytes: Int64, count: UInt32, total: UInt32)] = [:]
+
+        let complete = reader.read(job.path, expecting: job.expected) { ptr, entry in
+            newest = max(newest, entry.modified)
+            switch entry.kind {
+            case .directory:
+                let name = String(cString: ptr)
+                if name == "." || name == ".." { return }
+                subdirs.append((name, entry.children))
+            case .file:
+                files += 1
+                size += entry.allocated
+                if entry.links > 1 {
+                    let bytes = entry.cloneRefs > 1 ? 0 : entry.allocated
+                    shares[ShareKey(id: entry.fileID, hardLink: true), default: (bytes, 0, entry.links)].count += 1
+                } else if entry.cloneRefs > 1 {
+                    shares[ShareKey(id: entry.cloneID, hardLink: false), default: (entry.allocated, 0, entry.cloneRefs)].count += 1
+                } else if entry.mayShare && entry.allocated >= 1 << 20 {
+                    freed += DirectoryReader.privateSize(job.path + "/" + String(cString: ptr)) ?? 0
+                } else {
+                    freed += entry.allocated
+                }
+            case .other:
+                break
+            }
+        }
+        if !complete { unreadable += 1 }
+
+        owner.lock.withLock {
+            owner.opaqueMeasure = true
+            owner.files += files
+            owner.size += size
+            owner.freed += freed
+            owner.newest = max(owner.newest, newest)
+            owner.unreadable += unreadable
+            for (key, share) in shares {
+                if owner.shareCounts[key] == nil {
+                    owner.shareCounts[key] = share
+                } else {
+                    owner.shareCounts[key]!.count += share.count
+                }
+            }
+        }
+
+        statsLock.withLock {
+            stats.files += files
+            stats.directories += 1
+            stats.unreadable += unreadable
+            if stats.directories % 256 == 0 { onEvent(.progress(snapshotUnlocked())) }
+        }
+
+        var next: [Job] = []
+        for (name, expected) in subdirs {
+            if isCancelled { return }
+            let childPath = job.path + "/" + name
+            owner.lock.withLock { owner.pending += 1 }
+            next.append(Job(
+                path: childPath,
+                node: nil,
+                owner: owner,
+                parent: job.parent,
+                isRoot: false,
+                home: job.home,
+                rootDevice: job.rootDevice,
+                enclosingRepo: job.enclosingRepo,
+                expected: expected,
+                mode: .opaque
+            ))
+        }
+        enqueue(next)
+        progress.directories += 1
+        progress.files += files
+    }
+
+    private func visitNormal(_ job: Job, _ reader: DirectoryReader, progress: inout ScanStats) {
+        guard let node = job.node else { return }
+        let path = job.path
         let dirName = (path as NSString).lastPathComponent
-        let isPackage = !isRoot && SafetyPolicy.isPackageName(dirName)
-        let nodeID = allocID()
-        stats.directories += 1
-        if stats.directories % 256 == 0 {
-            onEvent(.progress(snapshot()))
+        let isPackage = !job.isRoot && SafetyPolicy.isPackageName(dirName)
+        if isPackage {
+            node.isPackage = true
+            node.repositoryRoot = job.enclosingRepo
+            visitOpaque(
+                Job(path: path, node: node, owner: node, parent: job.parent, isRoot: false, home: job.home, rootDevice: job.rootDevice, enclosingRepo: job.enclosingRepo, expected: job.expected, mode: .opaque),
+                reader,
+                progress: &progress
+            )
+            return
         }
 
-        if isPackage {
-            // Never expose internal files of .app / .photoslibrary / .xcodeproj / etc.; measure as opaque leaf.
-            let measured = MacJunkScanner.measureTree(path, rootDevice: rootDevice, reader: reader) { isCancelled }
-            stats.files += measured.files
-            stats.directories += max(0, measured.directories - 1)
-            stats.unreadable += measured.unreadable
-            let node = DirNode(id: nodeID, parentID: parentID, path: path, parentPath: parentPath, isPackage: true, repositoryRoot: enclosingRepo)
-            node.size = measured.size
-            node.freed = measured.freed
-            node.files = measured.files
-            node.newest = measured.newest
-            node.unreadable = measured.unreadable
-            return node
+        statsLock.withLock {
+            stats.directories += 1
+            if stats.directories % 256 == 0 { onEvent(.progress(snapshotUnlocked())) }
         }
+        progress.directories += 1
 
         var subdirs: [(name: String, expected: Int?)] = []
         var markers: Markers = []
@@ -256,16 +451,14 @@ public final class CustomFolderScanner: @unchecked Sendable {
         var newest = 0
         var directFileItems: [Item] = []
 
-        let complete = reader.read(path) { ptr, entry in
+        let complete = reader.read(path, expecting: job.expected) { ptr, entry in
             newest = max(newest, entry.modified)
             switch entry.kind {
             case .directory:
                 let name = String(cString: ptr)
                 if name == "." || name == ".." { return }
-                if !isArtifact {
-                    if name == ".git" { gitFolder = true }
-                    if name == "objects" || name == "refs" { bareFolders += 1 }
-                }
+                if name == ".git" { gitFolder = true }
+                if name == "objects" || name == "refs" { bareFolders += 1 }
                 subdirs.append((name, entry.children))
             case .file:
                 let name = String(cString: ptr)
@@ -280,13 +473,11 @@ public final class CustomFolderScanner: @unchecked Sendable {
                     fileFreed = entry.allocated
                 }
                 directFreed += fileFreed
-                if !isArtifact {
-                    markers.formUnion(Markers(file: ptr))
-                    if strcmp(ptr, ".git") == 0 { gitFile = true } else if strcmp(ptr, "HEAD") == 0 { hasHead = true }
-                }
-                if !isArtifact && (entry.allocated >= Self.childMinBytes || entry.allocated >= options.largeMinBytes) {
+                markers.formUnion(Markers(file: ptr))
+                if strcmp(ptr, ".git") == 0 { gitFile = true } else if strcmp(ptr, "HEAD") == 0 { hasHead = true }
+                if entry.allocated >= Self.childMinBytes || entry.allocated >= options.largeMinBytes {
                     let filePath = path + "/" + name
-                    if let fID = Identity(filePath), !fID.isSymlink, fID.isRegularFile, fID.device == rootDevice {
+                    if let fID = Identity(filePath), !fID.isSymlink, fID.isRegularFile, fID.device == job.rootDevice {
                         let ext = (name as NSString).pathExtension.lowercased()
                         let isLarge = entry.allocated >= options.largeMinBytes
                         directFileItems.append(
@@ -295,7 +486,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
                                 path: filePath,
                                 kind: isLarge ? .largeFile : .folderItem,
                                 label: name,
-                                parent: isRoot ? nil : nodeID,
+                                parent: job.isRoot ? nil : node.id,
                                 freed: fileFreed,
                                 size: entry.allocated,
                                 files: 1,
@@ -312,57 +503,46 @@ public final class CustomFolderScanner: @unchecked Sendable {
                     }
                 }
             case .other:
-                if !isArtifact && strcmp(ptr, ".git") == 0 { gitFile = true }
+                if strcmp(ptr, ".git") == 0 { gitFile = true }
             }
         }
 
-        let isBare = !isArtifact && hasHead && bareFolders == 2 && !gitFolder && !gitFile
-        let isLinked = !isArtifact && gitFile && !gitFolder && Scanner.isLinkedWorktree(path)
-        let gitFileDir = (!isArtifact && gitFile && !gitFolder && !isLinked) ? Scanner.gitFolder(of: path) : nil
-        let isSubmoduleOrLink = !isArtifact && gitFile && !gitFolder && !isLinked && (gitFileDir != nil || Identity(path + "/.git")?.isSymlink == true)
+        let isBare = hasHead && bareFolders == 2 && !gitFolder && !gitFile
+        let isLinked = gitFile && !gitFolder && Scanner.isLinkedWorktree(path)
+        let gitFileDir = (gitFile && !gitFolder && !isLinked) ? Scanner.gitFolder(of: path) : nil
+        let isSubmoduleOrLink = gitFile && !gitFolder && !isLinked && (gitFileDir != nil || Identity(path + "/.git")?.isSymlink == true)
         var repoStyle: Repository.Style?
-        var activeRepo = enclosingRepo
-        if !isArtifact {
-            if isBare {
-                repoStyle = .bare
-                activeRepo = path
-                stats.projects += 1
-            } else if gitFolder {
-                repoStyle = .standalone
-                activeRepo = path
-                stats.projects += 1
-            } else if isLinked {
-                repoStyle = .linked
-                activeRepo = path
-                stats.projects += 1
-            } else if isSubmoduleOrLink {
-                repoStyle = .standalone
-                activeRepo = path
-                stats.projects += 1
+        var activeRepo = job.enclosingRepo
+        if isBare {
+            repoStyle = .bare
+            activeRepo = path
+            statsLock.withLock { stats.projects += 1 }
+        } else if gitFolder {
+            repoStyle = .standalone
+            activeRepo = path
+            statsLock.withLock { stats.projects += 1 }
+        } else if isLinked {
+            repoStyle = .linked
+            activeRepo = path
+            statsLock.withLock { stats.projects += 1 }
+        } else if isSubmoduleOrLink {
+            repoStyle = .standalone
+            activeRepo = path
+            statsLock.withLock { stats.projects += 1 }
+        }
+        if gitFolder || isBare {
+            for lender in Scanner.alternates(in: isBare ? path : path + "/.git") {
+                loansLock.withLock { loans.append((lender, path)) }
             }
-            if gitFolder || isBare {
-                for lender in Scanner.alternates(in: isBare ? path : path + "/.git") {
-                    loans.append((lender, path))
-                }
-            } else if let gitFileDir {
-                for lender in Scanner.alternates(in: gitFileDir) {
-                    loans.append((lender, path))
-                }
+        } else if let gitFileDir {
+            for lender in Scanner.alternates(in: gitFileDir) {
+                loansLock.withLock { loans.append((lender, path)) }
             }
         }
 
-        let node = DirNode(
-            id: nodeID,
-            parentID: parentID,
-            path: path,
-            parentPath: parentPath,
-            isRoot: isRoot,
-            isArtifact: isArtifact,
-            artifactLabel: artifactLabel,
-            repositoryRoot: activeRepo,
-            repoStyle: repoStyle,
-            isLinkedWorktree: isLinked
-        )
+        node.repositoryRoot = activeRepo
+        node.repoStyle = repoStyle
+        node.isLinkedWorktree = isLinked
         node.size = directSize
         node.freed = directFreed
         node.files = directFilesCount
@@ -370,50 +550,105 @@ public final class CustomFolderScanner: @unchecked Sendable {
         if !complete { node.unreadable += 1 }
         node.directFiles = directFileItems
 
-        let childParentID: Int? = isRoot ? nil : nodeID
-        for (name, _) in subdirs {
-            if isCancelled { return nil }
-            let childPath = path + "/" + name
-            // Never cross nested mount points, follow symlinks, or enter hard-denied paths.
-            guard let childID = Identity(childPath), !childID.isSymlink, childID.isDirectory, childID.device == rootDevice else {
-                continue
-            }
-            if SafetyPolicy.isDeniedPath(childPath, home: home, support: support) {
-                continue
-            }
-            if name == ".git" || isArtifact || isBare {
-                let measured = MacJunkScanner.measureTree(childPath, rootDevice: rootDevice, reader: reader) { isCancelled }
-                node.size += measured.size
-                node.freed += measured.freed
-                node.files += measured.files
-                node.newest = max(node.newest, measured.newest)
-                node.unreadable += measured.unreadable
-                stats.files += measured.files
-                stats.directories += measured.directories
-                stats.unreadable += measured.unreadable
-                continue
-            }
-
-            let childIsArtifact = Places.isArtifact(name, markers: markers)
-            if let child = scanDirectory(
-                path: childPath,
-                parentPath: path,
-                parentID: childParentID,
-                isRoot: false,
-                home: home,
-                rootDevice: rootDevice,
-                enclosingRepo: activeRepo,
-                isArtifact: childIsArtifact,
-                artifactLabel: childIsArtifact ? name : nil,
-                reader: reader
-            ) {
-                node.childDirs.append(child)
-            }
+        statsLock.withLock {
+            stats.files += directFilesCount
+            if !complete { stats.unreadable += 1 }
         }
 
-        stats.files += directFilesCount
-        if !complete { stats.unreadable += 1 }
-        return node
+        let childParentID: Int? = job.isRoot ? nil : node.id
+        var next: [Job] = []
+        for (name, expected) in subdirs {
+            if isCancelled { return }
+            let childPath = path + "/" + name
+            if SafetyPolicy.isDeniedPath(childPath, home: job.home, support: support) {
+                continue
+            }
+            if name == ".git" || isBare {
+                node.lock.withLock { node.pending += 1 }
+                next.append(Job(
+                    path: childPath,
+                    node: nil,
+                    owner: node,
+                    parent: node,
+                    isRoot: false,
+                    home: job.home,
+                    rootDevice: job.rootDevice,
+                    enclosingRepo: activeRepo,
+                    expected: expected,
+                    mode: .opaque
+                ))
+                continue
+            }
+
+            let childIsPackage = SafetyPolicy.isPackageName(name)
+            let childIsArtifact = !childIsPackage && Places.isArtifact(name, markers: markers)
+            let child = DirNode(
+                id: allocID(),
+                parentID: childParentID,
+                path: childPath,
+                parentPath: path,
+                isPackage: childIsPackage,
+                isArtifact: childIsArtifact,
+                artifactLabel: childIsArtifact ? name : nil,
+                repositoryRoot: activeRepo
+            )
+            child.pending = 1
+            node.lock.withLock {
+                node.pending += 1
+                node.childDirs.append(child)
+            }
+            if childIsPackage || childIsArtifact {
+                next.append(Job(
+                    path: childPath,
+                    node: child,
+                    owner: child,
+                    parent: node,
+                    isRoot: false,
+                    home: job.home,
+                    rootDevice: job.rootDevice,
+                    enclosingRepo: activeRepo,
+                    expected: expected,
+                    mode: .opaque
+                ))
+            } else {
+                next.append(Job(
+                    path: childPath,
+                    node: child,
+                    owner: child,
+                    parent: node,
+                    isRoot: false,
+                    home: job.home,
+                    rootDevice: job.rootDevice,
+                    enclosingRepo: activeRepo,
+                    expected: expected,
+                    mode: .normal
+                ))
+            }
+        }
+        enqueue(next)
+        progress.files += directFilesCount
+    }
+
+    private func finish(_ node: DirNode) {
+        let done = node.lock.withLock { () -> Bool in
+            node.pending -= 1
+            return node.pending == 0
+        }
+        guard done else { return }
+        node.lock.withLock {
+            if node.opaqueMeasure {
+                for share in node.shareCounts.values where share.count >= share.total {
+                    node.freed += share.bytes
+                }
+                node.shareCounts.removeAll()
+            }
+        }
+    }
+
+    private func snapshotUnlocked() -> ScanStats {
+        var copy = stats
+        copy.seconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e9
+        return copy
     }
 
     private func rollup(_ node: DirNode) {
@@ -427,13 +662,43 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
     }
 
+    private func prefetchGit(rootNodes: [DirNode]) {
+        var repos: [(String, Repository.Style)] = []
+        var snapshots: Set<String> = []
+        func collect(_ node: DirNode) {
+            if let style = node.repoStyle {
+                repos.append((node.path, style))
+                if style != .bare { snapshots.insert(node.path) }
+            }
+            if let enclosing = node.repositoryRoot { snapshots.insert(enclosing) }
+            for child in node.childDirs { collect(child) }
+        }
+        for root in rootNodes {
+            collect(root)
+            if let enclosing = root.repositoryRoot { snapshots.insert(enclosing) }
+        }
+        var seenRepos: Set<String> = []
+        for (path, style) in repos where seenRepos.insert(path).inserted {
+            checks.addOperation { [self] in
+                GitSessions.bind(gitSession) {
+                    _ = gitLookup.inspect(path, style: style)
+                }
+            }
+        }
+        for path in snapshots {
+            checks.addOperation { [self] in
+                GitSessions.bind(gitSession) {
+                    _ = gitLookup.snapshot(path)
+                }
+            }
+        }
+    }
+
     // MARK: - Bottom-Up Item Construction
 
     private func buildItems(
         from node: DirNode,
         activity: Activity,
-        repoCache: inout [String: Repository],
-        snapshotCache: inout [String: GitInspector.EnclosingSnapshot],
         childrenByDirectory: inout [String: [Item]],
         specialItemsByPath: inout [String: Item]
     ) {
@@ -442,13 +707,13 @@ public final class CustomFolderScanner: @unchecked Sendable {
         for var fileItem in node.directFiles {
             if isCancelled { return }
             if let enclosing = node.repositoryRoot {
-                let snap = snapshotCached(enclosing, cache: &snapshotCache)
+                let snap = gitLookup.snapshot(enclosing)
                 if isCancelled { return }
                 let protection = GitInspector.enclosingProtectionReasons(
                     for: fileItem.path,
                     in: enclosing,
                     snapshot: snap,
-                    inspectRepo: { self.inspectCached($0, style: $1, cache: &repoCache) }
+                    inspectRepo: { self.gitLookup.inspect($0, style: $1) }
                 )
                 if !protection.isEmpty {
                     fileItem.verdict = .keep
@@ -464,14 +729,12 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 buildItems(
                     from: child,
                     activity: activity,
-                    repoCache: &repoCache,
-                    snapshotCache: &snapshotCache,
                     childrenByDirectory: &childrenByDirectory,
                     specialItemsByPath: &specialItemsByPath
                 )
             }
             if isCancelled { return }
-            let item = makeItem(for: child, activity: activity, repoCache: &repoCache, snapshotCache: &snapshotCache)
+            let item = makeItem(for: child, activity: activity)
             child.builtItem = item
             if child.isArtifact || child.repoStyle != nil || !item.repositories.isEmpty {
                 specialItemsByPath[child.path] = item
@@ -498,39 +761,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
     }
 
-    private func inspectCached(_ repoPath: String, style: Repository.Style, cache: inout [String: Repository]) -> Repository {
-        if isCancelled {
-            var failed = Repository(path: repoPath)
-            failed.failed = true
-            return failed
-        }
-        if let existing = cache[repoPath] { return existing }
-        let inspected: Repository
-        if let git = GitInspector.shared {
-            inspected = git.inspect(repoPath, style)
-        } else {
-            var failed = Repository(path: repoPath)
-            failed.failed = true
-            inspected = failed
-        }
-        cache[repoPath] = inspected
-        return inspected
-    }
-
-    private func snapshotCached(_ repoPath: String, cache: inout [String: GitInspector.EnclosingSnapshot]) -> GitInspector.EnclosingSnapshot {
-        if isCancelled { return GitInspector.EnclosingSnapshot(failed: true) }
-        if let existing = cache[repoPath] { return existing }
-        let snap = GitInspector.shared?.enclosingSnapshot(of: repoPath) ?? GitInspector.EnclosingSnapshot(failed: true)
-        cache[repoPath] = snap
-        return snap
-    }
-
-    private func makeItem(
-        for node: DirNode,
-        activity: Activity,
-        repoCache: inout [String: Repository],
-        snapshotCache: inout [String: GitInspector.EnclosingSnapshot]
-    ) -> Item {
+    private func makeItem(for node: DirNode, activity: Activity) -> Item {
         let idInfo = Identity(node.path)
         let name = (node.path as NSString).lastPathComponent
         let modified = node.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(node.newest)) : idInfo?.modified
@@ -546,10 +777,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
             if let repo = node.repositoryRoot {
                 if isCancelled {
                     facts.tracked = true
-                } else if let git = GitInspector.shared {
-                    facts.tracked = git.hasTrackedFiles(node.path, in: repo)
                 } else {
-                    facts.tracked = true
+                    facts.tracked = gitLookup.hasTrackedFiles(node.path, in: repo)
                 }
             }
             let reasons = Judge.reasons(facts)
@@ -602,7 +831,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
         }
 
         if let repoStyle = node.repoStyle {
-            let repo = inspectCached(node.path, style: repoStyle, cache: &repoCache)
+            let repo = gitLookup.inspect(node.path, style: repoStyle)
             var allRepos = [repo]
             var localSeen = Set([repo.path])
             for desc in descendantRepos where localSeen.insert(desc.path).inserted {
@@ -678,13 +907,13 @@ public final class CustomFolderScanner: @unchecked Sendable {
             reasons.append(.unreadable(node.unreadable))
         }
         if let enclosing = node.repositoryRoot, enclosing != node.path, !isCancelled {
-            let snap = snapshotCached(enclosing, cache: &snapshotCache)
+            let snap = gitLookup.snapshot(enclosing)
             if !isCancelled {
                 reasons.append(contentsOf: GitInspector.enclosingProtectionReasons(
                     for: node.path,
                     in: enclosing,
                     snapshot: snap,
-                    inspectRepo: { self.inspectCached($0, style: $1, cache: &repoCache) }
+                    inspectRepo: { self.gitLookup.inspect($0, style: $1) }
                 ))
             }
         }

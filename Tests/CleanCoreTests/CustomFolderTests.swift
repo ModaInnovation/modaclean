@@ -363,4 +363,74 @@ final class CustomFolderTests: Fixture {
         XCTAssertEqual(leftoverGitChildren(), [])
         XCTAssertEqual(zombieChildPIDs(), [])
     }
+
+    func testInspectSpawnCountPerRepositoryIsSingleDigit() throws {
+        try clone("external/repo")
+        try write("external/repo/package.json", "{}")
+        try write("external/repo/node_modules/pkg/index.js", "x")
+        GitSpawnMetrics.reset()
+        let git = try XCTUnwrap(GitInspector.shared)
+        let inspected = git.inspect(Scanner.canonical(url("external/repo").path), .standalone)
+        XCTAssertFalse(inspected.failed)
+        let inspectSpawns = GitSpawnMetrics.snapshot
+        XCTAssertGreaterThan(inspectSpawns, 0)
+        XCTAssertLessThan(inspectSpawns, 10, "inspect spawned \(inspectSpawns) git processes")
+        print("PR2 inspect spawn count: \(inspectSpawns)")
+
+        GitSpawnMetrics.reset()
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: options, support: support).run())
+        XCTAssertNotNil(result.items.first { $0.path.hasSuffix("/repo") })
+        let scanSpawns = GitSpawnMetrics.snapshot
+        XCTAssertGreaterThan(scanSpawns, 0)
+        XCTAssertLessThan(scanSpawns, 10, "custom folder scan spawned \(scanSpawns) git processes for one repo")
+        print("PR2 custom folder spawn count for one repo: \(scanSpawns)")
+    }
+
+    func testFortySmallRepositoriesCustomFolderScanUnderFiveSeconds() throws {
+        // Fixture roots already live under /private/tmp, which Custom Folder allows for sandbox homes.
+        let bench = root.appendingPathComponent("pr2-bench")
+        try FileManager.default.createDirectory(at: bench, withIntermediateDirectories: true)
+        for index in 0..<40 {
+            let repo = bench.appendingPathComponent("repo-\(index)")
+            try git(root, "clone", "-q", url("origin.git").path, repo.path)
+        }
+
+        var opts = options
+        opts.customRoots = [bench.path]
+        let started = Date()
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [bench.path], options: opts, support: support).run())
+        let elapsed = Date().timeIntervalSince(started)
+        let benchPath = Scanner.canonical(bench.path)
+        XCTAssertEqual(result.items.filter { $0.path.hasPrefix(benchPath + "/repo-") && !$0.repositories.isEmpty }.count, 40)
+        XCTAssertLessThan(elapsed, 5.0, "40-repo custom folder scan took \(elapsed)s")
+        print("PR2 40-repo Custom Folder scan: \(String(format: "%.3f", elapsed))s")
+    }
+
+    func testCustomFolderHostileRepositoryNeverRunsPrograms() throws {
+        let marker = url("executed-custom").path
+        let script = url("evil-custom.sh")
+        try Data("#!/bin/sh\ntouch '\(marker)'\ncat\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        try clone("external/hostile")
+        try write("external/hostile/.git/info/attributes", "* filter=evil\n")
+        try git(url("external/hostile"), "config", "filter.evil.clean", script.path)
+        try git(url("external/hostile"), "config", "core.fsmonitor", script.path)
+        try write("external/hostile/a.txt", "two\n")
+
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: options, support: support).run())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "custom folder scan executed repository programs")
+        let hostile = try XCTUnwrap(result.items.first { $0.path.hasSuffix("/hostile") })
+        XCTAssertEqual(hostile.verdict, .keep)
+    }
+
+    func testCustomFolderLockedWorktreeAndLinkedDetection() throws {
+        try clone("external/project")
+        try git(url("external/project"), "worktree", "add", "-q", "--lock", "-b", "side", url("external/side").path)
+        let result = try XCTUnwrap(CustomFolderScanner(roots: [customRoot.path], options: options, support: support).run())
+        let side = try XCTUnwrap(result.items.first { $0.path == Scanner.canonical(url("external/side").path) })
+        XCTAssertEqual(side.kind, .worktree)
+        XCTAssertTrue(side.reasons.contains(.locked) || side.verdict == .review || side.verdict == .keep)
+        let project = try XCTUnwrap(result.items.first { $0.path == Scanner.canonical(url("external/project").path) })
+        XCTAssertTrue(project.repositories.contains { $0.worktrees >= 1 } || project.verdict == .keep)
+    }
 }

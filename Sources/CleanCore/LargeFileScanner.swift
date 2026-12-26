@@ -15,12 +15,11 @@ public final class LargeFileScanner: @unchecked Sendable {
     private var stack: [(path: String, isHomeRoot: Bool, expected: Int?)] = []
     private let idle = Atomic(0)
     private let cancelled = Atomic(false)
+    private let gitSession = GitSession()
+    private let gitLookup = GitLookup()
     private var stats = ScanStats()
     private var found: [Item] = []
     private var nextID = 0
-    private let repoLock = NSLock()
-    private var repoCache: [String: Repository] = [:]
-    private var snapshotCache: [String: GitInspector.EnclosingSnapshot] = [:]
     private let started = DispatchTime.now()
 
     public init(
@@ -35,10 +34,13 @@ public final class LargeFileScanner: @unchecked Sendable {
 
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
+        gitSession.cancel()
         condition.withLock { condition.broadcast() }
     }
 
     public func run() -> ScanResult? {
+        gitSession.reset()
+        gitLookup.reset()
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Scanner.canonical(options.home)
         guard let homeID = Identity(home), homeID.isDirectory else {
@@ -47,10 +49,6 @@ public final class LargeFileScanner: @unchecked Sendable {
         let homeDevice = homeID.device
         let rescuedPath = support + "/Rescued"
         let floor = max(1, options.largeMinBytes)
-        repoLock.withLock {
-            repoCache = [:]
-            snapshotCache = [:]
-        }
 
         stack = [(home, true, nil)]
 
@@ -58,7 +56,9 @@ public final class LargeFileScanner: @unchecked Sendable {
         for _ in 0..<options.threads {
             workers.enter()
             let thread = Thread { [self] in
-                walk(home: home, homeDevice: homeDevice, rescuedPath: rescuedPath, floor: floor)
+                GitSessions.bind(gitSession) {
+                    walk(home: home, homeDevice: homeDevice, rescuedPath: rescuedPath, floor: floor)
+                }
                 workers.leave()
             }
             thread.qualityOfService = .userInitiated
@@ -147,13 +147,13 @@ public final class LargeFileScanner: @unchecked Sendable {
                 var reasons: [Reason] = [.largeFile]
                 if let enclosing = Scanner.enclosingRepository(candidate.path) {
                     if cancelled.load(ordering: .relaxed) { return }
-                    let snap = snapshotCached(enclosing)
-                    if cancelled.load(ordering: .relaxed) { return }
+                    let snap = gitLookup.snapshot(enclosing)
+                    if cancelled.load(ordering: .relaxed) || gitSession.isCancelled { return }
                     let protection = GitInspector.enclosingProtectionReasons(
                         for: candidate.path,
                         in: enclosing,
                         snapshot: snap,
-                        inspectRepo: { self.inspectCached($0, style: $1) }
+                        inspectRepo: { self.gitLookup.inspect($0, style: $1) }
                     )
                     if !protection.isEmpty {
                         verdict = .keep
@@ -222,33 +222,6 @@ public final class LargeFileScanner: @unchecked Sendable {
             condition.broadcast()
         }
         condition.unlock()
-    }
-
-    private func inspectCached(_ repoPath: String, style: Repository.Style) -> Repository {
-        if let existing = repoLock.withLock({ repoCache[repoPath] }) { return existing }
-        let inspected: Repository
-        if let git = GitInspector.shared {
-            inspected = git.inspect(repoPath, style)
-        } else {
-            var failed = Repository(path: repoPath)
-            failed.failed = true
-            inspected = failed
-        }
-        return repoLock.withLock {
-            if let existing = repoCache[repoPath] { return existing }
-            repoCache[repoPath] = inspected
-            return inspected
-        }
-    }
-
-    private func snapshotCached(_ repoPath: String) -> GitInspector.EnclosingSnapshot {
-        if let existing = repoLock.withLock({ snapshotCache[repoPath] }) { return existing }
-        let snap = GitInspector.shared?.enclosingSnapshot(of: repoPath) ?? GitInspector.EnclosingSnapshot(failed: true)
-        return repoLock.withLock {
-            if let existing = snapshotCache[repoPath] { return existing }
-            snapshotCache[repoPath] = snap
-            return snap
-        }
     }
 
     private func add(_ progress: inout ScanStats) {

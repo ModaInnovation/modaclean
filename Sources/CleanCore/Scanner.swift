@@ -104,6 +104,7 @@ public final class Scanner: @unchecked Sendable {
     private let idle = Atomic(0)
     private let cancelled = Atomic(false)
     private let gitSession = GitSession()
+    private let gitLookup = GitLookup()
     private var nodes: [Node] = []
     private var stats = ScanStats()
     private let started = DispatchTime.now()
@@ -131,6 +132,7 @@ public final class Scanner: @unchecked Sendable {
     /// 阻塞到扫描结束，须在后台线程调用。取消时返回空。
     public func run() -> ScanResult? {
         gitSession.reset()
+        gitLookup.reset()
         // 双保险：即使漏判，也不触发云端文件下载。
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Self.canonical(options.home)
@@ -606,10 +608,10 @@ public final class Scanner: @unchecked Sendable {
             if facts.usedBy == nil, node.kind == .artifact, let repository = node.repository { facts.usedBy = activity.worker(in: repository) }
         }
         if cancelled.load(ordering: .relaxed) || gitSession.isCancelled { return }
-        if let git = GitInspector.shared {
-            facts.repositories = node.repositories.map { git.inspect($0.path, $0.style) }
+        if GitInspector.shared != nil {
+            facts.repositories = node.repositories.map { gitLookup.inspect($0.path, style: $0.style) }
             if cancelled.load(ordering: .relaxed) || gitSession.isCancelled { return }
-            if node.kind == .artifact, let repository = node.repository { facts.tracked = git.hasTrackedFiles(node.path, in: repository) }
+            if node.kind == .artifact, let repository = node.repository { facts.tracked = gitLookup.hasTrackedFiles(node.path, in: repository) }
         } else {
             // 没有 Git 就无从证明，仓库里的产物也一样。
             facts.tracked = node.kind == .artifact && node.repository != nil
