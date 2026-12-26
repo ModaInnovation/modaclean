@@ -14,9 +14,13 @@ final class SpaceModel {
     private(set) var stats = ScanStats()
 
     @ObservationIgnored private let options: ScanOptions
+    @ObservationIgnored private let store: ScanCache<SpaceResult>
     @ObservationIgnored private var scanner: SpaceScanner?
 
-    init(options: ScanOptions) { self.options = options }
+    init(options: ScanOptions, store: ScanCache<SpaceResult>) {
+        self.options = options
+        self.store = store
+    }
 
     // MARK: - Scanning
 
@@ -26,10 +30,10 @@ final class SpaceModel {
         options.includeProtected = includingProtected
         scanning = true
         stats = ScanStats()
-        let scanner = SpaceScanner(options: options) { [weak self] event in
+        let scanner = SpaceScanner(options: options, applications: options.applicationFolders.first ?? "") { [weak self] event in
             guard case .progress(let stats) = event else { return }
             Task { @MainActor in
-                guard let self, self.scanning else { return }
+                guard let self, self.scanner != nil else { return }
                 self.stats = stats
             }
         }
@@ -37,13 +41,27 @@ final class SpaceModel {
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { scanner.run() }.value
             guard let self else { return }
-            scanning = false
+            let cancelled = self.scanner == nil
             self.scanner = nil
-            if let result { show(result, date: Date()) } else if let old = self.result { stats = old.stats }
+            if let result, !cancelled {
+                show(result, date: Date())
+                await persist()
+            } else if let old = self.result {
+                stats = old.stats
+            }
+            scanning = false
         }
     }
 
-    func cancel() { scanner?.cancel() }
+    func cancel() {
+        scanner?.cancel()
+        scanner = nil
+    }
+
+    func persist() async {
+        guard let result, let scannedAt else { return store.invalidate() }
+        await store.persist(.init(date: scannedAt, includesProtected: !result.skippedProtected, result: result))
+    }
 
     func show(_ result: SpaceResult, date: Date) {
         self.result = result

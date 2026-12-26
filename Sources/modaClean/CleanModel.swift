@@ -171,8 +171,8 @@ final class CleanModel {
         self.support = support
         self.cleaner = cleaner ?? Cleaner(options: options, support: support)
         self.defaults = defaults
-        space = SpaceModel(options: options)
-        apps = AppsModel(options: options, support: support)
+        space = SpaceModel(options: options, store: macStore.folders)
+        apps = AppsModel(options: options, support: support, store: macStore.apps)
         self.access = access ?? DiskAccess(defaults: defaults)
 
         if let rawMode = defaults?.string(forKey: Self.modeKey), let savedMode = CleanMode(rawValue: rawMode) {
@@ -255,6 +255,13 @@ final class CleanModel {
         }
         if let savedMac = macStore.load() {
             showMac(savedMac.result, date: savedMac.date)
+        }
+        if let saved = macStore.folders.load(),
+           saved.result.fullDiskAccess == access.granted, saved.includesProtected == includesProtected {
+            space.show(saved.result, date: saved.date)
+        }
+        if let saved = macStore.apps.load(), saved.result.fullDiskAccess == access.granted {
+            apps.show(saved.result, date: saved.date)
         }
         refreshDerived()
 
@@ -614,7 +621,8 @@ final class CleanModel {
     ) async {
         progress = Progress(total: total)
         cancelAllScans()
-        while devScanning || macScanning || customScanning {
+        // Finish any outstanding snapshot writes before removing cleaned paths.
+        while devScanning || macScanning || customScanning || space.scanning || apps.scanning {
             try? await Task.sleep(for: .milliseconds(20))
         }
         report = nil
@@ -640,9 +648,13 @@ final class CleanModel {
         }
         result.rescued = await job.value
         result.after = .current()
+        if !result.done.isEmpty {
+            forget(Set(result.done.map(\.path)), in: scope)
+            await space.persist()
+            await apps.persist()
+        }
         progress = nil
         report = result
-        forget(Set(result.done.map(\.path)), in: scope)
         history = History(support).load()
         if rescanAfterDev && !result.done.isEmpty {
             rescanDev()
@@ -650,7 +662,6 @@ final class CleanModel {
     }
 
     private func forget(_ paths: Set<String>, in scope: CleanTargetScope) {
-        guard !paths.isEmpty else { return }
         space.forget(paths)
         apps.forget(paths)
         appsIncluded.subtract(paths)

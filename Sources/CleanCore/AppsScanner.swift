@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 /// An installed app with everything in the user’s Library that belongs to it.
-public struct InstalledApp: Identifiable, Sendable {
+public struct InstalledApp: Codable, Identifiable, Sendable {
     public var path: String
     public var name: String
     public var bundleID: String
@@ -67,7 +67,7 @@ public struct InstalledApp: Identifiable, Sendable {
     private func own(_ items: [Item]) -> Int64 { items.reduce(0) { shared.contains($1.path) ? $0 : $0 + $1.size } }
 }
 
-public struct AppsResult: Sendable {
+public struct AppsResult: Codable, Sendable {
     /// Largest first.
     public var apps: [InstalledApp]
     /// Library folders no installed app could be matched to.
