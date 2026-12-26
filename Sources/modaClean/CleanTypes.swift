@@ -1,0 +1,301 @@
+import CleanCore
+import Foundation
+
+/// Cached Dev & AI scan result persisted for instant launch display.
+struct ScanStore {
+    var url: URL?
+
+    static let standard = ScanStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("modaClean/last-scan.json"))
+
+    struct Saved: Codable {
+        var date: Date
+        var includesProtected: Bool
+        var result: ScanResult
+    }
+
+    func load() -> Saved? {
+        guard let url, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Saved.self, from: data)
+    }
+
+    func save(_ saved: Saved) {
+        guard let url, let data = try? JSONEncoder().encode(saved) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
+/// Cached Mac mode scan result (System Junk + Large & Old Files).
+struct MacScanStore {
+    var url: URL?
+
+    static let standard = MacScanStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+        .appendingPathComponent("modaClean/last-scan-mac.json"))
+
+    struct Saved: Codable {
+        var date: Date
+        var includesProtected: Bool
+        var result: MacScanResult
+    }
+
+    func load() -> Saved? {
+        guard let url, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Saved.self, from: data)
+    }
+
+    func save(_ saved: Saved) {
+        guard let url, let data = try? JSONEncoder().encode(saved) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
+enum LargeSizeFilter: Int64, CaseIterable, Hashable {
+    case mb50 = 50_000_000
+    case mb100 = 100_000_000
+    case mb500 = 500_000_000
+    case gb1 = 1_000_000_000
+}
+
+enum LargeAgeFilter: Int, CaseIterable, Hashable {
+    case any = 0
+    case days30 = 30
+    case days90 = 90
+    case year1 = 365
+}
+
+enum LargeKindFilter: String, CaseIterable, Hashable {
+    case all
+    case video
+    case diskImage
+    case archive
+    case audioImage
+    case other
+
+    func matches(_ category: FileCategory?) -> Bool {
+        switch self {
+        case .all: true
+        case .video: category == .video
+        case .diskImage: category == .diskImage
+        case .archive: category == .archive
+        case .audioImage: category == .audioImage
+        case .other: (category ?? .other) == .other
+        }
+    }
+}
+
+enum LargeSort: String, CaseIterable, Hashable {
+    case largest
+    case oldest
+    case name
+}
+
+enum CustomFilter: String, CaseIterable, Hashable {
+    case all
+    case devGit
+    case large
+}
+
+enum CustomSort: String, CaseIterable, Hashable {
+    case largest
+    case name
+    case newest
+}
+
+/// A grouped list section. Tiny items fold under a toggle row so large items stay visible.
+struct Group: Identifiable, Equatable, Sendable {
+    var kind: Kind
+    var main: [Item]
+    var small: [Item]
+    var freed: Int64
+    var id: Kind { kind }
+
+    static func == (a: Group, b: Group) -> Bool {
+        a.kind == b.kind && a.freed == b.freed && a.main.map(\.path) == b.main.map(\.path) && a.small.count == b.small.count
+    }
+}
+
+/// A tile inside `SpaceMap`. Tiny items are rolled into a single "more" tile.
+struct MapTile: Identifiable, Sendable {
+    var id: String
+    var verdict: Verdict
+    var items: [Item]
+    var bytes: Int64
+    var customTitle: String? = nil
+
+    var item: Item? { items.count == 1 ? items[0] : nil }
+}
+
+struct MapBlock: Identifiable, Sendable {
+    var id: String
+    var verdict: Verdict
+    var tiles: [MapTile]
+    var bytes: Int64
+    var customTitle: String? = nil
+    var customSymbol: String? = nil
+
+    init(
+        id: String,
+        verdict: Verdict,
+        items: [Item],
+        limit: Int,
+        customTitle: String? = nil,
+        customSymbol: String? = nil,
+        useTotalSize: Bool = false,
+        tileTitle: ((Item) -> String)? = nil
+    ) {
+        let metric: (Item) -> Int64 = { useTotalSize ? $0.size : $0.freed }
+        let ranked = Self.rankedTiles(items, limit: limit, metric: metric)
+        var tiles = ranked.top.map {
+            MapTile(id: $0.path, verdict: $0.verdict ?? verdict, items: [$0], bytes: metric($0), customTitle: tileTitle?($0))
+        }
+        if !ranked.rest.isEmpty {
+            tiles.append(MapTile(id: "rest-" + id, verdict: verdict, items: ranked.rest, bytes: ranked.restBytes))
+        }
+        self.id = id
+        self.verdict = verdict
+        self.tiles = tiles.sorted { $0.bytes > $1.bytes }
+        self.customTitle = customTitle
+        self.customSymbol = customSymbol
+        bytes = tiles.reduce(0) { $0 + $1.bytes }
+    }
+
+    /// Same order as a full sort, but only the visible head is fully ordered when the list is long.
+    private static func rankedTiles(
+        _ items: [Item],
+        limit: Int,
+        metric: (Item) -> Int64
+    ) -> (top: [Item], rest: [Item], restBytes: Int64) {
+        func better(_ a: Item, _ b: Item) -> Bool {
+            let left = metric(a), right = metric(b)
+            return left == right ? a.path > b.path : left > right
+        }
+        var candidates: [Item] = []
+        candidates.reserveCapacity(items.count)
+        for item in items where metric(item) > 0 { candidates.append(item) }
+        let cut = candidates.count > limit + 1 ? limit : candidates.count
+        if cut <= 0 {
+            return ([], candidates, candidates.reduce(0) { $0 + metric($1) })
+        }
+        if candidates.count <= cut {
+            candidates.sort(by: better)
+            return (candidates, [], 0)
+        }
+        var top: [Item] = []
+        var rest: [Item] = []
+        var restBytes: Int64 = 0
+        top.reserveCapacity(cut)
+        rest.reserveCapacity(candidates.count - cut)
+        for item in candidates {
+            if top.count < cut {
+                top.append(item)
+                if top.count == cut { top.sort(by: better) }
+                continue
+            }
+            if better(item, top[cut - 1]) {
+                let displaced = top.removeLast()
+                var index = top.count
+                while index > 0, better(item, top[index - 1]) { index -= 1 }
+                top.insert(item, at: index)
+                rest.append(displaced)
+                restBytes += metric(displaced)
+            } else {
+                rest.append(item)
+                restBytes += metric(item)
+            }
+        }
+        return (top, rest, restBytes)
+    }
+}
+
+struct Disk: Equatable, Sendable {
+    var total: Int64 = 0
+    var free: Int64 = 0
+
+    static func current() -> Disk {
+        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
+        guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys) else { return Disk() }
+        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: Int64(values.volumeAvailableCapacityForImportantUsage ?? 0))
+    }
+}
+
+enum Page: Hashable {
+    case overview
+    case verdict(Verdict)
+    case macJunk
+    case largeFiles
+    case folders
+    case apps
+    case customFolder
+    case history
+    case general
+    case updates
+
+    static func all(for mode: CleanMode) -> [Page] {
+        switch mode {
+        case .devAI:
+            [.overview] + Verdict.allCases.map(Page.verdict) + [.customFolder, .history, .general, .updates]
+        case .mac:
+            [.overview, .macJunk, .largeFiles, .folders, .apps, .customFolder, .history, .general, .updates]
+        }
+    }
+
+    static let all: [Page] = all(for: .devAI)
+
+    static func adjacent(to page: Page, delta: Int, mode: CleanMode = .devAI) -> Page {
+        let pages = all(for: mode)
+        guard let index = pages.firstIndex(of: page) else { return pages[0] }
+        return pages[min(max(index + delta, 0), pages.count - 1)]
+    }
+}
+
+struct Summary: Equatable, Sendable {
+    var count = 0
+    var freed: Int64 = 0
+}
+
+struct Progress: Equatable {
+    var total = 0
+    var finished = 0
+    var current = ""
+    var erasing = false
+    var stage: RescueStage?
+}
+
+struct Report {
+    var rescued: CleanRecord?
+    var done: [CleanRecord] = []
+    var skipped: [(item: Item, why: String)] = []
+    var before = Disk()
+    var after = Disk()
+
+    var erased: Int64 { done.filter { $0.method == .erased || $0.method == .deletedFromTrash }.reduce(0) { $0 + $1.freed } }
+    var deletedFromTrash: Int64 { done.filter { $0.method == .deletedFromTrash }.reduce(0) { $0 + $1.freed } }
+    var trashed: Int64 { done.filter { $0.method == .trashed }.reduce(0) { $0 + $1.freed } }
+}
+
+/// Collects scanner events off the main thread so the UI can drain them in batches.
+final class ScanInbox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Item] = []
+    private var progress: ScanStats?
+
+    func add(_ event: ScanEvent) {
+        lock.withLock {
+            switch event {
+            case .item(let item): items.append(item)
+            case .progress(let stats): progress = stats
+            }
+        }
+    }
+
+    func take() -> ([Item], ScanStats?) {
+        lock.withLock {
+            defer { items = []; progress = nil }
+            return (items, progress)
+        }
+    }
+}

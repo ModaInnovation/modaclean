@@ -37,7 +37,10 @@ struct AppsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { focus = .list }
+        .onAppear {
+            focus = .list
+            AppIconCache.shared.prefetch(apps.visible.map(\.path))
+        }
         .onChange(of: searchTrigger) { focus = .search }
     }
 
@@ -160,6 +163,8 @@ struct AppsView: View {
                 return .handled
             }
             .onChange(of: model.focused) { _, path in if let path { proxy.scrollTo(path) } }
+            .onAppear { AppIconCache.shared.prefetch(apps.visible.map(\.path)) }
+            .onChange(of: apps.visible.map(\.path)) { _, paths in AppIconCache.shared.prefetch(paths) }
         }
     }
 
@@ -179,9 +184,22 @@ struct AppsView: View {
 struct AppIcon: View {
     let path: String
     let size: CGFloat
+    @State private var image: NSImage?
 
     var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: path)).resizable().scaledToFit().frame(width: size, height: size).accessibilityHidden(true)
+        let shown = image ?? AppIconCache.shared.peek(path)
+        SwiftUI.Group {
+            if let shown {
+                Image(nsImage: shown).resizable().scaledToFit()
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: path) {
+            image = await AppIconCache.shared.image(for: path)
+        }
     }
 }
 
