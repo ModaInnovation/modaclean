@@ -103,6 +103,7 @@ public final class Scanner: @unchecked Sendable {
     private var stack: [Job] = []
     private let idle = Atomic(0)
     private let cancelled = Atomic(false)
+    private let gitSession = GitSession()
     private var nodes: [Node] = []
     private var stats = ScanStats()
     private let started = DispatchTime.now()
@@ -122,12 +123,14 @@ public final class Scanner: @unchecked Sendable {
 
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
+        gitSession.cancel()
         condition.withLock { condition.broadcast() }
         checks.cancelAllOperations()
     }
 
     /// 阻塞到扫描结束，须在后台线程调用。取消时返回空。
     public func run() -> ScanResult? {
+        gitSession.reset()
         // 双保险：即使漏判，也不触发云端文件下载。
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Self.canonical(options.home)
@@ -581,6 +584,12 @@ public final class Scanner: @unchecked Sendable {
 
     private func conclude(_ node: Node) {
         context.wait()
+        guard !cancelled.load(ordering: .relaxed) else { return }
+        GitSessions.bind(gitSession) { concludeBound(node) }
+    }
+
+    private func concludeBound(_ node: Node) {
+        guard !cancelled.load(ordering: .relaxed), !gitSession.isCancelled else { return }
         guard var item = node.item else { return }
         var facts = Judge.Facts(kind: node.kind)
         facts.unreadable = node.unreadable
@@ -596,8 +605,10 @@ public final class Scanner: @unchecked Sendable {
             // 有程序在项目里工作时，抽走它的依赖会让任务中途失败。
             if facts.usedBy == nil, node.kind == .artifact, let repository = node.repository { facts.usedBy = activity.worker(in: repository) }
         }
+        if cancelled.load(ordering: .relaxed) || gitSession.isCancelled { return }
         if let git = GitInspector.shared {
             facts.repositories = node.repositories.map { git.inspect($0.path, $0.style) }
+            if cancelled.load(ordering: .relaxed) || gitSession.isCancelled { return }
             if node.kind == .artifact, let repository = node.repository { facts.tracked = git.hasTrackedFiles(node.path, in: repository) }
         } else {
             // 没有 Git 就无从证明，仓库里的产物也一样。

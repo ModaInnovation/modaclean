@@ -62,6 +62,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
     private let support: String
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let cancelled = Atomic(false)
+    private let gitSession = GitSession()
     private var nextID = 0
     private var stats = ScanStats()
     private var loans: [(lender: String, borrower: String)] = []
@@ -81,6 +82,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
 
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
+        gitSession.cancel()
     }
 
     /// Validates a user-provided folder path before scanning.
@@ -100,6 +102,11 @@ public final class CustomFolderScanner: @unchecked Sendable {
     }
 
     public func run() throws -> CustomFolderScanResult? {
+        gitSession.reset()
+        return try GitSessions.bind(gitSession) { try runBound() }
+    }
+
+    private func runBound() throws -> CustomFolderScanResult? {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Scanner.canonical(options.home)
         var validatedRoots: [String] = []
@@ -492,6 +499,11 @@ public final class CustomFolderScanner: @unchecked Sendable {
     }
 
     private func inspectCached(_ repoPath: String, style: Repository.Style, cache: inout [String: Repository]) -> Repository {
+        if isCancelled {
+            var failed = Repository(path: repoPath)
+            failed.failed = true
+            return failed
+        }
         if let existing = cache[repoPath] { return existing }
         let inspected: Repository
         if let git = GitInspector.shared {
@@ -506,6 +518,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
     }
 
     private func snapshotCached(_ repoPath: String, cache: inout [String: GitInspector.EnclosingSnapshot]) -> GitInspector.EnclosingSnapshot {
+        if isCancelled { return GitInspector.EnclosingSnapshot(failed: true) }
         if let existing = cache[repoPath] { return existing }
         let snap = GitInspector.shared?.enclosingSnapshot(of: repoPath) ?? GitInspector.EnclosingSnapshot(failed: true)
         cache[repoPath] = snap
@@ -531,7 +544,9 @@ public final class CustomFolderScanner: @unchecked Sendable {
                 facts.usedBy = activity.worker(in: repo)
             }
             if let repo = node.repositoryRoot {
-                if let git = GitInspector.shared {
+                if isCancelled {
+                    facts.tracked = true
+                } else if let git = GitInspector.shared {
                     facts.tracked = git.hasTrackedFiles(node.path, in: repo)
                 } else {
                     facts.tracked = true

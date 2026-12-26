@@ -1,4 +1,72 @@
+import Darwin
 import Foundation
+
+/// Per-scan / per-clean tracker for in-flight `git` subprocesses so cancel can terminate them.
+final class GitSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var processes: [ObjectIdentifier: Process] = [:]
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func reset() {
+        lock.withLock {
+            cancelled = false
+            processes.removeAll()
+        }
+    }
+
+    func cancel() {
+        let running: [Process] = lock.withLock {
+            cancelled = true
+            return Array(processes.values)
+        }
+        for process in running { Self.stop(process) }
+    }
+
+    func attach(_ process: Process) {
+        let shouldStop = lock.withLock { () -> Bool in
+            processes[ObjectIdentifier(process)] = process
+            return cancelled
+        }
+        if shouldStop { Self.stop(process) }
+    }
+
+    func detach(_ process: Process) {
+        lock.withLock { processes[ObjectIdentifier(process)] = nil }
+    }
+
+    static func stop(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let pid = process.processIdentifier
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
+            if process.isRunning { kill(pid, SIGKILL) }
+        }
+    }
+}
+
+/// Binds a `GitSession` to the current thread so nested `GitInspector.run` calls can observe cancel.
+enum GitSessions {
+    private static let key = "modaClean.gitSession"
+
+    static var current: GitSession? {
+        Thread.current.threadDictionary[key] as? GitSession
+    }
+
+    static func bind<T>(_ session: GitSession, _ body: () throws -> T) rethrows -> T {
+        let previous = current
+        Thread.current.threadDictionary[key] = session
+        defer {
+            if let previous {
+                Thread.current.threadDictionary[key] = previous
+            } else {
+                Thread.current.threadDictionary.removeObject(forKey: key)
+            }
+        }
+        return try body()
+    }
+}
 
 /// 只读检查 Git 仓库。禁用会执行外部程序、写索引或联网的功能。
 ///
@@ -30,6 +98,8 @@ struct GitInspector {
     }
 
     func run(_ path: String, _ arguments: [String], input: Data? = nil, timeout: TimeInterval = 30) -> Data? {
+        let session = GitSessions.current
+        if session?.isCancelled == true { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = Self.commandArguments(path: path, arguments: arguments)
@@ -45,8 +115,21 @@ struct GitInspector {
         let stdin = input.map { _ in Pipe() }
         process.standardInput = stdin ?? FileHandle.nullDevice
         do { try process.run() } catch { return nil }
-        let watchdog = DispatchWorkItem { process.terminate() }
+        session?.attach(process)
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        defer {
+            session?.detach(process)
+            watchdog.cancel()
+            try? stdin?.fileHandleForWriting.close()
+            if process.isRunning { GitSession.stop(process) }
+            process.waitUntilExit()
+            try? output.fileHandleForReading.close()
+        }
+        if session?.isCancelled == true {
+            GitSession.stop(process)
+            return nil
+        }
         if let input, let stdin {
             DispatchQueue.global().async {
                 try? stdin.fileHandleForWriting.write(contentsOf: input)
@@ -56,6 +139,7 @@ struct GitInspector {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         watchdog.cancel()
+        if session?.isCancelled == true { return nil }
         return process.terminationReason == .exit && process.terminationStatus == 0 ? data : nil
     }
 
@@ -67,6 +151,7 @@ struct GitInspector {
     private static let localRefs = ["--exclude=refs/stash", "--exclude=refs/prefetch/*", "--all", "--not", "--remotes"]
 
     func hasTrackedFiles(_ directory: String, in repository: String) -> Bool {
+        if GitSessions.current?.isCancelled == true { return true }
         guard directory.hasPrefix(repository + "/") else { return true }
         // 磁盘不分大小写，而 Git 分：文件夹改过大小写后，按原样查会查不到。
         guard let output = run(repository, ["ls-files", "-z", "--", ":(top,icase,literal)" + directory.dropFirst(repository.count + 1)]) else { return true }
@@ -117,6 +202,7 @@ struct GitInspector {
 
     /// Captures `ls-files` and `status` once per enclosing repository so scans never spawn git per file.
     func enclosingSnapshot(of repository: String) -> EnclosingSnapshot {
+        if GitSessions.current?.isCancelled == true { return EnclosingSnapshot(failed: true) }
         guard let top = lines(repository, ["rev-parse", "--show-toplevel"])?.first,
               Scanner.canonical(top) == Scanner.canonical(repository),
               !definesPrograms(repository),
@@ -168,6 +254,7 @@ struct GitInspector {
 
     /// Read-only status check scoped to a subdirectory inside an enclosing Git repository.
     func inspectSubtree(_ directory: String, in repository: String) -> SubtreeStatus {
+        if GitSessions.current?.isCancelled == true { return SubtreeStatus(failed: true) }
         guard directory.hasPrefix(repository + "/"),
               let top = lines(repository, ["rev-parse", "--show-toplevel"])?.first,
               Scanner.canonical(top) == Scanner.canonical(repository),
@@ -314,6 +401,11 @@ struct GitInspector {
     }
 
     func inspect(_ path: String, _ style: Repository.Style) -> Repository {
+        if GitSessions.current?.isCancelled == true {
+            var repository = Repository(path: path)
+            repository.failed = true
+            return repository
+        }
         if style == .bare { return inspectBare(path) }
         let linked = style == .linked
         var repository = Repository(path: path)
@@ -368,6 +460,10 @@ struct GitInspector {
     /// 裸仓库没有工作目录，只看提交。镜像克隆分不清哪些是本地的，宁可多留。
     private func inspectBare(_ path: String) -> Repository {
         var repository = Repository(path: path)
+        if GitSessions.current?.isCancelled == true {
+            repository.failed = true
+            return repository
+        }
         guard !definesPrograms(path), lines(path, ["rev-parse", "--is-bare-repository"]) == ["true"],
               let local = lines(path, ["rev-list"] + Self.localRefs) else {
             repository.failed = true

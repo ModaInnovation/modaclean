@@ -796,6 +796,37 @@ final class CleanerTests: Fixture {
         XCTAssertFalse(exists("home/victim/sub"))
     }
 
+    func testStopTerminatesInFlightGitDuringClean() throws {
+        try clone("tmp/job/repo")
+        let bulk = url("tmp/job/repo/bulk")
+        try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: true)
+        for index in 0..<4000 {
+            try Data("payload-\(index)\n".utf8).write(to: bulk.appendingPathComponent("\(index).txt"))
+        }
+        try age(url("tmp/job"))
+        let job = try item("tmp/job")
+        let cleaner = cleaner()
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var outcome: CleanOutcome?
+        DispatchQueue.global(qos: .userInitiated).async {
+            outcome = cleaner.rescue(job)
+            finished.signal()
+        }
+        XCTAssertTrue(waitForChildGit(), "clean/rescue never spawned git")
+        let cancelledAt = Date()
+        cleaner.stop()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 1.0)
+        XCTAssertEqual(outcome, .failed("cancelled"))
+        let reapDeadline = Date().addingTimeInterval(1)
+        while Date() < reapDeadline, !leftoverGitChildren().isEmpty || !zombieChildPIDs().isEmpty {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(leftoverGitChildren(), [])
+        XCTAssertEqual(zombieChildPIDs(), [])
+        XCTAssertTrue(exists("tmp/job/repo/a.txt"))
+    }
+
     func testStreamingManifestAndRescueCancellationTerminatesArchiver() throws {
         let baseData = Data(repeating: 0x41, count: 1_200_000)
         var flippedData = baseData

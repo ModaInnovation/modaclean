@@ -323,6 +323,109 @@ final class ScannerTests: Fixture {
         XCTAssertEqual(try verdict("home/project/node_modules"), .inUse)
     }
 
+    func testProcessNamingIgnoresNestedAppToolchainBinaries() {
+        XCTAssertEqual(Activity.processName(executable: "/bin/sleep"), "sleep")
+        XCTAssertEqual(Activity.processName(executable: "/Applications/Xcode-27.2.app/Contents/MacOS/Xcode"), "Xcode-27.2")
+        XCTAssertEqual(
+            Activity.processName(executable: "/Applications/Xcode-27.2.app/Contents/Developer/usr/bin/git"),
+            "git"
+        )
+        XCTAssertEqual(
+            Activity.processName(executable: "/Applications/Xcode-27.2.app/Contents/Developer/usr/libexec/git-core/git"),
+            "git"
+        )
+        XCTAssertNil(Activity.runningAppBundle(executable: "/Applications/Xcode-27.2.app/Contents/Developer/usr/bin/git"))
+        XCTAssertEqual(Activity.runningAppBundle(executable: "/Applications/Xcode-27.2.app/Contents/MacOS/Xcode"), "Xcode-27.2.app")
+        XCTAssertTrue(Activity.ignoresOccupancy(executable: "/Applications/Xcode-27.2.app/Contents/Developer/usr/bin/git"))
+        XCTAssertTrue(Activity.ignoresOccupancy(executable: "/opt/homebrew/opt/git/libexec/git-core/git"))
+        XCTAssertTrue(Activity.ignoresOccupancy(executable: "/usr/bin/time"))
+        XCTAssertFalse(Activity.ignoresOccupancy(executable: "/bin/sleep"))
+        XCTAssertFalse(Activity.ignoresOccupancy(executable: "/Applications/Xcode-27.2.app/Contents/Developer/usr/bin/python3"))
+    }
+
+    func testFsmonitorDaemonDoesNotMarkRepositoryInUse() throws {
+        try clone("tmp/job/repo")
+        let git = try XCTUnwrap(GitInspector.shared).executable
+        let daemon = try startFsmonitorDaemon(git: git, repo: url("tmp/job/repo"))
+        defer { daemon.terminate(); daemon.waitUntilExit() }
+        XCTAssertNotEqual(try verdict("tmp/job"), .inUse)
+        XCTAssertFalse(try item("tmp/job").reasons.contains { if case .usedBy = $0 { return true }; return false })
+    }
+
+    func testNestedXcodeGitFsmonitorDoesNotMarkRepositoryInUse() throws {
+        try clone("tmp/job/repo")
+        let git = try XCTUnwrap(nestedXcodeTool("git"), "Xcode git is required for nested toolchain occupancy")
+        XCTAssertTrue(git.contains(".app/"), git)
+        let daemon = try startFsmonitorDaemon(git: git, repo: url("tmp/job/repo"))
+        defer { daemon.terminate(); daemon.waitUntilExit() }
+        let item = try item("tmp/job")
+        XCTAssertNotEqual(item.verdict, .inUse)
+        XCTAssertFalse(item.reasons.contains { reason in
+            if case .usedBy(let name) = reason { return name.lowercased().contains("xcode") || name == "git" }
+            return false
+        })
+    }
+
+    func testNestedXcodePythonStillMarksFolderInUse() throws {
+        try clone("tmp/job/repo")
+        let python = try XCTUnwrap(nestedXcodeTool("python3"), "Xcode python3 is required")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-c", "import time; time.sleep(30)"]
+        process.currentDirectoryURL = url("tmp/job/repo")
+        try process.run()
+        defer { process.terminate(); process.waitUntilExit() }
+        let scanned = try item("tmp/job")
+        guard case .usedBy(let name) = scanned.reasons.first else {
+            return XCTFail("expected nested python to mark the folder in use, got \(scanned.reasons)")
+        }
+        XCTAssertFalse(name.lowercased().contains("xcode"), name)
+        XCTAssertEqual(scanned.verdict, .inUse)
+    }
+
+    func testTimeWrapperDoesNotMarkBuildDirectoryInUse() throws {
+        try write("home/project/Package.swift", "// swift-tools-version: 6.0\n")
+        try write("home/project/.build/debug.o", String(repeating: "x", count: 4096))
+        try age(url("home/project/.build"))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/time")
+        process.arguments = ["sleep", "30"]
+        process.currentDirectoryURL = url("home/project/.build")
+        try process.run()
+        defer { process.terminate(); process.waitUntilExit() }
+        let reasons = try item("home/project/.build").reasons
+        XCTAssertFalse(reasons.contains(.usedBy("time")), "\(reasons)")
+    }
+
+    func testCancelTerminatesInFlightGitDuringScan() throws {
+        try clone("tmp/job/repo")
+        let bulk = url("tmp/job/repo/bulk")
+        try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: true)
+        for index in 0..<4000 {
+            try Data("payload-\(index)\n".utf8).write(to: bulk.appendingPathComponent("\(index).txt"))
+        }
+        try age(url("tmp/job"))
+        let scanner = Scanner(options: options)
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var result: ScanResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            result = scanner.run()
+            finished.signal()
+        }
+        XCTAssertTrue(waitForChildGit(), "scan never spawned git")
+        let cancelledAt = Date()
+        scanner.cancel()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 1.0)
+        XCTAssertNil(result)
+        let reapDeadline = Date().addingTimeInterval(1)
+        while Date() < reapDeadline, !leftoverGitChildren().isEmpty || !zombieChildPIDs().isEmpty {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(leftoverGitChildren(), [])
+        XCTAssertEqual(zombieChildPIDs(), [])
+    }
+
     // MARK: - 产物
 
     func testArtifactsNeedProjectFileAndMustNotBeTracked() throws {

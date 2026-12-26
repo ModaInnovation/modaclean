@@ -334,4 +334,33 @@ final class CustomFolderTests: Fixture {
         XCTAssertEqual(cleaner().clean([forgedSub], source: .customFolder, customRoots: [customRoot.path]), [.skipped(.changed)])
         XCTAssertTrue(FileManager.default.fileExists(atPath: dirtyFile.path))
     }
+
+    func testCancelTerminatesInFlightGitDuringCustomFolderScan() throws {
+        try FileManager.default.createDirectory(at: customRoot, withIntermediateDirectories: true)
+        try clone("external/repo")
+        let bulk = url("external/repo/bulk")
+        try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: true)
+        for index in 0..<4000 {
+            try Data("payload-\(index)\n".utf8).write(to: bulk.appendingPathComponent("\(index).txt"))
+        }
+        let scanner = CustomFolderScanner(roots: [customRoot.path], options: options, support: support)
+        let finished = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var result: CustomFolderScanResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            result = try? scanner.run()
+            finished.signal()
+        }
+        XCTAssertTrue(waitForChildGit(), "custom folder scan never spawned git")
+        let cancelledAt = Date()
+        scanner.cancel()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+        XCTAssertLessThan(Date().timeIntervalSince(cancelledAt), 1.0)
+        XCTAssertNil(result)
+        let reapDeadline = Date().addingTimeInterval(1)
+        while Date() < reapDeadline, !leftoverGitChildren().isEmpty || !zombieChildPIDs().isEmpty {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(leftoverGitChildren(), [])
+        XCTAssertEqual(zombieChildPIDs(), [])
+    }
 }
