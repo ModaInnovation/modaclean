@@ -1,5 +1,52 @@
 import Darwin
 import Foundation
+import Synchronization
+
+/// Counts `git` subprocesses started by `GitInspector.run` during a scan.
+enum GitSpawnMetrics {
+    private static let count = Atomic(0)
+
+    static func reset() { count.store(0, ordering: .relaxed) }
+    static var snapshot: Int { count.load(ordering: .relaxed) }
+    static func noteSpawn() { count.add(1, ordering: .relaxed) }
+}
+
+/// Holds an in-flight `git` child after spawn so cancel tests do not race a fast scan.
+enum GitTestHooks {
+    private static let lock = NSLock()
+    private static var holding = false
+    private static var spawned = DispatchSemaphore(value: 0)
+
+    static func beginHold() {
+        lock.lock()
+        holding = true
+        spawned = DispatchSemaphore(value: 0)
+        lock.unlock()
+    }
+
+    static func endHold() {
+        lock.lock()
+        holding = false
+        let waiter = spawned
+        lock.unlock()
+        waiter.signal()
+    }
+
+    static func waitUntilSpawned(timeout: TimeInterval) -> Bool {
+        let waiter = lock.withLock { spawned }
+        return waiter.wait(timeout: .now() + timeout) == .success
+    }
+
+    static func holdIfNeeded(session: GitSession?, process: Process) {
+        let shouldHold = lock.withLock { holding }
+        guard shouldHold, let session else { return }
+        lock.withLock { spawned }.signal()
+        while lock.withLock({ holding }), !session.isCancelled {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        _ = process
+    }
+}
 
 /// Per-scan / per-clean tracker for in-flight `git` subprocesses so cancel can terminate them.
 final class GitSession: @unchecked Sendable {
@@ -115,7 +162,9 @@ struct GitInspector {
         let stdin = input.map { _ in Pipe() }
         process.standardInput = stdin ?? FileHandle.nullDevice
         do { try process.run() } catch { return nil }
+        GitSpawnMetrics.noteSpawn()
         session?.attach(process)
+        GitTestHooks.holdIfNeeded(session: session, process: process)
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         defer {
@@ -200,56 +249,9 @@ struct GitInspector {
         }
     }
 
-    /// Captures `ls-files` and `status` once per enclosing repository so scans never spawn git per file.
+    /// Captures tracked files and status once per enclosing repository so scans never spawn git per file.
     func enclosingSnapshot(of repository: String) -> EnclosingSnapshot {
-        if GitSessions.current?.isCancelled == true { return EnclosingSnapshot(failed: true) }
-        guard let top = lines(repository, ["rev-parse", "--show-toplevel"])?.first,
-              Scanner.canonical(top) == Scanner.canonical(repository),
-              !definesPrograms(repository),
-              let lsData = run(repository, ["ls-files", "-z"]),
-              let statusData = run(repository, [
-                  "status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
-              ]) else {
-            return EnclosingSnapshot(failed: true)
-        }
-        var snapshot = EnclosingSnapshot()
-        for raw in lsData.split(separator: 0) {
-            let rel = String(decoding: raw, as: UTF8.self).lowercased()
-            if rel.isEmpty { continue }
-            snapshot.trackedFiles.insert(rel)
-            var parent = (rel as NSString).deletingLastPathComponent
-            while !parent.isEmpty && parent != "." && parent != "/" {
-                if !snapshot.trackedDirs.insert(parent).inserted { break }
-                let next = (parent as NSString).deletingLastPathComponent
-                if next == parent { break }
-                parent = next
-            }
-        }
-        var fields = statusData.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }[...]
-        while let field = fields.popFirst() {
-            switch field.first {
-            case "1":
-                let parts = field.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
-                if parts.count == 9 { snapshot.modifiedPaths.append(String(parts[8]).lowercased()) }
-            case "2":
-                let parts = field.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
-                if parts.count == 10 { snapshot.modifiedPaths.append(String(parts[9]).lowercased()) }
-                _ = fields.popFirst()
-            case "u":
-                let parts = field.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
-                if parts.count == 11 { snapshot.modifiedPaths.append(String(parts[10]).lowercased()) }
-            case "?":
-                let entry = String(field.dropFirst(2)).lowercased()
-                if entry.hasSuffix("/") {
-                    snapshot.untrackedDirs.insert(String(entry.dropLast()))
-                } else if !entry.isEmpty {
-                    snapshot.untrackedFiles.append(entry)
-                }
-            default:
-                break
-            }
-        }
-        return snapshot
+        inspectBundle(repository, Scanner.isLinkedWorktree(repository) ? .linked : .standalone).snapshot
     }
 
     /// Read-only status check scoped to a subdirectory inside an enclosing Git repository.
@@ -400,61 +402,254 @@ struct GitInspector {
         return isRootOwnedUnwritableFile(filePath)
     }
 
+    struct Inspection {
+        var repository: Repository
+        var snapshot: EnclosingSnapshot
+    }
+
+    struct ConfigDump {
+        var definesPrograms = true
+        var remoteURLs: [String] = []
+        var originURL: String?
+        var worktree: String?
+        var bare = false
+    }
+
+    func loadConfig(_ path: String) -> ConfigDump? {
+        if GitSessions.current?.isCancelled == true { return nil }
+        guard let output = run(path, ["config", "--show-scope", "--show-origin", "--list", "-z"]) else { return nil }
+        return Self.parseConfigDump(output, trustedUnknownOrigins: Self.trustedUnknownOrigins(for: executable))
+    }
+
+    static func parseConfigDump(_ output: Data, trustedUnknownOrigins: Set<String>) -> ConfigDump? {
+        guard !output.isEmpty, output.last == 0 else { return nil }
+        let fields = output.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
+        guard fields.count.isMultiple(of: 3) else { return nil }
+        var dump = ConfigDump(definesPrograms: false)
+        var nameOnly = Data()
+        var index = 0
+        while index < fields.count {
+            let scope = fields[index]
+            let origin = fields[index + 1]
+            let payload = fields[index + 2]
+            let name: String
+            let value: String
+            if let newline = payload.firstIndex(of: "\n") {
+                name = String(payload[..<newline])
+                value = String(payload[payload.index(after: newline)...])
+            } else {
+                name = payload
+                value = ""
+            }
+            nameOnly.append(contentsOf: [scope, origin, name].joined(separator: "\0").utf8)
+            nameOnly.append(0)
+            if name.hasPrefix("remote."), name.hasSuffix(".url") {
+                dump.remoteURLs.append(value)
+                if name == "remote.origin.url" { dump.originURL = value }
+            }
+            if name == "core.worktree" { dump.worktree = value }
+            if name == "core.bare" { dump.bare = Self.isTruthy(value) }
+            index += 3
+        }
+        dump.definesPrograms = definesPrograms(inConfigOutput: nameOnly, trustedUnknownOrigins: trustedUnknownOrigins)
+        return dump
+    }
+
+    private static func isTruthy(_ value: String) -> Bool {
+        ["true", "yes", "on", "1"].contains(value.lowercased())
+    }
+
+    static func resolvedGitDir(of path: String) -> String? {
+        let dotGit = path + "/.git"
+        if let id = Identity(dotGit), !id.isSymlink {
+            if id.isDirectory { return Scanner.canonical(dotGit) }
+            if id.isRegularFile { return Scanner.gitFolder(of: path) }
+        }
+        if looksBare(path) { return Scanner.canonical(path) }
+        return Scanner.gitFolder(of: path)
+    }
+
+    static func commonDirectory(ofGitDir gitDir: String) -> String {
+        guard let text = try? String(contentsOfFile: gitDir + "/commondir", encoding: .utf8) else { return gitDir }
+        let target = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return gitDir }
+        return Scanner.canonical(target.hasPrefix("/") ? target : gitDir + "/" + target)
+    }
+
+    static func extraWorktreeCount(commonDir: String) -> Int {
+        let folder = commonDir + "/worktrees"
+        guard let id = Identity(folder), !id.isSymlink, id.isDirectory else { return 0 }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        return names.reduce(0) { count, name in
+            guard let child = Identity(folder + "/" + name), !child.isSymlink, child.isDirectory else { return count }
+            return count + 1
+        }
+    }
+
+    static func headExists(gitDir: String) -> Bool {
+        access(gitDir + "/HEAD", F_OK) == 0
+    }
+
+    static func looksBare(_ path: String) -> Bool {
+        Identity(path + "/HEAD")?.isRegularFile == true
+            && Identity(path + "/objects")?.isDirectory == true
+            && Identity(path + "/refs")?.isDirectory == true
+            && Identity(path + "/.git") == nil
+    }
+
+    static func snapshot(fromStatus status: Data, lsFiles: Data) -> EnclosingSnapshot {
+        var snapshot = EnclosingSnapshot()
+        for raw in lsFiles.split(separator: 0) {
+            guard raw.count >= 2 else { continue }
+            let rel = String(decoding: raw.dropFirst(2), as: UTF8.self).lowercased()
+            if rel.isEmpty { continue }
+            snapshot.trackedFiles.insert(rel)
+            var parent = (rel as NSString).deletingLastPathComponent
+            while !parent.isEmpty && parent != "." && parent != "/" {
+                if !snapshot.trackedDirs.insert(parent).inserted { break }
+                let next = (parent as NSString).deletingLastPathComponent
+                if next == parent { break }
+                parent = next
+            }
+        }
+        var fields = status.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }[...]
+        while let field = fields.popFirst() {
+            switch field.first {
+            case "1":
+                let parts = field.split(separator: " ", maxSplits: 8, omittingEmptySubsequences: false)
+                if parts.count == 9 { snapshot.modifiedPaths.append(String(parts[8]).lowercased()) }
+            case "2":
+                let parts = field.split(separator: " ", maxSplits: 9, omittingEmptySubsequences: false)
+                if parts.count == 10 { snapshot.modifiedPaths.append(String(parts[9]).lowercased()) }
+                _ = fields.popFirst()
+            case "u":
+                let parts = field.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
+                if parts.count == 11 { snapshot.modifiedPaths.append(String(parts[10]).lowercased()) }
+            case "?":
+                let entry = String(field.dropFirst(2)).lowercased()
+                if entry.hasSuffix("/") {
+                    snapshot.untrackedDirs.insert(String(entry.dropLast()))
+                } else if !entry.isEmpty {
+                    snapshot.untrackedFiles.append(entry)
+                }
+            default:
+                break
+            }
+        }
+        return snapshot
+    }
+
+    /// 标了 skip-worktree 或 assume-unchanged、又确实在磁盘上的文件。稀疏检出也用这个标记，但那些文件不在磁盘上。
+    static func hiddenChanges(in output: Data, repository: String) -> Int {
+        output.split(separator: 0).reduce(0) { count, entry in
+            guard let tag = entry.first, tag == UInt8(ascii: "S") || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(tag) else { return count }
+            return count + (Identity(repository + "/" + String(decoding: entry.dropFirst(2), as: UTF8.self)) == nil ? 0 : 1)
+        }
+    }
+
+    static func configFileValue(_ file: String, key: String) -> String? {
+        guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return nil }
+        let wanted = key.lowercased()
+        var section = ""
+        var found: String?
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
+            if line.hasPrefix("["), let end = line.firstIndex(of: "]") {
+                section = String(line[line.index(after: line.startIndex)..<end]).trimmingCharacters(in: .whitespaces).lowercased()
+                continue
+            }
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2 else { continue }
+            let name = (section.isEmpty ? parts[0] : section + "." + parts[0]).lowercased()
+            guard name == wanted else { continue }
+            var value = parts[1]
+            if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
+                value = String(value.dropFirst().dropLast())
+            }
+            found = value
+        }
+        return found
+    }
+
     func inspect(_ path: String, _ style: Repository.Style) -> Repository {
+        inspectBundle(path, style).repository
+    }
+
+    /// One merged read of a repository: file metadata plus the git commands that cannot be replaced safely.
+    func inspectBundle(_ path: String, _ style: Repository.Style) -> Inspection {
         if GitSessions.current?.isCancelled == true {
             var repository = Repository(path: path)
             repository.failed = true
-            return repository
+            return Inspection(repository: repository, snapshot: EnclosingSnapshot(failed: true))
         }
-        if style == .bare { return inspectBare(path) }
+        if style == .bare { return Inspection(repository: inspectBare(path), snapshot: EnclosingSnapshot(failed: true)) }
         let linked = style == .linked
         var repository = Repository(path: path)
         repository.linked = linked
-        // 配置可以让 Git 去看另一个文件夹，那样得出的「很干净」说的是别处。
-        guard let top = lines(path, ["rev-parse", "--show-toplevel"])?.first, Scanner.canonical(top) == Scanner.canonical(path) else {
+        var snapshot = EnclosingSnapshot(failed: true)
+
+        guard let gitDir = Self.resolvedGitDir(of: path) else {
             repository.failed = true
-            return repository
+            return Inspection(repository: repository, snapshot: snapshot)
+        }
+        let common = Self.commonDirectory(ofGitDir: gitDir)
+        guard let config = loadConfig(path), !config.definesPrograms else {
+            repository.failed = true
+            return Inspection(repository: repository, snapshot: snapshot)
+        }
+        // 配置可以让 Git 去看另一个文件夹，那样得出的「很干净」说的是别处。
+        if let worktree = config.worktree {
+            let resolved = Scanner.canonical(worktree.hasPrefix("/") ? worktree : gitDir + "/" + worktree)
+            if resolved != Scanner.canonical(path) {
+                repository.failed = true
+                return Inspection(repository: repository, snapshot: snapshot)
+            }
+        }
+        guard Self.headExists(gitDir: gitDir) else {
+            repository.failed = true
+            return Inspection(repository: repository, snapshot: snapshot)
         }
         // 检查子模块时 Git 会改用子模块自己的配置，因此这里只看它指向的提交，内容由扫描器当作单独的仓库检查。
-        guard !definesPrograms(path), let status = run(path, [
+        guard let status = run(path, [
             "status", "--porcelain=v2", "--branch", "--show-stash", "--ignored=traditional", "--untracked-files=normal", "--ignore-submodules=dirty", "-z",
-        ]) else {
+        ]), let lsData = run(path, ["ls-files", "-v", "-z"]) else {
             repository.failed = true
-            return repository
+            return Inspection(repository: repository, snapshot: snapshot)
         }
         var hasCommits = true
         Self.parse(status, into: &repository, hasCommits: &hasCommits)
+        snapshot = Self.snapshot(fromStatus: status, lsFiles: lsData)
+        repository.hidden = snapshot.failed ? 1 : Self.hiddenChanges(in: lsData, repository: path)
         // 工作树的暂存记录存在原仓库里，不会随目录丢失。
         if linked { repository.stashes = 0 }
 
-        let origin = lines(path, ["config", "--get-regexp", #"^remote\..*\.url$"#])?.compactMap { $0.split(separator: " ", maxSplits: 1).last.map(String.init) } ?? []
+        let origin = config.remoteURLs
         if let local = origin.compactMap(Self.localPath).first(where: { !FileManager.default.fileExists(atPath: $0) }), origin.count == 1 {
             repository.missingOrigin = local
         }
         repository.remote = origin.first.map(Self.displayRemote)
         if !linked {
-            repository.worktrees = max(0, (lines(path, ["worktree", "list", "--porcelain"])?.filter { $0.hasPrefix("worktree ") }.count ?? 1) - 1)
+            repository.worktrees = Self.extraWorktreeCount(commonDir: common)
         }
 
-        repository.hidden = hiddenChanges(path)
-        if linked { repository.locked = Scanner.gitFolder(of: path).map { access($0 + "/locked", F_OK) == 0 } ?? false }
-        let common = lines(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.first ?? path + "/.git"
+        if linked { repository.locked = access(gitDir + "/locked", F_OK) == 0 }
         repository.borrows = !linked && ((try? FileManager.default.attributesOfItem(atPath: common + "/objects/info/alternates")[.size] as? Int) ?? 0) > 0
 
         // 工作树的分支留在原仓库；只有游离状态下的提交会失去引用。
         // 用不到的子模块，本地提交还留在 .git/modules 里，工作目录里完全看不到。
-        let own = linked ? Scanner.gitFolder(of: path) ?? path : path + "/.git"
-        for module in modules(in: own + "/modules") where !isCheckedOut(module, inside: path) { repository.localCommits += looseCommits(module) ?? 1 }
+        for module in modules(in: gitDir + "/modules") where !isCheckedOut(module, inside: path) { repository.localCommits += looseCommits(module) ?? 1 }
         // 刚切到空分支时没有 HEAD，但别的分支照样可能有本地提交。
-        if linked, !hasCommits { return repository }
+        if linked, !hasCommits { return Inspection(repository: repository, snapshot: snapshot) }
         let scope = linked ? ["HEAD", "--not", "--branches", "--tags", "--remotes"] : (hasCommits ? ["HEAD"] : []) + Self.localRefs
         guard let local = lines(path, ["rev-list"] + scope) else {
             repository.failed = true
-            return repository
+            snapshot.failed = true
+            return Inspection(repository: repository, snapshot: snapshot)
         }
         repository.localCommits += local.count
         if repository.localCommits == local.count, !local.isEmpty, local.count <= 200 { repository.merged = isMerged(path, local) }
-        return repository
+        return Inspection(repository: repository, snapshot: snapshot)
     }
 
     /// 裸仓库没有工作目录，只看提交。镜像克隆分不清哪些是本地的，宁可多留。
@@ -464,24 +659,15 @@ struct GitInspector {
             repository.failed = true
             return repository
         }
-        guard !definesPrograms(path), lines(path, ["rev-parse", "--is-bare-repository"]) == ["true"],
+        guard let config = loadConfig(path), !config.definesPrograms, config.bare || Self.looksBare(path),
               let local = lines(path, ["rev-list"] + Self.localRefs) else {
             repository.failed = true
             return repository
         }
         repository.localCommits = local.count
-        repository.remote = lines(path, ["config", "--get", "remote.origin.url"])?.first.map(Self.displayRemote)
-        repository.worktrees = max(0, (lines(path, ["worktree", "list", "--porcelain"])?.filter { $0.hasPrefix("worktree ") }.count ?? 1) - 1)
+        repository.remote = config.originURL.map(Self.displayRemote)
+        repository.worktrees = Self.extraWorktreeCount(commonDir: Scanner.canonical(path))
         return repository
-    }
-
-    /// 标了 skip-worktree 或 assume-unchanged、又确实在磁盘上的文件。稀疏检出也用这个标记，但那些文件不在磁盘上。
-    private func hiddenChanges(_ path: String) -> Int {
-        guard let output = run(path, ["ls-files", "-v", "-z"]) else { return 1 }
-        return output.split(separator: 0).reduce(0) { count, entry in
-            guard let tag = entry.first, tag == UInt8(ascii: "S") || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(tag) else { return count }
-            return count + (Identity(path + "/" + String(decoding: entry.dropFirst(2), as: UTF8.self)) == nil ? 0 : 1)
-        }
     }
 
     private func modules(in folder: String) -> [String] {
@@ -495,7 +681,7 @@ struct GitInspector {
 
     /// 检出着的子模块，扫描器会当作单独的仓库检查。
     private func isCheckedOut(_ module: String, inside root: String) -> Bool {
-        guard let target = lines(root, ["config", "--file", module + "/config", "--get", "core.worktree"])?.first else { return false }
+        guard let target = Self.configFileValue(module + "/config", key: "core.worktree") else { return false }
         let folder = Scanner.canonical(target.hasPrefix("/") ? target : module + "/" + target)
         // 同一位置可能已经换成了另一个子模块。
         return folder.hasPrefix(Scanner.canonical(root) + "/") && Scanner.gitFolder(of: folder).map(Scanner.canonical) == Scanner.canonical(module)
@@ -580,5 +766,91 @@ struct GitInspector {
     private func patchIDs(_ path: String, _ patch: Data) -> [Substring] {
         guard let output = run(path, ["patch-id", "--stable"], input: patch) else { return [] }
         return String(decoding: output, as: UTF8.self).split(separator: "\n").compactMap { $0.split(separator: " ").first }
+    }
+}
+
+/// Per-scan cache so Custom Folder, Dev, and Large File scans share one inspect/snapshot per repository.
+final class GitLookup: @unchecked Sendable {
+    private struct Flight {
+        let group = DispatchGroup()
+    }
+
+    private let lock = NSLock()
+    private var inspections: [String: GitInspector.Inspection] = [:]
+    private var inflight: [String: Flight] = [:]
+    private let git: GitInspector?
+
+    init(git: GitInspector? = GitInspector.shared) {
+        self.git = git
+    }
+
+    func reset() {
+        lock.withLock {
+            inspections.removeAll()
+            inflight.removeAll()
+        }
+    }
+
+    func inspect(_ path: String, style: Repository.Style) -> Repository {
+        bundle(path, style: style).repository
+    }
+
+    func snapshot(_ path: String) -> GitInspector.EnclosingSnapshot {
+        let style: Repository.Style = Scanner.isLinkedWorktree(path) ? .linked : .standalone
+        return bundle(path, style: style).snapshot
+    }
+
+    func hasTrackedFiles(_ directory: String, in repository: String) -> Bool {
+        if GitSessions.current?.isCancelled == true { return true }
+        guard directory.hasPrefix(repository + "/") else { return true }
+        let snap = snapshot(repository)
+        if snap.failed { return git?.hasTrackedFiles(directory, in: repository) ?? true }
+        let rel = String(directory.dropFirst(repository.count + 1)).lowercased()
+        if Identity(directory)?.isDirectory == true {
+            return snap.trackedDirs.contains(rel) || snap.trackedFiles.contains(rel)
+        }
+        return snap.trackedFiles.contains(rel)
+    }
+
+    private func bundle(_ path: String, style: Repository.Style) -> GitInspector.Inspection {
+        if GitSessions.current?.isCancelled == true {
+            var failed = Repository(path: path)
+            failed.failed = true
+            return GitInspector.Inspection(repository: failed, snapshot: GitInspector.EnclosingSnapshot(failed: true))
+        }
+        lock.lock()
+        if let existing = inspections[path] {
+            lock.unlock()
+            return existing
+        }
+        if let flight = inflight[path] {
+            lock.unlock()
+            flight.group.wait()
+            return lock.withLock { inspections[path] } ?? failedInspection(path)
+        }
+        let flight = Flight()
+        flight.group.enter()
+        inflight[path] = flight
+        lock.unlock()
+
+        let computed: GitInspector.Inspection
+        if let git {
+            computed = git.inspectBundle(path, style)
+        } else {
+            computed = failedInspection(path)
+        }
+
+        lock.lock()
+        inspections[path] = computed
+        inflight[path] = nil
+        lock.unlock()
+        flight.group.leave()
+        return computed
+    }
+
+    private func failedInspection(_ path: String) -> GitInspector.Inspection {
+        var failed = Repository(path: path)
+        failed.failed = true
+        return GitInspector.Inspection(repository: failed, snapshot: GitInspector.EnclosingSnapshot(failed: true))
     }
 }
