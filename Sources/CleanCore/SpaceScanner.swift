@@ -106,6 +106,7 @@ public final class SpaceScanner: @unchecked Sendable {
     private var busy = 0
     private var nodes: [Node] = []
     private var linked: Set<UInt64> = []
+    private var clones: Set<UInt64> = []
     private var stats = ScanStats()
     private let started = DispatchTime.now()
 
@@ -178,7 +179,8 @@ public final class SpaceScanner: @unchecked Sendable {
     private func walk(blocked: Set<String>) {
         let reader = DirectoryReader()
         while let jobs = take() {
-            var found: [Job] = [], skipped: [Node] = [], links: [(node: Node, id: UInt64, bytes: Int64)] = []
+            var found: [Job] = [], skipped: [Node] = []
+            var links: [(node: Node, id: UInt64, bytes: Int64, hardLink: Bool)] = []
             var files = 0, unreadable = 0
             for job in jobs {
                 if cancelled.load(ordering: .relaxed) { break }
@@ -201,9 +203,12 @@ public final class SpaceScanner: @unchecked Sendable {
                         node.files += 1
                         node.newest = max(node.newest, entry.modified)
                         if entry.links > 1 {
-                            links.append((node, entry.fileID, entry.allocated))
+                            // Hard links (and cloned hard links) take space once; count the first name only.
+                            let bytes = entry.cloneRefs > 1 ? 0 : entry.allocated
+                            links.append((node, entry.fileID, bytes, true))
+                        } else if entry.cloneRefs > 1 {
+                            links.append((node, entry.cloneID, entry.allocated, false))
                         } else {
-                            // ponytail: APFS clones count in full, like Finder. Folder totals can exceed what the disk really uses.
                             node.size += entry.allocated
                         }
                         if entry.allocated >= floor, !node.hidden, !node.opaque {
@@ -245,14 +250,20 @@ public final class SpaceScanner: @unchecked Sendable {
         return Array(stack.suffix(count))
     }
 
-    private func finish(_ read: Int, _ found: [Job], _ skipped: [Node], _ links: [(node: Node, id: UInt64, bytes: Int64)], files: Int, unreadable: Int) {
+    private func finish(_ read: Int, _ found: [Job], _ skipped: [Node], _ links: [(node: Node, id: UInt64, bytes: Int64, hardLink: Bool)], files: Int, unreadable: Int) {
         condition.withLock {
             busy -= 1
             stack.append(contentsOf: found)
             nodes.append(contentsOf: found.map(\.node))
             nodes.append(contentsOf: skipped)
-            // A file with several names takes up space once, so only the first one counts.
-            for link in links where linked.insert(link.id).inserted { link.node.size += link.bytes }
+            // A file with several names or APFS clones takes up space once, so only the first copy counts.
+            for link in links {
+                if link.hardLink {
+                    if linked.insert(link.id).inserted { link.node.size += link.bytes }
+                } else if clones.insert(link.id).inserted {
+                    link.node.size += link.bytes
+                }
+            }
             stats.files += files
             stats.directories += read
             stats.unreadable += unreadable

@@ -1,4 +1,5 @@
 @testable import CleanCore
+import Darwin
 import Foundation
 import XCTest
 
@@ -79,6 +80,24 @@ final class SpaceScannerTests: Fixture {
         let total = try measure().total
         XCTAssertGreaterThanOrEqual(total, 400_000)
         XCTAssertLessThan(total, 500_000)
+    }
+
+    func testAPFSClonesAndHardLinksCountOnce() throws {
+        let payload = Data((0..<400_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        try FileManager.default.createDirectory(at: url("home/one"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/two"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: url("home/three"), withIntermediateDirectories: true)
+        try payload.write(to: url("home/one/blob"))
+        XCTAssertEqual(clonefile(url("home/one/blob").path, url("home/two/blob").path, 0), 0)
+        try FileManager.default.linkItem(at: url("home/one/blob"), to: url("home/three/blob"))
+
+        let cloned = try measure()
+        XCTAssertGreaterThanOrEqual(cloned.total, 400_000)
+        XCTAssertLessThan(cloned.total, 500_000, "APFS clones and hard links must not be added twice")
+
+        try fill("home/four/copy", 400_000)
+        let copied = try measure()
+        XCTAssertGreaterThanOrEqual(copied.total, 800_000)
     }
 
     func testRemovingACleanedItemUpdatesEveryFolderAbove() throws {

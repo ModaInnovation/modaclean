@@ -237,12 +237,13 @@ public final class CustomFolderScanner: @unchecked Sendable {
             }
         }
 
-        var itemPaths = Set(allItems.map(\.path))
+        var itemIndex = Dictionary(allItems.enumerated().map { ($0.element.path, $0.offset) }, uniquingKeysWith: { first, _ in first })
         for (path, special) in specialItemsByPath.sorted(by: { $0.value.size > $1.value.size }) {
-            if itemPaths.insert(path).inserted {
-                allItems.append(special)
-            } else if let idx = allItems.firstIndex(where: { $0.path == path }) {
+            if let idx = itemIndex[path] {
                 allItems[idx] = special
+            } else {
+                itemIndex[path] = allItems.count
+                allItems.append(special)
             }
         }
         allItems.sort { ($0.size, $1.path) > ($1.size, $0.path) }
@@ -950,12 +951,24 @@ public final class CustomFolderScanner: @unchecked Sendable {
         )
     }
 
-    private static func isLender(_ item: Item, loans: [(lender: String, borrower: String)]) -> Bool {
-        item.verdict != nil && loans.contains {
-            $0.lender.hasPrefix(item.path + "/")
-                && $0.borrower != item.path
-                && !$0.borrower.hasPrefix(item.path + "/")
+    private static func lenderPaths(from loans: [(lender: String, borrower: String)], items: [Item]) -> Set<String> {
+        let candidates = items.filter { $0.verdict != nil }
+        guard !loans.isEmpty, !candidates.isEmpty else { return [] }
+        let byPath = Dictionary(candidates.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var held: Set<String> = []
+        for loan in loans {
+            var folder = loan.lender
+            while folder.count > 1 {
+                let parent = (folder as NSString).deletingLastPathComponent
+                if parent == folder { break }
+                folder = parent
+                guard let item = byPath[folder],
+                      loan.borrower != item.path,
+                      !loan.borrower.hasPrefix(item.path + "/") else { continue }
+                held.insert(item.path)
+            }
         }
+        return held
     }
 
     private static func applyLenderHold(_ item: inout Item) {
@@ -969,17 +982,20 @@ public final class CustomFolderScanner: @unchecked Sendable {
         specialItemsByPath: inout [String: Item]
     ) {
         guard !loans.isEmpty else { return }
+        let listed = childrenByDirectory.values.flatMap { $0 } + Array(specialItemsByPath.values)
+        let held = Self.lenderPaths(from: loans, items: listed)
+        guard !held.isEmpty else { return }
         for dir in Array(childrenByDirectory.keys) {
             guard var list = childrenByDirectory[dir] else { continue }
             var changed = false
-            for idx in list.indices where Self.isLender(list[idx], loans: loans) {
+            for idx in list.indices where held.contains(list[idx].path) {
                 Self.applyLenderHold(&list[idx])
                 changed = true
             }
             if changed { childrenByDirectory[dir] = list }
         }
         for path in Array(specialItemsByPath.keys) {
-            guard var item = specialItemsByPath[path], Self.isLender(item, loans: loans) else { continue }
+            guard held.contains(path), var item = specialItemsByPath[path] else { continue }
             Self.applyLenderHold(&item)
             specialItemsByPath[path] = item
             onEvent(.item(item))

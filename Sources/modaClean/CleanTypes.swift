@@ -114,7 +114,9 @@ struct Group: Identifiable, Equatable, Sendable {
     var id: Kind { kind }
 
     static func == (a: Group, b: Group) -> Bool {
-        a.kind == b.kind && a.freed == b.freed && a.main.map(\.path) == b.main.map(\.path) && a.small.count == b.small.count
+        guard a.kind == b.kind, a.freed == b.freed, a.main.count == b.main.count, a.small.count == b.small.count else { return false }
+        for index in a.main.indices where a.main[index].path != b.main[index].path { return false }
+        return true
     }
 }
 

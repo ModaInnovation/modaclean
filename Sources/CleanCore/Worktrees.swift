@@ -14,26 +14,39 @@ public struct WorktreeLink: Codable, Equatable, Sendable {
 }
 
 extension GitInspector {
+    /// One extra attempt for transient Git lock / interrupt failures. Cancel still wins immediately.
+    func runRetry(_ path: String, _ arguments: [String]) -> Data? {
+        if let data = run(path, arguments) { return data }
+        if GitSessions.current?.isCancelled == true { return nil }
+        usleep(5_000)
+        if GitSessions.current?.isCancelled == true { return nil }
+        return run(path, arguments)
+    }
+
+    func linesRetry(_ path: String, _ arguments: [String]) -> [String]? {
+        runRetry(path, arguments).map { String(decoding: $0, as: UTF8.self).split(separator: "\n").map(String.init) }
+    }
+
     /// keepState：有未保存的内容，原仓库里的记录也要保住。中途失败会全部撤回。
     func release(_ worktrees: [String], in root: String, name: String, keepState: Bool) throws -> [WorktreeLink] {
         var links: [WorktreeLink] = []
         do {
             for (index, path) in worktrees.enumerated() {
                 // 这里会写引用。仓库配置里的钩子可能随之执行，遇到就不动。
-                guard !definesPrograms(path), let common = lines(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.first,
-                      let commit = lines(path, ["rev-parse", "--verify", "HEAD"])?.first else { throw CleanFailure(message: "git") }
+                guard !definesPrograms(path), let common = linesRetry(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.first,
+                      let commit = linesRetry(path, ["rev-parse", "--verify", "HEAD"])?.first else { throw CleanFailure(message: "git") }
                 var link = WorktreeLink(path: String(path.dropFirst(root.count).drop { $0 == "/" }), common: common, commit: commit)
                 if keepState {
                     try pin(path, commit, name: "\(name)-\(index)")
                     if Scanner.gitFolder(of: path).map({ access($0 + "/locked", F_OK) != 0 }) == true {
-                        guard run(path, ["worktree", "lock", "--reason", "modaClean", path]) != nil else { throw CleanFailure(message: "git") }
+                        guard runRetry(path, ["worktree", "lock", "--reason", "modaClean", path]) != nil else { throw CleanFailure(message: "git") }
                         link.lockedByUs = true
                     }
                 }
                 links.append(link)
                 // 脱离分支，这样它立刻能在别处检出；文件和暂存区都不变。
                 if let branch = lines(path, ["symbolic-ref", "--quiet", "HEAD"])?.first, branch.hasPrefix("refs/heads/"),
-                   run(path, ["update-ref", "--no-deref", "HEAD", commit]) != nil {
+                   runRetry(path, ["update-ref", "--no-deref", "HEAD", commit]) != nil {
                     links[links.count - 1].branch = branch
                 }
             }
@@ -99,9 +112,9 @@ extension GitInspector {
 
     /// 只有工作树自己引用的提交，记录一清就会被 Git 回收，给它留个引用。
     private func pin(_ path: String, _ commit: String, name: String) throws {
-        guard let loose = lines(path, ["rev-list", "-1", commit, "--not", "--branches", "--tags", "--remotes"]) else { throw CleanFailure(message: "git") }
+        guard let loose = linesRetry(path, ["rev-list", "-1", commit, "--not", "--branches", "--tags", "--remotes"]) else { throw CleanFailure(message: "git") }
         guard !loose.isEmpty else { return }
         let safe = String(name.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "-" ? Character($0) : "-" })
-        guard run(path, ["update-ref", "refs/modaclean/\(safe)", commit]) != nil else { throw CleanFailure(message: "git") }
+        guard runRetry(path, ["update-ref", "refs/modaclean/\(safe)", commit]) != nil else { throw CleanFailure(message: "git") }
     }
 }

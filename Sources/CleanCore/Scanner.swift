@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Synchronization
+import os
 
 public struct ScanOptions: Sendable {
     public var home = NSHomeDirectory()
@@ -112,6 +113,8 @@ public final class Scanner: @unchecked Sendable {
     private let context = DispatchGroup()
     private var activity = Activity()
     private var sessions: [String: Agent] = [:]
+    /// Session folders plus every ancestor, so `agent(of:)` is a dictionary lookup.
+    private var sessionIndex: [String: Agent] = [:]
     /// 被借用数据的仓库，和借用它的仓库。
     private var loans: [(lender: String, borrower: String)] = []
 
@@ -131,6 +134,7 @@ public final class Scanner: @unchecked Sendable {
 
     /// 阻塞到扫描结束，须在后台线程调用。取消时返回空。
     public func run() -> ScanResult? {
+        ScanMetrics.noteScannerRun()
         gitSession.reset()
         gitLookup.reset()
         // 双保险：即使漏判，也不触发云端文件下载。
@@ -141,7 +145,11 @@ public final class Scanner: @unchecked Sendable {
         if let targets = options.targets {
             seed(targets)
         } else {
-            queue.async(group: context) { self.sessions = AgentSessions.folders(home: home) }
+            queue.async(group: context) {
+                let folders = AgentSessions.folders(home: home)
+                self.sessions = folders
+                self.sessionIndex = Self.indexSessions(folders)
+            }
             seed(home)
         }
         let walkers = DispatchGroup()
@@ -172,7 +180,19 @@ public final class Scanner: @unchecked Sendable {
         )
     }
 
+    /// Scan-scoped `realpath` cache. Cleaner authorization uses `canonicalFresh` so a swapped path cannot hide behind a stale entry.
+    private static let canonicalCache = OSAllocatedUnfairLock(initialState: [String: String]())
+
     static func canonical(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        if let hit = canonicalCache.withLock({ $0[path] }) { return hit }
+        let resolved = canonicalFresh(path)
+        canonicalCache.withLock { $0[path] = resolved }
+        return resolved
+    }
+
+    /// Uncached `realpath` walk used by destructive authorization checks.
+    static func canonicalFresh(_ path: String) -> String {
         guard !path.isEmpty else { return "" }
         if let resolved = realpath(path, nil) {
             defer { free(resolved) }
@@ -547,13 +567,27 @@ public final class Scanner: @unchecked Sendable {
 
     /// 全部扫完才知道谁借用了谁。
     private func holdLenders() {
+        guard !loans.isEmpty else { return }
+        var itemsByPath: [String: Node] = [:]
+        itemsByPath.reserveCapacity(nodes.count)
         for node in nodes {
-            guard var item = node.item, item.verdict != nil,
-                  loans.contains(where: { $0.lender.hasPrefix(item.path + "/") && $0.borrower != item.path && !$0.borrower.hasPrefix(item.path + "/") }) else { continue }
-            item.reasons = [.lendsObjects] + item.reasons.filter { $0.verdict != .safe }
-            if item.verdict != .inUse { item.verdict = .keep }
-            node.item = item
-            onEvent(.item(item))
+            if node.item != nil { itemsByPath[node.path] = node }
+        }
+        var held: Set<Int> = []
+        for loan in loans {
+            var folder = loan.lender
+            while folder.count > 1 {
+                let parent = (folder as NSString).deletingLastPathComponent
+                if parent == folder { break }
+                folder = parent
+                guard let node = itemsByPath[folder], var item = node.item, item.verdict != nil,
+                      loan.borrower != item.path, !loan.borrower.hasPrefix(item.path + "/"),
+                      held.insert(node.id).inserted else { continue }
+                item.reasons = [.lendsObjects] + item.reasons.filter { $0.verdict != .safe }
+                if item.verdict != .inUse { item.verdict = .keep }
+                node.item = item
+                onEvent(.item(item))
+            }
         }
     }
 
@@ -633,8 +667,21 @@ public final class Scanner: @unchecked Sendable {
         if path.contains("/.claude/") || path.hasPrefix("/private/tmp/claude-") { return .claude }
         if path.contains("/.codex/") { return .codex }
         if path.contains("/orca/workspaces/") { return .orca }
-        let prefix = path + "/"
-        return sessions.first { $0.key == path || $0.key.hasPrefix(prefix) }?.value
+        return sessionIndex[path] ?? sessions[path]
+    }
+
+    private static func indexSessions(_ sessions: [String: Agent]) -> [String: Agent] {
+        var index: [String: Agent] = [:]
+        for (folder, agent) in sessions {
+            var current = folder
+            while current.count > 1 {
+                if index[current] == nil { index[current] = agent }
+                let parent = (current as NSString).deletingLastPathComponent
+                if parent == current { break }
+                current = parent
+            }
+        }
+        return index
     }
 
     /// 几项共享同一份数据时，记下要一起删哪些才会释放。还有别处引用的，永远不计入。

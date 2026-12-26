@@ -408,11 +408,14 @@ final class ScannerTests: Fixture {
         let scanner = Scanner(options: options)
         let finished = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var result: ScanResult?
+        GitTestHooks.beginHold()
+        defer { GitTestHooks.endHold() }
         DispatchQueue.global(qos: .userInitiated).async {
             result = scanner.run()
             finished.signal()
         }
-        XCTAssertTrue(waitForChildGit(), "scan never spawned git")
+        XCTAssertTrue(GitTestHooks.waitUntilSpawned(timeout: 3), "scan never spawned git")
+        XCTAssertFalse(childGitPIDs().isEmpty, "git child exited before cancel could observe it")
         let cancelledAt = Date()
         scanner.cancel()
         XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)

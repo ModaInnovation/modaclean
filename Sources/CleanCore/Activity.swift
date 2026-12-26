@@ -245,13 +245,20 @@ struct Activity {
     private static let cache = OSAllocatedUnfairLock<(Date, Activity)?>(initialState: nil)
 
     private static func find(_ path: String, in paths: [String: String]) -> String? {
-        let prefix = path + "/"
-        return paths.first { $0.key == path || $0.key.hasPrefix(prefix) }?.value
+        paths[path]
     }
 
     private mutating func add<T>(_ path: inout T, _ name: String, to list: WritableKeyPath<Activity, [String: String]>) {
         let path = withUnsafeBytes(of: &path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        if path.count > 1, self[keyPath: list][path] == nil { self[keyPath: list][path] = name }
+        guard path.count > 1 else { return }
+        // Index every ancestor so `user(of:)` / `worker(in:)` stay O(1) instead of scanning every process path.
+        var current = path
+        while current.count > 1 {
+            if self[keyPath: list][current] == nil { self[keyPath: list][current] = name }
+            let parent = (current as NSString).deletingLastPathComponent
+            if parent == current { break }
+            current = parent
+        }
     }
 
     private mutating func addOpenFiles(_ pid: pid_t, _ name: String) {
