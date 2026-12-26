@@ -868,6 +868,6 @@ final class CleanModel {
         for item in devItems.values where isSelected(item) && !devCovered.contains(item.path) {
             chosen.append(item)
         }
-        selected = Summary(count: chosen.count, freed: reclaimableDev(chosen))
+        selected = Summary(count: chosen.count, freed: ScanSnapshot.reclaimableDev(chosen, result: devResult))
     }
 }

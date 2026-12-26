@@ -169,45 +169,51 @@ struct MapBlock: Identifiable, Sendable {
         limit: Int,
         metric: (Item) -> Int64
     ) -> (top: [Item], rest: [Item], restBytes: Int64) {
-        func better(_ a: Item, _ b: Item) -> Bool {
-            let left = metric(a), right = metric(b)
-            return left == right ? a.path > b.path : left > right
+        func better(_ left: Int, _ right: Int) -> Bool {
+            let a = items[left], b = items[right]
+            let am = metric(a), bm = metric(b)
+            return am == bm ? a.path > b.path : am > bm
         }
-        var candidates: [Item] = []
+        var candidates: [Int] = []
         candidates.reserveCapacity(items.count)
-        for item in items where metric(item) > 0 { candidates.append(item) }
+        for index in items.indices where metric(items[index]) > 0 { candidates.append(index) }
         let cut = candidates.count > limit + 1 ? limit : candidates.count
         if cut <= 0 {
-            return ([], candidates, candidates.reduce(0) { $0 + metric($1) })
+            return ([], candidates.map { items[$0] }, candidates.reduce(0) { $0 + metric(items[$1]) })
         }
         if candidates.count <= cut {
             candidates.sort(by: better)
-            return (candidates, [], 0)
+            return (candidates.map { items[$0] }, [], 0)
         }
-        var top: [Item] = []
+        var top: [Int] = []
         var rest: [Item] = []
         var restBytes: Int64 = 0
+        var worst = 0
         top.reserveCapacity(cut)
         rest.reserveCapacity(candidates.count - cut)
-        for item in candidates {
+        for index in candidates {
             if top.count < cut {
-                top.append(item)
-                if top.count == cut { top.sort(by: better) }
+                top.append(index)
+                if top.count == cut {
+                    worst = 0
+                    for slot in 1..<cut where better(top[worst], top[slot]) { worst = slot }
+                }
                 continue
             }
-            if better(item, top[cut - 1]) {
-                let displaced = top.removeLast()
-                var index = top.count
-                while index > 0, better(item, top[index - 1]) { index -= 1 }
-                top.insert(item, at: index)
-                rest.append(displaced)
-                restBytes += metric(displaced)
+            if better(index, top[worst]) {
+                let displaced = top[worst]
+                top[worst] = index
+                rest.append(items[displaced])
+                restBytes += metric(items[displaced])
+                worst = 0
+                for slot in 1..<cut where better(top[worst], top[slot]) { worst = slot }
             } else {
-                rest.append(item)
-                restBytes += metric(item)
+                rest.append(items[index])
+                restBytes += metric(items[index])
             }
         }
-        return (top, rest, restBytes)
+        top.sort(by: better)
+        return (top.map { items[$0] }, rest, restBytes)
     }
 }
 

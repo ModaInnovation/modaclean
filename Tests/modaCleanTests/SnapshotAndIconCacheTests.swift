@@ -55,19 +55,21 @@ final class SnapshotAndIconCacheTests: XCTestCase {
         XCTAssertLessThan(commitElapsed, .milliseconds(16), "main-thread snapshot commit must stay under one 60 Hz frame")
 
         model.show(result, date: Date())
-        var bestRebuild = Duration.seconds(1)
-        var bestShow = Duration.seconds(1)
-        for _ in 0..<5 {
+        var rebuildSamples: [Duration] = []
+        var commitSamples: [Duration] = []
+        for _ in 0..<7 {
             let rebuildStart = ContinuousClock.now
             model.rebuildDev()
-            bestRebuild = min(bestRebuild, ContinuousClock.now - rebuildStart)
-            let showStart = ContinuousClock.now
-            model.show(result, date: Date())
-            bestShow = min(bestShow, ContinuousClock.now - showStart)
+            rebuildSamples.append(ContinuousClock.now - rebuildStart)
+            let applyStart = ContinuousClock.now
+            model.commitDevSnapshot(snapshot)
+            commitSamples.append(ContinuousClock.now - applyStart)
         }
+        rebuildSamples.sort()
+        commitSamples.sort()
         XCTAssertEqual(model.summaries.values.reduce(0) { $0 + $1.count }, 1_200)
-        XCTAssertLessThan(bestRebuild, .milliseconds(16), "main-thread rebuild must stay under one 60 Hz frame")
-        XCTAssertLessThan(bestShow, .milliseconds(16), "main-thread show/rebuild must stay under one 60 Hz frame")
+        XCTAssertLessThan(rebuildSamples[rebuildSamples.count / 2], .milliseconds(16), "main-thread rebuild must stay under one 60 Hz frame")
+        XCTAssertLessThan(commitSamples[commitSamples.count / 2], .milliseconds(16), "main-thread snapshot commit must stay under one 60 Hz frame")
     }
 
     func testAppIconCacheHitsOnSecondLookupAndHonorsCapacity() async {

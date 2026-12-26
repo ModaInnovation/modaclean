@@ -44,6 +44,16 @@ enum ScanSnapshot {
     }
 
     static func reclaimableDev(_ list: [Item], result: ScanResult?) -> Int64 {
+        reclaimableDev(list, result: result, simple: isSimpleReclaim(result))
+    }
+
+    static func isSimpleReclaim(_ result: ScanResult?) -> Bool {
+        guard let result else { return true }
+        return result.bundles.isEmpty && result.items.allSatisfy { $0.parent == nil }
+    }
+
+    static func reclaimableDev(_ list: [Item], result: ScanResult?, simple: Bool) -> Int64 {
+        if simple { return list.reduce(0) { $0 + $1.freed } }
         guard let result else { return list.reduce(0) { $0 + $1.freed } }
         return result.reclaimable(Set(list.map(\.id)))
     }
@@ -56,34 +66,61 @@ enum ScanSnapshot {
         smallSize: Int64 = smallSize,
         includeItems: Bool = true
     ) -> DevViewSnapshot {
-        let values = Array(items.values)
-        let byID = Dictionary(values.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
-        let covered = Set(values.compactMap { item -> String? in
-            guard let parent = item.parent, byID[parent]?.verdict == .safe else { return nil }
-            return item.path
-        })
-        let shown = values.filter { $0.verdict != nil && !covered.contains($0.path) }
-        let summaries = Dictionary(grouping: shown, by: { $0.verdict! }).mapValues {
-            Summary(count: $0.count, freed: reclaimableDev($0, result: result))
+        let simple = isSimpleReclaim(result)
+        var byID: [Int: Item] = [:]
+        byID.reserveCapacity(items.count)
+        for item in items.values { byID[item.id] = item }
+
+        var covered: Set<String> = []
+        var shown: [Item] = []
+        shown.reserveCapacity(items.count)
+        var byVerdict: [Verdict: [Item]] = [:]
+        for item in items.values {
+            if let parent = item.parent, byID[parent]?.verdict == .safe {
+                covered.insert(item.path)
+                continue
+            }
+            guard let verdict = item.verdict else { continue }
+            shown.append(item)
+            byVerdict[verdict, default: []].append(item)
         }
+
+        var summaries: [Verdict: Summary] = [:]
+        summaries.reserveCapacity(byVerdict.count)
+        for (verdict, list) in byVerdict {
+            summaries[verdict] = Summary(count: list.count, freed: reclaimableDev(list, result: result, simple: simple))
+        }
+
         let text = query.trimmingCharacters(in: .whitespaces)
-        let filtered = shown.filter {
-            $0.verdict == section && (
-                text.isEmpty
-                    || $0.path.localizedCaseInsensitiveContains(text)
+        let sectionItems = byVerdict[section] ?? []
+        let filtered: [Item]
+        if text.isEmpty {
+            filtered = sectionItems
+        } else {
+            filtered = sectionItems.filter {
+                $0.path.localizedCaseInsensitiveContains(text)
                     || $0.label.localizedCaseInsensitiveContains(text)
                     || Wording.title($0).localizedCaseInsensitiveContains(text)
-            )
-        }
-        let groups = Dictionary(grouping: filtered, by: \.kind).map { kind, list in
-            let sorted = list.sorted { left, right in
-                left.freed == right.freed ? left.path > right.path : left.freed > right.freed
             }
-            let small = sorted.firstIndex { $0.freed < smallSize } ?? sorted.count
-            let cut = sorted.count - max(small, 3) < 3 || !text.isEmpty ? sorted.count : max(small, 3)
-            return Group(kind: kind, main: Array(sorted[..<cut]), small: Array(sorted[cut...]), freed: reclaimableDev(list, result: result))
+        }
+
+        var byKind: [Kind: [Item]] = [:]
+        for item in filtered { byKind[item.kind, default: []].append(item) }
+        let groups = byKind.map { kind, list in
+            let order = list.indices.sorted { left, right in
+                let a = list[left], b = list[right]
+                return a.freed == b.freed ? a.path > b.path : a.freed > b.freed
+            }
+            let small = order.firstIndex { list[$0].freed < smallSize } ?? order.count
+            let cut = order.count - max(small, 3) < 3 || !text.isEmpty ? order.count : max(small, 3)
+            return Group(
+                kind: kind,
+                main: order[..<cut].map { list[$0] },
+                small: order[cut...].map { list[$0] },
+                freed: reclaimableDev(list, result: result, simple: simple)
+            )
         }.sorted { $0.freed > $1.freed }
-        let byVerdict = Dictionary(grouping: shown, by: { $0.verdict! })
+
         let overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }
             .filter { $0.bytes > 0 }
             .sorted { $0.bytes > $1.bytes }
