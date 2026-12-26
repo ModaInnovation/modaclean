@@ -10,6 +10,13 @@ extension Cleaner {
     /// Blocks until rescue finishes; call off the main thread.
     public func rescue(_ item: Item, customRoots: [String] = [], onStage: @escaping @Sendable (RescueStage) -> Void = { _ in }) -> CleanOutcome {
         stopped.store(false, ordering: .sequentiallyConsistent)
+        gitSession.reset()
+        return GitSessions.bind(gitSession) {
+            rescueBound(item, customRoots: customRoots, onStage: onStage)
+        }
+    }
+
+    private func rescueBound(_ item: Item, customRoots: [String], onStage: @escaping @Sendable (RescueStage) -> Void) -> CleanOutcome {
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         guard let identity = Identity(item.path) else { return .skipped(.missing) }
         guard item.inode != 0, identity.inode == item.inode else { return .skipped(.changed) }

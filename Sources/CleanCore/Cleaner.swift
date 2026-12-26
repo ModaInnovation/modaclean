@@ -133,6 +133,7 @@ public final class Cleaner: @unchecked Sendable {
     let activeLock = NSLock()
     var activeProcess: Process?
     var activeScanner: Scanner?
+    let gitSession = GitSession()
     private let leftovers: [URL]
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
@@ -183,6 +184,18 @@ public final class Cleaner: @unchecked Sendable {
         onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }
     ) -> [CleanOutcome] {
         stopped.store(false, ordering: .sequentiallyConsistent)
+        gitSession.reset()
+        return GitSessions.bind(gitSession) {
+            cleanBound(items, source: source, customRoots: customRoots, onEvent: onEvent)
+        }
+    }
+
+    private func cleanBound(
+        _ items: [Item],
+        source: CleanSource?,
+        customRoots: [String],
+        onEvent: @escaping @Sendable (CleanEvent) -> Void
+    ) -> [CleanOutcome] {
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         let folders = Set(items.map(\.path))
         let outcomes = items.filter { !$0.hasAncestor(in: folders) }.compactMap { item -> CleanOutcome? in
@@ -205,6 +218,7 @@ public final class Cleaner: @unchecked Sendable {
             if let process = activeProcess, process.isRunning { process.terminate() }
             return activeScanner
         }
+        gitSession.cancel()
         scanner?.cancel()
     }
 
@@ -219,8 +233,10 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String]) -> CleanOutcome {
+        if isStopped { return .failed("cancelled") }
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
         if let reason = check(item, customRoots: customRoots) { return .skipped(reason) }
+        if isStopped { return .failed("cancelled") }
         do {
             if item.isPermanentTrashDelete {
                 return .done(try erase(item, method: .deletedFromTrash, source: .macJunk))
@@ -390,7 +406,7 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     private func checkDevRescan(_ item: Item) -> SkipReason? {
-        guard let fresh = rescan(item)?.items.first(where: { $0.path == item.path }) else { return .changed }
+        guard let fresh = rescan(item, cancellable: true)?.items.first(where: { $0.path == item.path }) else { return .changed }
         if case .usedBy(let name)? = fresh.reasons.first { return .usedBy(name) }
         guard fresh.verdict == item.verdict else { return .changed }
         if fresh.verdict == .review, fresh.reasons != item.reasons || fresh.files != item.files || fresh.size != item.size || fresh.modified != item.modified { return .changed }

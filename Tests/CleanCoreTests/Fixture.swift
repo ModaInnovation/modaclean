@@ -1,4 +1,5 @@
 @testable import CleanCore
+import Darwin
 import Foundation
 import XCTest
 
@@ -79,11 +80,92 @@ class Fixture: XCTestCase {
     func git(_ folder: URL, _ arguments: String...) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: try XCTUnwrap(GitInspector.shared).executable)
-        process.arguments = ["-C", folder.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "protocol.file.allow=always"] + arguments
+        process.arguments = ["-C", folder.path, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=always"] + arguments
         process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0, arguments.joined(separator: " "))
+    }
+
+    func nestedXcodeTool(_ name: String) -> String? {
+        var candidates: [String] = []
+        if let selected = try? FileManager.default.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link") {
+            candidates.append(selected + "/usr/bin/" + name)
+        }
+        let apps = (try? FileManager.default.contentsOfDirectory(atPath: "/Applications")) ?? []
+        for app in apps where app.hasSuffix(".app") && app.lowercased().contains("xcode") {
+            candidates.append("/Applications/\(app)/Contents/Developer/usr/bin/\(name)")
+        }
+        return candidates.first { $0.contains(".app/") && FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    /// Starts a foreground `git fsmonitor--daemon` watching `repo`. Caller must terminate it.
+    func startFsmonitorDaemon(git: String, repo: URL) throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: git)
+        process.arguments = ["-C", repo.path, "-c", "core.fsmonitor=true", "fsmonitor--daemon", "run"]
+        process.currentDirectoryURL = repo
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, process.isRunning {
+            if fsmonitorHolds(repo.path, pid: process.processIdentifier) { return process }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(process.isRunning, "fsmonitor daemon exited before watching \(repo.path)")
+        XCTAssertTrue(fsmonitorHolds(repo.path, pid: process.processIdentifier), "fsmonitor daemon did not open \(repo.path)")
+        return process
+    }
+
+    func fsmonitorHolds(_ path: String, pid: pid_t) -> Bool {
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 256)
+        let filled = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * MemoryLayout<proc_fdinfo>.stride))
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        for descriptor in descriptors.prefix(max(0, Int(filled) / stride)) where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            if proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size {
+                let held = withUnsafeBytes(of: &info.pvip.vip_path) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+                if held == path || held.hasPrefix(path + "/") { return true }
+            }
+        }
+        return false
+    }
+
+    func childGitPIDs() -> [pid_t] {
+        var pids = [pid_t](repeating: 0, count: 1024)
+        let count = Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+        return pids.prefix(max(0, count)).filter { pid in
+            guard pid > 0 else { return false }
+            var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+            let name = URL(fileURLWithPath: String(cString: buffer)).lastPathComponent.lowercased()
+            return name == "git" || name.hasPrefix("git-")
+        }
+    }
+
+    func waitForChildGit(timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !childGitPIDs().isEmpty { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
+    }
+
+    func leftoverGitChildren() -> [pid_t] { childGitPIDs() }
+
+    func zombieChildPIDs() -> [pid_t] {
+        var pids = [pid_t](repeating: 0, count: 1024)
+        let count = Int(proc_listchildpids(getpid(), &pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+        return pids.prefix(max(0, count)).filter { pid in
+            guard pid > 0 else { return false }
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return false }
+            return info.pbi_status == UInt32(SZOMB)
+        }
     }
 
     func fingerprint() throws -> [String] {

@@ -59,15 +59,16 @@ struct Activity {
             guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { continue }
             let executable = String(cString: buffer)
             let parts = executable.split(separator: "/")
-            let app = parts.first { $0.hasSuffix(".app") }
             if runningAppsOverride == nil {
-                if let app {
-                    activity.runningApps.insert(String(app))
+                if let app = Self.runningAppBundle(executable: executable) {
+                    activity.runningApps.insert(app)
                 } else if let exec = parts.last, exec.count >= 3 {
                     activity.runningExecutables.insert(String(exec))
                 }
             }
-            let name = app.map { String($0.dropLast(4)) } ?? parts.last.map(String.init) ?? "?"
+            // Background git/fsmonitor/toolchain processes keep repo cwd/fds without a user sitting in the folder.
+            guard !Self.ignoresOccupancy(executable: executable) else { continue }
+            let name = Self.processName(executable: executable)
 
             var directories = proc_vnodepathinfo()
             let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
@@ -187,6 +188,47 @@ struct Activity {
 
     private static func normalize(_ raw: String) -> String {
         raw.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// Folders inside an `.app` that ship CLI/libexec tools rather than the GUI app itself.
+    private static let nestedToolFolders: Set<String> = ["Developer", "Toolchains", "git-core", "libexec"]
+
+    /// Background monitors, compilers, and wrappers that must not block cleanup as "in use".
+    private static let backgroundOccupancyExecutables: Set<String> = [
+        "fsmonitor--daemon",
+        "sourcekitservice",
+        "sourcekitd",
+        "sourcekit-lsp",
+        "swift-build",
+        "swift-frontend",
+        "swift-driver",
+        "time",
+        "xcrun",
+    ]
+
+    /// GUI bundle a process belongs to. Nested toolchain binaries inside `.app` are not the host app.
+    static func runningAppBundle(executable: String) -> String? {
+        let parts = executable.split(separator: "/").map(String.init)
+        guard let index = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        if parts.suffix(from: index + 1).contains(where: nestedToolFolders.contains) { return nil }
+        return parts[index]
+    }
+
+    /// Occupancy label: host app for GUI binaries, otherwise the executable basename.
+    static func processName(executable: String) -> String {
+        let parts = executable.split(separator: "/").map(String.init)
+        let basename = parts.last.flatMap { $0.isEmpty ? nil : $0 } ?? "?"
+        guard let index = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return basename }
+        if parts.suffix(from: index + 1).contains(where: nestedToolFolders.contains) { return basename }
+        return String(parts[index].dropLast(4))
+    }
+
+    /// True for non-interactive VCS/toolchain processes that commonly hold a repository cwd or fds.
+    static func ignoresOccupancy(executable: String) -> Bool {
+        let base = (executable as NSString).lastPathComponent.lowercased()
+        if base == "git" || base.hasPrefix("git-") || base == "scalar" { return true }
+        if executable.contains("/git-core/") { return true }
+        return backgroundOccupancyExecutables.contains(base)
     }
 
     /// Cached snapshot for rapid per-item pre-clean checks. Bypasses cache when override is supplied.
