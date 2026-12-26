@@ -11,6 +11,43 @@ enum GitSpawnMetrics {
     static func noteSpawn() { count.add(1, ordering: .relaxed) }
 }
 
+/// Holds an in-flight `git` child after spawn so cancel tests do not race a fast scan.
+enum GitTestHooks {
+    private static let lock = NSLock()
+    private static var holding = false
+    private static var spawned = DispatchSemaphore(value: 0)
+
+    static func beginHold() {
+        lock.lock()
+        holding = true
+        spawned = DispatchSemaphore(value: 0)
+        lock.unlock()
+    }
+
+    static func endHold() {
+        lock.lock()
+        holding = false
+        let waiter = spawned
+        lock.unlock()
+        waiter.signal()
+    }
+
+    static func waitUntilSpawned(timeout: TimeInterval) -> Bool {
+        let waiter = lock.withLock { spawned }
+        return waiter.wait(timeout: .now() + timeout) == .success
+    }
+
+    static func holdIfNeeded(session: GitSession?, process: Process) {
+        let shouldHold = lock.withLock { holding }
+        guard shouldHold, let session else { return }
+        lock.withLock { spawned }.signal()
+        while lock.withLock({ holding }), !session.isCancelled {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        _ = process
+    }
+}
+
 /// Per-scan / per-clean tracker for in-flight `git` subprocesses so cancel can terminate them.
 final class GitSession: @unchecked Sendable {
     private let lock = NSLock()
@@ -127,6 +164,7 @@ struct GitInspector {
         do { try process.run() } catch { return nil }
         GitSpawnMetrics.noteSpawn()
         session?.attach(process)
+        GitTestHooks.holdIfNeeded(session: session, process: process)
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         defer {

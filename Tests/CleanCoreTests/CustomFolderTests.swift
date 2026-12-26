@@ -346,11 +346,14 @@ final class CustomFolderTests: Fixture {
         let scanner = CustomFolderScanner(roots: [customRoot.path], options: options, support: support)
         let finished = DispatchSemaphore(value: 0)
         nonisolated(unsafe) var result: CustomFolderScanResult?
+        GitTestHooks.beginHold()
+        defer { GitTestHooks.endHold() }
         DispatchQueue.global(qos: .userInitiated).async {
             result = try? scanner.run()
             finished.signal()
         }
-        XCTAssertTrue(waitForChildGit(), "custom folder scan never spawned git")
+        XCTAssertTrue(GitTestHooks.waitUntilSpawned(timeout: 3), "custom folder scan never spawned git")
+        XCTAssertFalse(childGitPIDs().isEmpty, "git child exited before cancel could observe it")
         let cancelledAt = Date()
         scanner.cancel()
         XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
