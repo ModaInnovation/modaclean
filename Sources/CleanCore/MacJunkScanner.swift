@@ -26,6 +26,7 @@ public final class MacJunkScanner: @unchecked Sendable {
     private let cancelled = Atomic(false)
     private var nextID = 0
     private var stats = ScanStats()
+    private var scanActivity: Activity?
     private let started = DispatchTime.now()
 
     public init(
@@ -43,9 +44,15 @@ public final class MacJunkScanner: @unchecked Sendable {
     }
 
     public func run() -> (result: ScanResult, trashUnreadable: Bool)? {
+        runScan(includingInstallers: true, installerNames: nil)
+    }
+
+    /// Caches, logs, and Trash. Installers are collected by the shared Home walk when requested.
+    func runScan(includingInstallers: Bool, installerNames: [String]?) -> (result: ScanResult, trashUnreadable: Bool)? {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Scanner.canonical(options.home)
         let activity = Activity.current(runningAppsOverride: options.runningAppsOverride)
+        scanActivity = activity
         let reader = DirectoryReader()
         let now = Date()
 
@@ -89,13 +96,14 @@ public final class MacJunkScanner: @unchecked Sendable {
         // 4. Old Installers inside ~/Downloads (only when protected folders are enabled)
         let downloadsPath = home + "/Downloads"
         if options.includeProtected {
-            if Self.isSafeChildDirectory(downloadsPath, expectedParent: home, home: home) {
+            if includingInstallers, Self.isSafeChildDirectory(downloadsPath, expectedParent: home, home: home) {
                 let downloadsRoot = Scanner.canonical(downloadsPath)
                 scanInstallers(
                     root: downloadsRoot,
                     now: now,
                     activity: activity,
                     reader: reader,
+                    names: installerNames,
                     into: &items
                 )
             }
@@ -126,6 +134,24 @@ public final class MacJunkScanner: @unchecked Sendable {
         )
     }
 
+    /// Builds installer items from names already observed during the shared Home walk.
+    func installers(named names: [String]) -> [Item]? {
+        let home = Scanner.canonical(options.home)
+        let downloadsPath = home + "/Downloads"
+        guard options.includeProtected,
+              Self.isSafeChildDirectory(downloadsPath, expectedParent: home, home: home) else { return [] }
+        var items: [Item] = []
+        scanInstallers(
+            root: Scanner.canonical(downloadsPath),
+            now: Date(),
+            activity: scanActivity ?? Activity.current(runningAppsOverride: options.runningAppsOverride),
+            reader: DirectoryReader(),
+            names: names,
+            into: &items
+        )
+        return isCancelled ? nil : items
+    }
+
     /// Just the caches and logs, judged exactly as in System Junk. Nil when cancelled.
     func cachesAndLogs() -> [Item]? {
         let home = Scanner.canonical(options.home), reader = DirectoryReader()
@@ -142,6 +168,8 @@ public final class MacJunkScanner: @unchecked Sendable {
     }
 
     private var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
+
+    func currentStats() -> ScanStats { snapshot() }
 
     private func snapshot() -> ScanStats {
         var copy = stats
@@ -482,17 +510,30 @@ public final class MacJunkScanner: @unchecked Sendable {
         now: Date,
         activity: Activity,
         reader: DirectoryReader,
+        names: [String]? = nil,
         into items: inout [Item]
     ) {
         guard let rootDevice = Identity(downloadsRoot)?.device else { return }
         var candidates: [(name: String, isDir: Bool, allocated: Int64, modified: Int)] = []
-        _ = reader.read(downloadsRoot) { ptr, entry in
-            guard entry.kind == .file || entry.kind == .directory else { return }
-            let name = String(cString: ptr)
-            let ext = (name as NSString).pathExtension.lowercased()
-            guard ext == "dmg" || ext == "pkg" else { return }
-            if entry.kind == .directory && ext != "pkg" { return }
-            candidates.append((name, entry.kind == .directory, entry.allocated, entry.modified))
+        if let names {
+            for name in names {
+                let ext = (name as NSString).pathExtension.lowercased()
+                guard ext == "dmg" || ext == "pkg" else { continue }
+                let childPath = downloadsRoot + "/" + name
+                guard let id = Identity(childPath), !id.isSymlink, id.device == rootDevice else { continue }
+                if id.isDirectory && ext != "pkg" { continue }
+                guard id.isDirectory || id.isRegularFile else { continue }
+                candidates.append((name, id.isDirectory, DirectoryReader.allocatedSize(childPath) ?? 0, Int(id.modified.timeIntervalSince1970)))
+            }
+        } else {
+            _ = reader.read(downloadsRoot) { ptr, entry in
+                guard entry.kind == .file || entry.kind == .directory else { return }
+                let name = String(cString: ptr)
+                let ext = (name as NSString).pathExtension.lowercased()
+                guard ext == "dmg" || ext == "pkg" else { return }
+                if entry.kind == .directory && ext != "pkg" { return }
+                candidates.append((name, entry.kind == .directory, entry.allocated, entry.modified))
+            }
         }
 
         for entry in candidates.sorted(by: { $0.name < $1.name }) {
@@ -637,12 +678,9 @@ public final class MacJunkScanner: @unchecked Sendable {
     static func isCostlyCache(path: String, home: String) -> Bool {
         let canonical = Scanner.canonical(path)
         let cleanHome = Scanner.canonical(home)
-        for cache in Places.caches(home: cleanHome) where Scanner.canonical(cache.path) == canonical {
-            if cache.costly || access(canonical + "/fuzz", F_OK) == 0 || Identity(canonical + "/fuzz") != nil {
-                return true
-            }
-        }
-        return false
+        let caches = Dictionary(uniqueKeysWithValues: Places.caches(home: cleanHome).map { (Scanner.canonical($0.path), $0) })
+        guard let cache = caches[canonical] else { return false }
+        return cache.costly || access(canonical + "/fuzz", F_OK) == 0 || Identity(canonical + "/fuzz") != nil
     }
 
     private static func isSafeChildDirectory(_ path: String, expectedParent: String, home: String) -> Bool {

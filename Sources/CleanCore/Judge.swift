@@ -101,7 +101,8 @@ enum Judge {
     /// 一个文件夹里有多个仓库时，同类原因合成一条，最严重的排在前面。
     static func merge(_ reasons: [Reason]) -> [Reason] {
         var modified = 0, untracked = 0, hidden = 0, commits = 0, stashes = 0, worktrees = 0, merged = 0
-        var ignored: [String] = [], rest: [Reason] = []
+        var ignored: [String] = [], ignoredSeen: Set<String> = []
+        var rest: [Reason] = [], restSeen: Set<Reason> = []
         for reason in reasons {
             switch reason {
             case .uncommitted(let n): modified += n
@@ -111,8 +112,10 @@ enum Judge {
             case .hiddenChanges(let n): hidden += n
             case .hasWorktrees(let n): worktrees += n
             case .merged(let n): merged += n
-            case .ignoredFiles(let names): ignored += names.filter { !ignored.contains($0) }
-            default: if !rest.contains(reason) { rest.append(reason) }
+            case .ignoredFiles(let names):
+                for name in names where ignoredSeen.insert(name).inserted { ignored.append(name) }
+            default:
+                if restSeen.insert(reason).inserted { rest.append(reason) }
             }
         }
         if modified > 0 { rest.append(.uncommitted(modified)) }

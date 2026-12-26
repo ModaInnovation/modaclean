@@ -27,6 +27,7 @@ final class DirectoryReader {
 
     /// 返回 false 表示目录没有读完整。已知条目数时，读满就停，省掉一次确认结尾的系统调用。
     func read(_ path: String, expecting expected: Int? = nil, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
+        ScanMetrics.noteDirectoryRead()
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { close(fd) }

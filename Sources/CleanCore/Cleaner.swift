@@ -134,6 +134,9 @@ public final class Cleaner: @unchecked Sendable {
     var activeProcess: Process?
     var activeScanner: Scanner?
     let gitSession = GitSession()
+    /// How many `Scanner` passes `clean` ran for Dev re-verification. Tests assert this stays 1 for a multi-item batch.
+    var devRescanPasses = 0
+    private var batchedFresh: [String: Item]?
     private let leftovers: [URL]
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
@@ -185,6 +188,7 @@ public final class Cleaner: @unchecked Sendable {
     ) -> [CleanOutcome] {
         stopped.store(false, ordering: .sequentiallyConsistent)
         gitSession.reset()
+        devRescanPasses = 0
         return GitSessions.bind(gitSession) {
             cleanBound(items, source: source, customRoots: customRoots, onEvent: onEvent)
         }
@@ -198,7 +202,10 @@ public final class Cleaner: @unchecked Sendable {
     ) -> [CleanOutcome] {
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         let folders = Set(items.map(\.path))
-        let outcomes = items.filter { !$0.hasAncestor(in: folders) }.compactMap { item -> CleanOutcome? in
+        let selected = items.filter { !$0.hasAncestor(in: folders) }
+        prepareDevRescan(selected)
+        defer { batchedFresh = nil }
+        let outcomes = selected.compactMap { item -> CleanOutcome? in
             if isStopped { return nil }
             onEvent(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
@@ -405,8 +412,36 @@ public final class Cleaner: @unchecked Sendable {
         }
     }
 
+    private func needsDevRescan(_ item: Item) -> Bool {
+        switch item.kind {
+        case .browserClone, .cache, .xcodeData, .aiModel, .artifact, .temporary, .worktree: true
+        default: false
+        }
+    }
+
+    /// One targeted `Scanner` pass over every selected Dev item, instead of N independent rescans.
+    private func prepareDevRescan(_ items: [Item]) {
+        let targets = items.filter(needsDevRescan)
+        guard !targets.isEmpty else {
+            batchedFresh = [:]
+            return
+        }
+        devRescanPasses += 1
+        guard let result = rescan(targets, cancellable: true) else {
+            batchedFresh = [:]
+            return
+        }
+        batchedFresh = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
+    }
+
     private func checkDevRescan(_ item: Item) -> SkipReason? {
-        guard let fresh = rescan(item, cancellable: true)?.items.first(where: { $0.path == item.path }) else { return .changed }
+        let fresh: Item?
+        if let batchedFresh {
+            fresh = batchedFresh[item.path]
+        } else {
+            fresh = rescan(item, cancellable: true)?.items.first(where: { $0.path == item.path })
+        }
+        guard let fresh else { return .changed }
         if case .usedBy(let name)? = fresh.reasons.first { return .usedBy(name) }
         guard fresh.verdict == item.verdict else { return .changed }
         if fresh.verdict == .review, fresh.reasons != item.reasons || fresh.files != item.files || fresh.size != item.size || fresh.modified != item.modified { return .changed }
@@ -432,13 +467,16 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     func rescan(_ item: Item, cancellable: Bool = false) -> ScanResult? {
+        rescan([item], cancellable: cancellable)
+    }
+
+    func rescan(_ items: [Item], cancellable: Bool = false) -> ScanResult? {
         var options = options
-        if item.kind == .folderItem {
+        options.targets = items.map { item in
+            guard item.kind == .folderItem else { return item }
             var proxy = item
             proxy.kind = .temporary
-            options.targets = [proxy]
-        } else {
-            options.targets = [item]
+            return proxy
         }
         guard cancellable else { return Scanner(options: options).run() }
         let scanner = Scanner(options: options)
@@ -461,7 +499,7 @@ public final class Cleaner: @unchecked Sendable {
         let path = item.path, name = (path as NSString).lastPathComponent, folder = (path as NSString).deletingLastPathComponent
         guard !identity.isSymlink,
               identity.owner == getuid(),
-              Scanner.canonical(path) == path,
+              Scanner.canonicalFresh(path) == path,
               path != home,
               !home.hasPrefix(path + "/"),
               item.kind == .cache || !SafetyPolicy.isDeniedPath(path, home: home, support: support.path),
@@ -570,7 +608,7 @@ public final class Cleaner: @unchecked Sendable {
             var times = [before.st_atimespec, before.st_mtimespec]
             utimensat(AT_FDCWD, folder, &times, 0)
         }
-        eraser.addOperation { Self.eraseTree(ready) }
+        eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
         return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: method, inode: item.inode, source: source)
     }
 
@@ -579,7 +617,7 @@ public final class Cleaner: @unchecked Sendable {
             if folder.lastPathComponent.hasPrefix("pending-") {
                 _ = try? trash(folder)
             } else {
-                Self.eraseTree(folder.path)
+                Self.eraseTree(folder.path, isStopped: { self.isStopped })
             }
         }
     }
@@ -689,14 +727,44 @@ public final class Cleaner: @unchecked Sendable {
         return 0
     }
 
+    static func isTransientPOSIX(_ code: Int32) -> Bool {
+        switch code {
+        case EINTR, EBUSY, EAGAIN, ETXTBSY: true
+        default: false
+        }
+    }
+
+    /// Bounded retry with short backoff. Stops immediately when `isStopped` is true.
+    @discardableResult
+    static func retryTransient(attempts: Int = 5, isStopped: () -> Bool = { false }, _ body: () -> Int32) -> Int32 {
+        var delay: UInt32 = 1_000
+        var last: Int32 = -1
+        for attempt in 0..<max(1, attempts) {
+            if isStopped() {
+                errno = EINTR
+                return -1
+            }
+            last = body()
+            if last == 0 { return 0 }
+            let code = errno
+            if !isTransientPOSIX(code) || attempt == attempts - 1 { return last }
+            usleep(delay)
+            delay = min(delay * 2, 16_000)
+        }
+        return last
+    }
+
+    /// Worker cap for `eraseTree`. Matches the scan thread budget so large trees cannot explode GCD.
+    static var eraseWorkerLimit: Int { min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)) }
+
     /// Renames without following symlinks and without overwriting any destination.
     static func move(_ source: String, _ target: String) throws {
         let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)
-        if renamex_np(source, target, flags) == 0 { return }
+        if retryTransient({ renamex_np(source, target, flags) }) == 0 { return }
         if errno == EACCES, let id = Identity(source), !id.isSymlink {
             let mode = id.mode
             chmod(source, mode | S_IWUSR)
-            if renamex_np(source, target, flags) == 0 { return }
+            if retryTransient({ renamex_np(source, target, flags) }) == 0 { return }
             let code = errno
             chmod(source, mode & 0o7777)
             errno = code
@@ -707,47 +775,67 @@ public final class Cleaner: @unchecked Sendable {
            verifyNoSymlinkAncestors(of: target) == 0,
            Identity(source)?.isSymlink == false,
            Identity(target) == nil {
-            if renamex_np(source, target, UInt32(RENAME_EXCL)) == 0 { return }
-            if errno == ENOTSUP, Identity(target) == nil, rename(source, target) == 0 { return }
+            if retryTransient({ renamex_np(source, target, UInt32(RENAME_EXCL)) }) == 0 { return }
+            if errno == ENOTSUP, Identity(target) == nil, retryTransient({ rename(source, target) }) == 0 { return }
             throw CleanFailure(message: String(cString: strerror(errno)))
         }
         throw CleanFailure(message: String(cString: strerror(originalErrno)))
     }
 
     static func eraseTree(_ path: String) {
-        guard let root = Identity(path) else { return }
+        eraseTree(path, isStopped: { false })
+    }
+
+    static func eraseTree(_ path: String, isStopped: @escaping () -> Bool) {
+        guard !isStopped(), let root = Identity(path) else { return }
         if !root.isDirectory {
-            remove(path)
+            remove(path, isStopped: isStopped)
             return
         }
         let children = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
-        DispatchQueue.concurrentPerform(iterations: children.count) { index in
-            let child = path + "/" + children[index]
-            if Identity(child)?.device == root.device { remove(child) }
+        if children.isEmpty {
+            if !isStopped() { remove(path, isStopped: isStopped) }
+            return
         }
-        remove(path)
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = eraseWorkerLimit
+        queue.qualityOfService = .utility
+        for childName in children {
+            queue.addOperation {
+                if isStopped() { return }
+                let child = path + "/" + childName
+                if Identity(child)?.device == root.device { remove(child, isStopped: isStopped) }
+            }
+        }
+        queue.waitUntilAllOperationsAreFinished()
+        if !isStopped() { remove(path, isStopped: isStopped) }
     }
 
     /// Deletes physically without following symlinks or crossing devices.
-    private static func remove(_ path: String) {
+    private static func remove(_ path: String, isStopped: () -> Bool = { false }) {
         guard let start = strdup(path) else { return }
         defer { free(start) }
         var roots: [UnsafeMutablePointer<CChar>?] = [start, nil]
         guard let walk = fts_open(&roots, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil) else { return }
         defer { fts_close(walk) }
         while let entry = fts_read(walk) {
+            if isStopped() { return }
             let target = entry.pointee.fts_accpath!
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
                 if entry.pointee.fts_statp.pointee.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(target, 0) }
                 if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
-            case FTS_DP: if rmdir(target) != 0, errno == EPERM { lchflags(target, 0); rmdir(target) }
+            case FTS_DP:
+                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, errno == EPERM {
+                    lchflags(target, 0)
+                    _ = retryTransient(isStopped: isStopped, { rmdir(target) })
+                }
             default:
-                if unlink(target) == 0 || errno != EPERM { continue }
+                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || errno != EPERM { continue }
                 let info = entry.pointee.fts_statp.pointee
                 let other = info.st_nlink > 1 && info.st_mode & S_IFMT == S_IFREG ? open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
                 lchflags(target, 0)
-                unlink(target)
+                _ = retryTransient(isStopped: isStopped, { unlink(target) })
                 if other >= 0 {
                     fchflags(other, info.st_flags)
                     close(other)

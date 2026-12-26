@@ -1069,4 +1069,79 @@ final class CleanerTests: Fixture {
             XCTAssertFalse(Item(id: 0, path: "/tmp/x", kind: kind, label: "x", verdict: .safe, reasons: []).isDisposable)
         }
     }
+
+    func testMultiItemCleanRescansOnceAndStillCatchesDirtyAndInUse() throws {
+        let first = try project("home/one")
+        let second = try project("home/two")
+        try clone("tmp/job/repo")
+        let job = try item("tmp/job")
+        XCTAssertEqual(first.verdict, .safe)
+        XCTAssertEqual(second.verdict, .safe)
+        XCTAssertEqual(job.verdict, .safe)
+
+        try write("tmp/job/repo/a.txt", "changed\n")
+        let dirtyCleaner = cleaner()
+        let dirtyOutcomes = dirtyCleaner.clean([first, second, job])
+        XCTAssertEqual(dirtyCleaner.devRescanPasses, 1)
+        XCTAssertEqual(dirtyOutcomes.filter { if case .done = $0 { true } else { false } }.count, 2)
+        XCTAssertEqual(dirtyOutcomes.last, .skipped(.changed))
+        XCTAssertTrue(exists("tmp/job/repo/a.txt"))
+        XCTAssertFalse(exists("home/one/node_modules"))
+        XCTAssertFalse(exists("home/two/node_modules"))
+
+        let third = try project("home/three")
+        let fourth = try project("home/four")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        process.currentDirectoryURL = url("home/three/node_modules/a")
+        try process.run()
+        defer { process.terminate() }
+        Thread.sleep(forTimeInterval: 1.1)
+        let busyCleaner = cleaner()
+        let busyOutcomes = busyCleaner.clean([third, fourth])
+        XCTAssertEqual(busyCleaner.devRescanPasses, 1)
+        XCTAssertEqual(busyOutcomes.first, .skipped(.usedBy("sleep")))
+        guard case .done? = busyOutcomes.last else { return XCTFail("\(busyOutcomes)") }
+        XCTAssertTrue(exists("home/three/node_modules/a/b/c.js"))
+        XCTAssertFalse(exists("home/four/node_modules"))
+    }
+
+    func testTransientRetryAndBoundedEraseTree() throws {
+        var attempts = 0
+        let recovered = Cleaner.retryTransient {
+            attempts += 1
+            if attempts < 3 {
+                errno = EBUSY
+                return -1
+            }
+            return 0
+        }
+        XCTAssertEqual(recovered, 0)
+        XCTAssertEqual(attempts, 3)
+
+        attempts = 0
+        var stopped = false
+        let cancelled = Cleaner.retryTransient(isStopped: { stopped }) {
+            attempts += 1
+            stopped = true
+            errno = EINTR
+            return -1
+        }
+        XCTAssertEqual(cancelled, -1)
+        XCTAssertEqual(attempts, 1)
+
+        XCTAssertLessThanOrEqual(Cleaner.eraseWorkerLimit, 6)
+        XCTAssertGreaterThanOrEqual(Cleaner.eraseWorkerLimit, 2)
+
+        let tree = url("home/wide")
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        for index in 0..<40 {
+            let child = tree.appendingPathComponent("leaf-\(index)")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            try Data("payload-\(index)".utf8).write(to: child.appendingPathComponent("file.txt"))
+        }
+        Cleaner.eraseTree(tree.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+    }
 }

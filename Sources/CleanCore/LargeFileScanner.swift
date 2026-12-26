@@ -19,6 +19,9 @@ public final class LargeFileScanner: @unchecked Sendable {
     private let gitLookup = GitLookup()
     private var stats = ScanStats()
     private var found: [Item] = []
+    private var installerNames: [String] = []
+    private var collectInstallers = false
+    private var downloadsRoot = ""
     private var nextID = 0
     private let started = DispatchTime.now()
 
@@ -39,12 +42,24 @@ public final class LargeFileScanner: @unchecked Sendable {
     }
 
     public func run() -> ScanResult? {
+        runWalk(collectInstallers: false)?.large
+    }
+
+    /// One Home walk that can also record top-level `~/Downloads` installer names for Mac mode.
+    func runWalk(collectInstallers: Bool) -> (large: ScanResult, installerNames: [String])? {
+        ScanMetrics.noteHomeWalk()
         gitSession.reset()
         gitLookup.reset()
+        self.collectInstallers = collectInstallers
+        installerNames = []
+        found = []
+        nextID = 0
+        stats = ScanStats()
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Scanner.canonical(options.home)
+        downloadsRoot = home + "/Downloads"
         guard let homeID = Identity(home), homeID.isDirectory else {
-            return ScanResult(items: [], bundles: [], stats: snapshot(), skippedFolders: [])
+            return (ScanResult(items: [], bundles: [], stats: snapshot(), skippedFolders: []), [])
         }
         let homeDevice = homeID.device
         let rescuedPath = support + "/Rescued"
@@ -71,11 +86,14 @@ public final class LargeFileScanner: @unchecked Sendable {
         }
         guard !cancelled.load(ordering: .relaxed) else { return nil }
 
-        let finalItems = condition.withLock { found.sorted { ($0.size, $1.path) > ($1.size, $0.path) } }
+        let collected = condition.withLock { (found.sorted { ($0.size, $1.path) > ($1.size, $0.path) }, installerNames.sorted()) }
         let finalStats = snapshot()
         onEvent(.progress(finalStats))
         let skipped = options.includeProtected ? [] : Places.protected.map { home + "/" + $0 }
-        return ScanResult(items: finalItems, bundles: [], stats: finalStats, skippedFolders: skipped)
+        return (
+            large: ScanResult(items: collected.0, bundles: [], stats: finalStats, skippedFolders: skipped),
+            installerNames: collected.1
+        )
     }
 
     private func snapshot() -> ScanStats {
@@ -110,6 +128,12 @@ public final class LargeFileScanner: @unchecked Sendable {
                         if Self.alwaysSkippedInHome.contains(name) { return }
                         if !options.includeProtected && Places.protected.contains(name) { return }
                     }
+                    if collectInstallers, current.path == downloadsRoot {
+                        let ext = (name as NSString).pathExtension.lowercased()
+                        if ext == "pkg" {
+                            condition.withLock { installerNames.append(name) }
+                        }
+                    }
                     if SafetyPolicy.isPackageName(name) { return }
                     let childPath = current.path + "/" + name
                     if childPath == support || childPath == rescuedPath { return }
@@ -117,13 +141,19 @@ public final class LargeFileScanner: @unchecked Sendable {
                     nextDirs.append((childPath, false, entry.children))
                 case .file:
                     filesSeen += 1
-                    guard entry.allocated >= floor else { return }
                     let name = String(cString: ptr)
+                    if collectInstallers, current.path == downloadsRoot {
+                        let ext = (name as NSString).pathExtension.lowercased()
+                        if ext == "dmg" || ext == "pkg" {
+                            condition.withLock { installerNames.append(name) }
+                        }
+                    }
+                    guard entry.allocated >= floor else { return }
                     let filePath = current.path + "/" + name
                     guard let id = Identity(filePath), !id.isSymlink, id.isRegularFile, id.device == homeDevice else { return }
-                    let canonical = Scanner.canonical(filePath)
-                    guard canonical == filePath,
-                          SafetyPolicy.isInsideRoot(canonical, root: home),
+                    // Home is canonical and the walk never follows symlinks, so the joined path is already canonical.
+                    let canonical = filePath
+                    guard SafetyPolicy.isInsideRoot(canonical, root: home),
                           !SafetyPolicy.isDeniedPath(canonical, home: home, support: support) else { return }
                     let ext = (name as NSString).pathExtension.lowercased()
                     let freed: Int64
