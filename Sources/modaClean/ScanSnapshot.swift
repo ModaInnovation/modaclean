@@ -72,9 +72,11 @@ enum ScanSnapshot {
         for item in items.values { byID[item.id] = item }
 
         var covered: Set<String> = []
+        covered.reserveCapacity(items.count)
         var shown: [Item] = []
         shown.reserveCapacity(items.count)
         var byVerdict: [Verdict: [Item]] = [:]
+        byVerdict.reserveCapacity(Verdict.allCases.count)
         for item in items.values {
             if let parent = item.parent, byID[parent]?.verdict == .safe {
                 covered.insert(item.path)
@@ -105,6 +107,7 @@ enum ScanSnapshot {
         }
 
         var byKind: [Kind: [Item]] = [:]
+        byKind.reserveCapacity(8)
         for item in filtered { byKind[item.kind, default: []].append(item) }
         let groups = byKind.map { kind, list in
             let order = list.indices.sorted { left, right in
@@ -113,10 +116,16 @@ enum ScanSnapshot {
             }
             let small = order.firstIndex { list[$0].freed < smallSize } ?? order.count
             let cut = order.count - max(small, 3) < 3 || !text.isEmpty ? order.count : max(small, 3)
+            var main: [Item] = []
+            var smallItems: [Item] = []
+            main.reserveCapacity(cut)
+            smallItems.reserveCapacity(order.count - cut)
+            for index in order[..<cut] { main.append(list[index]) }
+            for index in order[cut...] { smallItems.append(list[index]) }
             return Group(
                 kind: kind,
-                main: order[..<cut].map { list[$0] },
-                small: order[cut...].map { list[$0] },
+                main: main,
+                small: smallItems,
                 freed: reclaimableDev(list, result: result, simple: simple)
             )
         }.sorted { $0.freed > $1.freed }
