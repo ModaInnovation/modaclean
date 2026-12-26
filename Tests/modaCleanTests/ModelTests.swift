@@ -852,6 +852,125 @@ final class ModelTests: XCTestCase {
         return (options, root.appendingPathComponent("support"), defaults)
     }
 
+    func testFolderAndAppScansSurviveRelaunchCancellationAndCleaning() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let files = FileManager.default
+        let root = support.deletingLastPathComponent()
+        let contents = root.appendingPathComponent("apps/Tool.app/Contents")
+        let cache = root.appendingPathComponent("home/Library/Caches/com.acme.tool")
+        let bin = root.appendingPathComponent("bin")
+        for folder in [contents, cache, bin] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let info = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.acme.tool"], format: .xml, options: 0)
+        try info.write(to: contents.appendingPathComponent("Info.plist"))
+        try Data(repeating: 1, count: 11_000_000).write(to: cache.appendingPathComponent("blob"))
+        let macStore = MacScanStore(url: support.appendingPathComponent("last-scan-mac.json"))
+        func launch() -> CleanModel {
+            let cleaner = Cleaner(options: options, support: support) { file in
+                let target = bin.appendingPathComponent(file.lastPathComponent)
+                try FileManager.default.moveItem(at: file, to: target)
+                return target
+            }
+            let model = CleanModel(store: ScanStore(url: nil), macStore: macStore, options: options,
+                                   support: support, cleaner: cleaner, defaults: defaults, access: access(Switch(), defaults))
+            model.start()
+            return model
+        }
+        let first = launch()
+        first.mode = .mac
+        for page in [Page.folders, .apps] {
+            first.page = page
+            XCTAssertNil(first.scannedAt)
+            first.rescan()
+            while first.scanning { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(first.scannedAt)
+        }
+        first.set(first.apps.cleanable, true)
+        XCTAssertEqual(first.selection.map(\.path), [cache.path])
+        for url in [macStore.folders.url, macStore.apps.url] {
+            let attributes = try files.attributesOfItem(atPath: XCTUnwrap(url).path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        }
+
+        let second = launch()
+        XCTAssertEqual(second.space.scannedAt, first.space.scannedAt)
+        XCTAssertEqual(second.apps.scannedAt, first.apps.scannedAt)
+        XCTAssertEqual(second.space.stats.files, first.space.stats.files)
+        XCTAssertEqual(second.apps.visible.map(\.bundleID), ["com.acme.tool"])
+        XCTAssertFalse(second.apps.map.isEmpty)
+        XCTAssertTrue(second.space.open(cache.deletingLastPathComponent().path))
+        XCTAssertEqual(second.space.visible.map(\.path), [cache.path])
+        for page in [Page.folders, .apps] {
+            second.page = page
+            XCTAssertFalse(second.scanning)
+            XCTAssertTrue(second.selection.isEmpty)
+            second.rescan()
+            second.cancel()
+            while second.scanning { try await Task.sleep(for: .milliseconds(10)) }
+        }
+
+        let third = launch()
+        XCTAssertEqual(third.space.scannedAt, first.space.scannedAt)
+        XCTAssertEqual(third.apps.scannedAt, first.apps.scannedAt)
+        third.page = .apps
+        third.set(third.apps.cleanable, true)
+        await third.clean()
+        XCTAssertFalse(files.fileExists(atPath: cache.path))
+        let cleaned = launch()
+        XCTAssertFalse(cleaned.space.canOpen(cache.path))
+        XCTAssertEqual(cleaned.space.currentSize, third.space.currentSize)
+        XCTAssertLessThan(cleaned.space.currentSize, first.space.currentSize)
+        XCTAssertTrue(cleaned.apps.cleanable.isEmpty)
+        XCTAssertEqual(cleaned.apps.scannedAt, first.apps.scannedAt)
+        await cleaned.uninstall(try XCTUnwrap(cleaned.apps.visible.first), picked: [])
+        let last = launch()
+        XCTAssertNotNil(last.apps.result)
+        XCTAssertTrue(last.apps.visible.isEmpty)
+    }
+
+    func testFolderAndAppCachesRespectScopeAndLoadIndependently() throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        let store = MacScanStore(url: support.appendingPathComponent("last-scan-mac.json"))
+        func launch() -> CleanModel {
+            let model = CleanModel(store: ScanStore(url: nil), macStore: store, options: options,
+                                   support: support, defaults: defaults, access: access(state, defaults))
+            model.start()
+            return model
+        }
+        let date = Date(timeIntervalSinceNow: -86_400)
+        store.folders.save(.init(date: date, result: folders(home: options.home)))
+        store.apps.save(.init(date: date, result: demoApps()))
+        let restored = launch()
+        XCTAssertEqual(restored.space.scannedAt, date)
+        XCTAssertEqual(restored.apps.scannedAt, date)
+        XCTAssertEqual(restored.apps.visible.map(\.shared), demoApps().apps.map(\.shared))
+        XCTAssertEqual(restored.apps.unclaimedSize, 21_750_000_000)
+
+        defaults.set(true, forKey: CleanModel.protectedKey)
+        let expanded = launch()
+        XCTAssertNil(expanded.space.result)
+        XCTAssertNotNil(expanded.apps.result)
+        defaults.set(false, forKey: CleanModel.protectedKey)
+        try Data("broken".utf8).write(to: XCTUnwrap(store.apps.url))
+        let partial = launch()
+        XCTAssertNotNil(partial.space.result)
+        XCTAssertNil(partial.apps.result)
+
+        store.apps.save(.init(date: date, result: demoApps()))
+        state.on = true
+        let granted = launch()
+        XCTAssertNil(granted.space.result)
+        XCTAssertNil(granted.apps.result)
+
+        var full = demoApps()
+        full.fullDiskAccess = true
+        store.apps.save(.init(date: date, result: full))
+        XCTAssertNotNil(launch().apps.result)
+        state.on = false
+        XCTAssertNil(launch().apps.result)
+    }
+
     func testTurningOnAccessComesBackToTheSamePageAndScans() async throws {
         let (options, support, defaults) = try emptySandbox(), state = Switch()
         func launch() -> CleanModel {

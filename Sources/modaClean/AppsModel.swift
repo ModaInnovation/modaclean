@@ -19,11 +19,13 @@ final class AppsModel {
 
     @ObservationIgnored private let options: ScanOptions
     @ObservationIgnored private let support: URL
+    @ObservationIgnored private let store: ScanCache<AppsResult>
     @ObservationIgnored private var scanner: AppsScanner?
 
-    init(options: ScanOptions, support: URL) {
+    init(options: ScanOptions, support: URL, store: ScanCache<AppsResult>) {
         self.options = options
         self.support = support
+        self.store = store
     }
 
     func scan() {
@@ -33,7 +35,7 @@ final class AppsModel {
         let scanner = AppsScanner(options: options, support: support) { [weak self] event in
             guard case .progress(let stats) = event else { return }
             Task { @MainActor in
-                guard let self, self.scanning else { return }
+                guard let self, self.scanner != nil else { return }
                 self.stats = stats
             }
         }
@@ -41,13 +43,27 @@ final class AppsModel {
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { scanner.run() }.value
             guard let self else { return }
-            scanning = false
+            let cancelled = self.scanner == nil
             self.scanner = nil
-            if let result { show(result, date: Date()) } else if let old = self.result { stats = old.stats }
+            if let result, !cancelled {
+                show(result, date: Date())
+                await persist()
+            } else if let old = self.result {
+                stats = old.stats
+            }
+            scanning = false
         }
     }
 
-    func cancel() { scanner?.cancel() }
+    func cancel() {
+        scanner?.cancel()
+        scanner = nil
+    }
+
+    func persist() async {
+        guard let result, let scannedAt else { return store.invalidate() }
+        await store.persist(.init(date: scannedAt, result: result))
+    }
 
     func show(_ result: AppsResult, date: Date) {
         self.result = result

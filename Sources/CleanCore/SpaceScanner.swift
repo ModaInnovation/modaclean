@@ -4,7 +4,7 @@ import Synchronization
 
 /// Where the space goes: folder sizes for the home folder and Applications.
 /// Entries carry no verdict, so nothing in this result can be selected or cleaned.
-public struct SpaceResult: Sendable {
+public struct SpaceResult: Codable, Sendable {
     /// Key for the first level, where the home folder’s contents sit next to Applications.
     public static let top = ""
 

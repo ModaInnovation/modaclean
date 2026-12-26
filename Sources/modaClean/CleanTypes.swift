@@ -1,17 +1,14 @@
 import CleanCore
 import Foundation
 
-/// Cached Dev & AI scan result persisted for instant launch display.
-struct ScanStore {
-    var url: URL?
+/// Keep each page's last completed scan in its own private, atomically replaced file.
+struct ScanCache<Result: Codable & Sendable>: Sendable {
+    let url: URL?
 
-    static let standard = ScanStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("modaClean/last-scan.json"))
-
-    struct Saved: Codable {
+    struct Saved: Codable, Sendable {
         var date: Date
-        var includesProtected: Bool
-        var result: ScanResult
+        var includesProtected: Bool = false
+        var result: Result
     }
 
     func load() -> Saved? {
@@ -24,32 +21,34 @@ struct ScanStore {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard (try? data.write(to: url, options: .atomic)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    func persist(_ saved: Saved) async {
+        await Task.detached(priority: .utility) { save(saved) }.value
+    }
+
+    /// After cleaning, a snapshot skipped because its scan scope changed is also stale.
+    func invalidate() {
+        if let url { unlink(url.path) }
     }
 }
 
-/// Cached Mac mode scan result (System Junk + Large & Old Files).
-struct MacScanStore {
-    var url: URL?
+typealias ScanStore = ScanCache<ScanResult>
+typealias MacScanStore = ScanCache<MacScanResult>
 
-    static let standard = MacScanStore(url: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-        .appendingPathComponent("modaClean/last-scan-mac.json"))
+extension ScanCache where Result == ScanResult {
+    static var standard: Self { Self(url: Cleaner.defaultSupport.appendingPathComponent("last-scan.json")) }
+}
 
-    struct Saved: Codable {
-        var date: Date
-        var includesProtected: Bool
-        var result: MacScanResult
+extension ScanCache where Result == MacScanResult {
+    static var standard: Self { Self(url: Cleaner.defaultSupport.appendingPathComponent("last-scan-mac.json")) }
+
+    var folders: ScanCache<SpaceResult> {
+        ScanCache<SpaceResult>(url: url?.deletingLastPathComponent().appendingPathComponent("last-scan-folders.json"))
     }
 
-    func load() -> Saved? {
-        guard let url, let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(Saved.self, from: data)
-    }
-
-    func save(_ saved: Saved) {
-        guard let url, let data = try? JSONEncoder().encode(saved) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard (try? data.write(to: url, options: .atomic)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    var apps: ScanCache<AppsResult> {
+        ScanCache<AppsResult>(url: url?.deletingLastPathComponent().appendingPathComponent("last-scan-apps.json"))
     }
 }
 
