@@ -20,7 +20,7 @@
 
 ---
 
-**modaClean** is a native Swift/SwiftUI macOS disk cleaner and free, open-source **CleanMyMac alternative** designed for software engineers and AI-assisted development. It scans automatically on launch, explains why every item is safe or risky to remove, and never deletes unsaved Git work without your confirmation.
+**modaClean** is a native Swift/SwiftUI macOS disk cleaner and free, open-source **CleanMyMac alternative** designed for software engineers and AI-assisted development. It runs read-only scans on demand (with optional auto-scan on launch in **General**), explains why every item is safe or risky to remove, and never deletes unsaved Git work without your confirmation.
 
 ## Why modaClean
 
@@ -28,8 +28,8 @@ Standard Mac cleaners are built around consumer caches and system logs. When you
 
 - **Generic cleaners do not understand Git worktrees or unsaved code.** Removing an agent's temporary workspace or linked worktree blindly can wipe uncommitted edits, untracked files, Git stashes, or unpushed local commits. `modaClean` runs read-only Git inspections (with hooks and `fsmonitor` disabled) before classifying any repository or worktree.
 - **Duplicate dependencies pile up across agent sandboxes.** Parallel worktrees and scratch copies each pull their own `node_modules`, `.venv`, Rust `target`, Swift `.build`, and framework caches. `modaClean` identifies project-backed build outputs alongside package caches, Xcode data, and local AI model weights.
-- **Agent-aware and process-aware.** `modaClean` recognizes workspaces and leftovers under `.claude`, `.codex`, `.cursor`, `.gemini`, `/private/tmp`, and active Claude Code, Codex, and Orca sessions—without reading file contents or chat transcripts—and marks directories currently open in a running process as **In use**.
-- **Verified backup before cleaning unsaved work.** When a worktree or scratch copy still contains uncommitted or unpushed changes, **Rescue before Clean** archives the folder (excluding rebuildable artifacts), extracts and SHA-256 verifies every file against the original, flushes the archive to disk, and only then moves the original to the Trash.
+- **Agent-aware and process-aware.** `modaClean` recognizes workspaces and leftovers under `.claude`, `.codex`, `.cursor`, `.gemini`, `/private/tmp`, and Claude Code / Codex session logs and Orca workspaces—without reading file contents or chat transcripts—and marks directories currently open in a running process as **In use**.
+- **Verified backup before cleaning unsaved work.** When a worktree or scratch copy still contains uncommitted or unpushed changes, **Save the work, then clean** archives the folder (excluding rebuildable artifacts), extracts and SHA-256 verifies every file against the original, flushes the archive to disk, and only then moves the original to the Trash.
 
 ## Key Features
 
@@ -46,13 +46,13 @@ Standard Mac cleaners are built around consumer caches and system logs. When you
 
 - **Four verdicts with explicit reasons**:
   - **Safe to clean**: Rebuildable artifacts and caches, worktrees where all work is pushed or merged, known tool leftovers, eligible app/browser caches, logs, and installers older than 7 days.
-  - **Needs review**: Non-Git folders, loose files outside repositories, recently changed items (< 24 hours), costly-to-redownload caches or AI models, Xcode data, ignored files, and locked worktrees.
+  - **Needs a look**: Non-Git folders, loose files outside repositories, recently changed items (< 24 hours), costly-to-redownload caches or AI models, Xcode data, ignored files, and locked worktrees.
   - **Has unsaved work**: Uncommitted changes, untracked files, unpushed local commits, stashes, hidden changes (`assume-unchanged` / `skip-worktree`), repositories without a remote, repositories with attached worktrees, or repositories lending Git objects via `alternates`.
   - **In use**: Folders with an active process working directory or open file descriptor, or caches/logs tied to a running app or browser.
-- **Rescue before Clean**: Packs unsaved work into a compressed Apple Archive (`.aar`) in `~/Library/Application Support/modaClean/Rescued`, unpacks and verifies every file's path, permissions, symlink target, and SHA-256 digest before moving the original to the Trash.
-- **Worktree-safe detach & reconnect**: Pins dangling commits and locks worktree state when rescuing, detaches branches so they can be checked out elsewhere, and reconnects/unlocks worktrees on restore.
+- **Save the work, then clean**: Packs unsaved work into a compressed Apple Archive (`.aar`) in `~/Library/Application Support/modaClean/Rescued`, unpacks and verifies every file's path, permissions, symlink target, and SHA-256 digest before moving the original to the Trash.
+- **Worktree-safe detach & reconnect**: Pins dangling commits and locks worktree state when saving, detaches branches so they can be checked out elsewhere, and reconnects/unlocks worktrees on restore.
 - **Pre-clean re-verification & APFS-true sizes**: Re-checks every target's inode, symlink ancestors, Git status, and process activity right before acting—skipping anything that changed since the scan. Space shared via APFS clones or hard links is counted only when every copy referencing it is removed together.
-- **Unified History**: Rebuildable outputs are deleted; everything else goes to the Trash. Restore trashed items, rescued archives, or uninstalled app batches directly from **History**.
+- **Unified History**: Same-volume rebuildable outputs are deleted directly, Trash items in System Junk require explicit confirmation and are permanently deleted (not restorable from **History**), and everything else—including cross-volume rebuildable outputs—moves to the Trash. Restore trashed items, saved archives, or uninstalled app batches directly from **History**.
 
 ### Space Insight, Apps & Mac Cleanup
 
@@ -96,7 +96,7 @@ Prefer one place to install and update all Moda apps? Download [Moda Hub](https:
 
 - Detecting unsaved work requires Git; without it, every repository is left alone.
 - Cross-repository Git object borrowing (`alternates`) is detected only when both repositories are within the scanned folders.
-- Rescuing a linked worktree leaves a locked worktree record in its main repository; restoring it from **History** unlocks and reconnects it.
+- Saving a linked worktree leaves a locked worktree record in its main repository; restoring it from **History** unlocks and reconnects it.
 
 ## Build from Source & Contributing
 
@@ -106,8 +106,8 @@ Requires **Xcode 26.3 or later** on macOS 15+ (Apple Silicon).
 # Run the test suite
 bash Tests/run.sh
 
-# Build the macOS app bundle
-./build.sh
+# Build the release binary
+swift build -c release
 ```
 
 ### Headless CLI Scan (Read-Only)
