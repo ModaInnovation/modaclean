@@ -161,7 +161,9 @@ struct OverviewView: View {
                     symbol: "sparkles",
                     verdict: .safe,
                     primary: Wording.size(model.macSafeJunkTotal),
-                    detail: tr("共发现 \(model.macJunkSummary.count) 项 · 总计 \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) items · \(Wording.size(model.macJunkSummary.freed)) total")
+                    detail: model.macTrashIssue != nil
+                        ? tr("废纸篓未读全 · 查看详情", "Trash scan incomplete · Details")
+                        : tr("共发现 \(model.macJunkSummary.count) 项 · 总计 \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) items · \(Wording.size(model.macJunkSummary.freed)) total")
                 ) { model.page = .macJunk }
 
                 summaryCard(
@@ -174,7 +176,15 @@ struct OverviewView: View {
             }
             .padding(.top, 14)
 
-            if model.macOverview.isEmpty {
+            if model.macOverview.isEmpty, model.macTrashIssue != nil {
+                ModaEmptyState(
+                    symbol: "trash",
+                    title: tr("未能完整读取废纸篓", "Trash scan incomplete"),
+                    actionTitle: tr("查看系统垃圾", "View System Junk"),
+                    onAction: { model.page = .macJunk }
+                )
+                .frame(maxHeight: .infinity)
+            } else if model.macOverview.isEmpty {
                 ModaEmptyState(symbol: "checkmark.circle", title: tr("很干净，没有发现垃圾或大文件", "All clean"))
                     .frame(maxHeight: .infinity)
             } else {

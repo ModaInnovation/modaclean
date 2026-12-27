@@ -164,7 +164,36 @@ final class CleanerTests: Fixture {
         try write("support/Removing/pending-2/a", "a")
         cleaner().resume()
         XCTAssertFalse(exists("support/Removing/erase-1"))
+        XCTAssertTrue(exists("bin/erase-1/a"), "旧版暂存可能来自废纸篓，不能直接删")
         XCTAssertTrue(exists("bin/pending-2/a"), "没核对过的交给用户，不直接删")
+    }
+
+    func testResumeSeparatesLegacyTrashFromConfirmedCacheErasure() throws {
+        let cacheID = UUID()
+        let cache = "support/Removing/erase-" + cacheID.uuidString
+        try write(cache + "/data", "cache")
+        try write("support/Removing/erase-old/data", "keep")
+        try write("support/Removing/erase-other/data", "unidentified")
+        try write("home/.Trash/another", "unrelated")
+        let history = History(support)
+        let old = CleanRecord(path: url("home/.Trash/archive").path, kind: .trashItem, label: "archive",
+                              freed: 512, method: .deletedFromTrash, inode: try XCTUnwrap(Identity(url("support/Removing/erase-old").path)?.inode))
+        XCTAssertTrue(history.append(old))
+        for folder in [cache, "support/Removing/erase-other"] {
+            let inode = try XCTUnwrap(Identity(url(folder).path)?.inode)
+            let record = CleanRecord(id: folder == cache ? cacheID : UUID(), path: url("home/app/node_modules").path,
+                                     kind: .artifact, label: "cache", freed: 1, method: .erased, inode: inode)
+            XCTAssertTrue(history.append(record))
+        }
+        XCTAssertTrue(cleaner().resume())
+        XCTAssertFalse(exists(cache))
+        XCTAssertTrue(exists("bin/erase-other/data"))
+        XCTAssertTrue(exists("home/.Trash/archive/data"))
+        XCTAssertTrue(exists("home/.Trash/another"))
+        let recovered = try XCTUnwrap(records.first { $0.id == old.id })
+        XCTAssertEqual(recovered.freed, 0)
+        XCTAssertEqual(recovered.trashProgress, TrashProgress(total: nil, removed: nil))
+        XCTAssertNil(recovered.trashPath)
     }
 
     // MARK: - 工作树

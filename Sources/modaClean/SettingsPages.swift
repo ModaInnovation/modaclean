@@ -100,7 +100,7 @@ struct GeneralPage: View {
                         .disabled(backups.count == 0)
                 }
             }
-            ModaDiagnosticsSection(config: AppController.feedback, center: .shared, extraSectionsProvider: { [] })
+            ModaDiagnosticsSection(config: AppController.feedback)
         }
     }
 }

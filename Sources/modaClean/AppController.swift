@@ -21,9 +21,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var window: ModaSettingsWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard AppLaunch.current().claimInstance(onReopenFailure: {
-            DiagnosticCenter.shared.recordError($0, category: "launch", event: "reopen_failed")
-        }) else { exit(0) }
+        let launch = AppLaunch.current()
+        Task {
+            guard await launch.claimInstanceAsync(onReopenFailure: {
+                DiagnosticCenter.shared.recordError($0, category: "launch", event: "reopen_failed")
+            }) else { exit(0) }
+            finishLaunching()
+        }
+    }
+
+    private func finishLaunching() {
         NSApp.setActivationPolicy(.regular)
         ModaAppearancePreference.shared.applyToApplication()
         NSApp.mainMenu = menu()
@@ -39,7 +46,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        show()
+        // A second open event can arrive while the previous instance is handing off its lock.
+        if window != nil { show() }
         return false
     }
 

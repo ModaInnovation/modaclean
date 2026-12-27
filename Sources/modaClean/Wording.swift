@@ -176,6 +176,9 @@ enum Wording {
         case .oldInstaller:
             return item.reasons.first.map(reason) ?? path(item.path)
         case .trashItem:
+            if item.verdict == .keep {
+                return tr("未能完整读取，已禁止清理", "Incomplete scan. This folder can’t be cleaned.")
+            }
             return tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
         case .largeFile:
             let parent = path((item.path as NSString).deletingLastPathComponent)
@@ -340,13 +343,21 @@ enum Wording {
 
     static func failure(_ message: String) -> String {
         switch message {
+        case "trashBlocked": tr("未能删除，项目已放回废纸篓。", "Couldn’t delete this item. It was returned to Trash.")
+        case "trashHistory": tr("无法保存清理记录，项目已放回废纸篓。", "Couldn’t save the cleanup record. The item was returned to Trash.")
         case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
         case "cancelled": tr("已停止，留在原处", "Stopped, so it was left in place")
-        case "denied": tr("macOS 不允许移动它，没有动。打开「完全磁盘访问权限」后可以再试。", "macOS didn’t allow moving it, so it was left alone. Turn on Full Disk Access and try again.")
+        case "denied": tr("macOS 拒绝了移动操作，请检查文件权限。", "macOS denied the move. Check the file permissions.")
         case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
         case "noTrash": tr("此卷宗不支持废纸篓，未删除任何文件。", "This volume doesn’t have a Trash, so nothing was deleted.")
         default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")
         }
+    }
+
+    static func trashProgress(_ progress: TrashProgress) -> String {
+        guard let removed = progress.removed else { return tr("清理中断，删除数量未知", "Interrupted. Deletion count unknown.") }
+        if removed == 0 { return tr("未删除，原位置不可用", "Nothing deleted. Original location unavailable.") }
+        return tr("已永久删除其中 \(removed) 项", removed == 1 ? "1 entry permanently deleted" : "\(removed) entries permanently deleted")
     }
 
     static func customFolderError(_ error: CustomFolderError) -> String {

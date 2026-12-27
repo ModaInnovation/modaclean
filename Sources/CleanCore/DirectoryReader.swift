@@ -22,14 +22,20 @@ struct Entry {
 final class DirectoryReader {
     private static let capacity = 1 << 17
     private let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
+    /// 仅记录目录本身的系统调用错误，单个条目被跳过时仍用返回值表示读取不完整。
+    private(set) var readError: Int32?
 
     deinit { buffer.deallocate() }
 
     /// 返回 false 表示目录没有读完整。已知条目数时，读满就停，省掉一次确认结尾的系统调用。
     func read(_ path: String, expecting expected: Int? = nil, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
         ScanMetrics.noteDirectoryRead()
+        readError = nil
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else {
+            readError = errno
+            return false
+        }
         defer { close(fd) }
 
         var wanted = attrlist()
@@ -46,6 +52,7 @@ final class DirectoryReader {
             if count == 0 { return complete }
             if count < 0 {
                 if errno == EINTR { continue }
+                readError = errno
                 return false
             }
             var record = buffer

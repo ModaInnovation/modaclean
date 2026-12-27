@@ -59,7 +59,6 @@ public final class MacJunkScanner: @unchecked Sendable {
         var items: [Item] = []
         var skippedFolders: [String] = []
         var seenPaths: Set<String> = []
-        var trashUnreadable = false
 
         // 1 & 2. Browser Caches + App Caches inside ~/Library/Caches
         let cachesPath = home + "/Library/Caches"
@@ -113,25 +112,15 @@ public final class MacJunkScanner: @unchecked Sendable {
         guard !isCancelled else { return nil }
         onEvent(.progress(snapshot()))
 
-        // 5. User Trash inside ~/.Trash (never auto-selected; skip silently if TCC blocks)
-        let trashPath = home + "/.Trash"
-        if !scanTrash(
-            path: trashPath,
-            home: home,
-            activity: activity,
-            reader: reader,
-            into: &items
-        ) {
-            trashUnreadable = true
-        }
+        // 5. Report actual Trash access independently of the app-wide permission probe.
+        let trashIssue = scanTrash(home: home, reader: reader, into: &items)
         guard !isCancelled else { return nil }
 
         let finalStats = snapshot()
         onEvent(.progress(finalStats))
-        return (
-            result: ScanResult(items: items, bundles: [], stats: finalStats, skippedFolders: skippedFolders),
-            trashUnreadable: trashUnreadable
-        )
+        var result = ScanResult(items: items, bundles: [], stats: finalStats, skippedFolders: skippedFolders)
+        result.trashReadIssue = trashIssue
+        return (result: result, trashUnreadable: trashIssue != nil)
     }
 
     /// Builds installer items from names already observed during the shared Home walk.
@@ -597,65 +586,72 @@ public final class MacJunkScanner: @unchecked Sendable {
 
     // MARK: - Trash
 
-    /// Returns false when ~/.Trash exists but cannot be read (e.g. TCC denied).
-    private func scanTrash(
-        path trashPath: String,
-        home: String,
-        activity: Activity,
-        reader: DirectoryReader,
-        into items: inout [Item]
-    ) -> Bool {
+    private func scanTrash(home: String, reader: DirectoryReader, into items: inout [Item]) -> TrashReadIssue? {
+        func issue(for code: Int32?) -> TrashReadIssue {
+            code == EPERM || code == EACCES ? .accessDenied : .incomplete
+        }
+
+        let trashPath = home + "/.Trash"
         let fd = open(trashPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             let code = errno
-            if code == ENOENT { return true }
-            return !(code == EPERM || code == EACCES)
+            return code == ENOENT ? nil : issue(for: code)
         }
         close(fd)
 
         let trashRoot = Scanner.canonical(trashPath)
-        guard SafetyPolicy.isInsideRoot(trashRoot, root: home),
-              let rootDevice = Identity(trashRoot)?.device else { return true }
+        guard SafetyPolicy.isInsideRoot(trashRoot, root: home) else { return .incomplete }
+        guard let rootDevice = Identity(trashRoot)?.device else { return issue(for: errno) }
 
-        var entries: [(name: String, isDir: Bool, allocated: Int64, modified: Int)] = []
-        guard reader.read(trashRoot, { ptr, entry in
+        var entries: [(name: String, allocated: Int64, modified: Int)] = []
+        let complete = reader.read(trashRoot) { ptr, entry in
             guard entry.kind == .file || entry.kind == .directory else { return }
             let name = String(cString: ptr)
             if name == "." || name == ".." || name == ".DS_Store" || name == ".localized" { return }
-            entries.append((name, entry.kind == .directory, entry.allocated, entry.modified))
-        }) || !entries.isEmpty else {
-            return false
+            entries.append((name, entry.allocated, entry.modified))
+        }
+        var readIssue: TrashReadIssue?
+        if !complete {
+            readIssue = entries.isEmpty ? issue(for: reader.readError) : .incomplete
         }
 
         for entry in entries.sorted(by: { $0.name < $1.name }) {
-            if isCancelled { return true }
+            if isCancelled { return nil }
             let childPath = trashRoot + "/" + entry.name
-            guard let id = Identity(childPath), !id.isSymlink, id.device == rootDevice else { continue }
+            guard let id = Identity(childPath) else {
+                if errno != ENOENT { readIssue = .incomplete }
+                continue
+            }
+            guard !id.isSymlink, id.device == rootDevice else { continue }
             let canonical = Scanner.canonical(childPath)
             guard SafetyPolicy.isInsideRoot(canonical, root: trashRoot) else { continue }
 
             let measured: MeasuredTree
-            if entry.isDir {
+            if id.isDirectory {
                 measured = Self.measureTree(canonical, rootDevice: rootDevice, reader: reader) { isCancelled }
                 stats.files += measured.files
                 stats.directories += measured.directories
                 stats.unreadable += measured.unreadable
-            } else {
+            } else if id.isRegularFile {
                 let alloc = DirectoryReader.allocatedSize(canonical) ?? entry.allocated
                 measured = MeasuredTree(size: alloc, freed: alloc, files: 1, directories: 0, newest: max(entry.modified, Int(id.modified.timeIntervalSince1970)))
                 stats.files += 1
+            } else {
+                continue
             }
 
-            guard !isCancelled, measured.size > 0 || measured.files > 0 else { continue }
+            let incomplete = measured.unreadable > 0 || measured.hasSymlinkEscape
+            if incomplete { readIssue = .incomplete }
+            guard !isCancelled, incomplete || measured.size > 0 || measured.files > 0 else { continue }
             let modifiedDate = measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : id.modified
-            let ext = entry.isDir ? nil : (entry.name as NSString).pathExtension.lowercased()
+            let ext = id.isDirectory ? nil : (entry.name as NSString).pathExtension.lowercased()
             // Trash items are NEVER auto-selected and always require explicit confirmation.
             let item = Item(
                 id: allocID(),
                 path: canonical,
                 kind: .trashItem,
                 label: entry.name,
-                freed: measured.freed,
+                freed: incomplete ? 0 : measured.freed,
                 size: measured.size,
                 files: measured.files,
                 inode: id.inode,
@@ -664,13 +660,13 @@ public final class MacJunkScanner: @unchecked Sendable {
                 accessed: id.accessed,
                 mainType: ext,
                 fileKind: ext.map(FileCategory.categorize(extension:)),
-                verdict: .review,
-                reasons: [.inTrash]
+                verdict: incomplete ? .keep : .review,
+                reasons: incomplete ? [.unreadable(max(1, measured.unreadable))] : [.inTrash]
             )
             items.append(item)
             onEvent(.item(item))
         }
-        return true
+        return readIssue
     }
 
     // MARK: - Helpers
@@ -696,6 +692,7 @@ public final class MacJunkScanner: @unchecked Sendable {
         _ root: String,
         rootDevice: dev_t,
         reader: DirectoryReader,
+        trashRemoval: TrashRemoval? = nil,
         isCancelled: () -> Bool = { false }
     ) -> MeasuredTree {
         var result = MeasuredTree()
@@ -712,7 +709,10 @@ public final class MacJunkScanner: @unchecked Sendable {
             result.directories += 1
             var subdirs: [(String, Int?)] = []
 
-            let complete = reader.read(current.path, expecting: current.expected) { ptr, entry in
+            let complete = reader.read(current.path, expecting: trashRemoval == nil ? current.expected : nil) { ptr, entry in
+                if let trashRemoval, !trashRemoval.include(current.path + "/" + String(cString: ptr), inode: entry.fileID) {
+                    result.hasLocked = true
+                }
                 result.newest = max(result.newest, entry.modified)
                 switch entry.kind {
                 case .directory:

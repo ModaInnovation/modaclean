@@ -81,8 +81,9 @@ struct DetailView: View {
 
     private func conclusion(_ item: Item, _ verdict: Verdict) -> some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        let title = item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title
         return VStack(alignment: .leading, spacing: 9) {
-            Label(verdict.title, systemImage: verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
+            Label(title, systemImage: verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
             unsaved(item)
             ForEach(item.reasons.filter { !Self.counted($0) }, id: \.self) { reason in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {

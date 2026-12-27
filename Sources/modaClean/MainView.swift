@@ -104,6 +104,12 @@ struct MainView: View {
         .ignoresSafeArea()
         .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: model.page)
         .sheet(item: $sheet) { PlanSheet(plan: $0, model: model) }
+        .alert(tr("上次废纸篓清理中断", "Trash cleanup was interrupted"), isPresented: $model.recoveredTrash) {
+            Button(tr("查看清理记录", "View History")) { model.page = .history }
+            Button(tr("好", "OK"), role: .cancel) {}
+        } message: {
+            Text(tr("部分内容可能已永久删除。请检查废纸篓和清理记录，重新扫描后再选择。", "Some contents may have been permanently deleted. Check Trash and History, then rescan before selecting items again."))
+        }
         .onAppear { focus = .list }
         .onChange(of: model.page) { focus = .list; hovered = nil }
         .background {
@@ -312,7 +318,7 @@ struct MainView: View {
             Spacer()
             Button(tr("清理…", "Clean…")) { sheet = .clean }
                 .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.selected.count == 0)
+                .disabled(model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
                 .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal, model.page == .overview || model.page == .history ? ModaSettingsLayout.contentInset : 18)
@@ -495,7 +501,9 @@ private struct Sidebar: View {
             title: tr("系统垃圾", "System Junk"),
             symbol: "sparkles",
             verdict: .safe,
-            note: model.macJunkSummary.count == 0 ? tr("没有", "None") : tr("\(model.macJunkSummary.count) 项 · \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) · \(Wording.size(model.macJunkSummary.freed))"),
+            note: model.macJunkSummary.count == 0
+                ? (model.macTrashIssue == nil ? tr("没有", "None") : tr("废纸篓未读全", "Trash scan incomplete"))
+                : tr("\(model.macJunkSummary.count) 项 · \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) · \(Wording.size(model.macJunkSummary.freed))"),
             selected: model.page == .macJunk
         ) { model.page = .macJunk }
 
@@ -802,8 +810,7 @@ struct ItemRow: View, Equatable {
     @State private var hovered = false
 
     static func == (a: ItemRow, b: ItemRow) -> Bool {
-        a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.size == b.item.size
-            && a.item.reasons == b.item.reasons && a.selected == b.selected && a.selectable == b.selectable
+        a.item == b.item && a.share == b.share && a.selected == b.selected && a.selectable == b.selectable
             && a.focused == b.focused && a.useTotalSize == b.useTotalSize && a.showQuickLook == b.showQuickLook
             && a.titleOverride == b.titleOverride
     }
