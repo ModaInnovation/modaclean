@@ -147,15 +147,18 @@ final class CleanupProgress {
     }
 
     func sample(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        elapsed = Int(now - start)
+        let interval = now - start
+        guard interval.isFinite, interval >= 0, interval * 1000 < Double(Int.max) else { return }
+        elapsed = Int(interval)
         removed = closedFiles + active.values.reduce(0) { $0 + $1.removed }
         let activity = checked + finished + pending + closedEntries + active.values.reduce(0) { $0 + $1.processed }
         if activity != lastActivity { lastActivity = activity; lastChange = now }
         if let time = sampleTime, now - time >= 1 {
             let rate = Double(removed - sampleFiles) / (now - time)
             let stable = speed > 0 && (0.6...1.6).contains(rate / Double(speed))
-            speed = Int(stable ? Double(speed) * 0.65 + rate * 0.35 : rate)
-            samples = stable ? samples + 1 : (speed > 0 ? 1 : 0)
+            let smoothed = stable ? Double(speed) * 0.65 + rate * 0.35 : rate
+            speed = rate >= 1 && smoothed.isFinite ? Int(exactly: smoothed.rounded(.down)) ?? 0 : 0
+            samples = speed == 0 ? 0 : (stable ? min(3, samples + 1) : 1)
             sampleFiles = removed
             sampleTime = now
         }
@@ -169,7 +172,11 @@ final class CleanupProgress {
         let known = settled && !drifted && left > 0 && queued.values.allSatisfy { $0.files > 0 }
             && active.allSatisfy { $0.value.removed <= (queued[$0.key]?.files ?? 0) }
         remaining = known ? left : nil
-        eta = known && samples >= 3 && !stopping && left > speed ? Int(ceil(Double(left) / Double(speed))) : nil
+        eta = nil
+        if known, samples >= 3, !stopping, speed > 0, left > speed {
+            let seconds = ceil(Double(left) / Double(speed))
+            if seconds.isFinite && seconds > 0 { eta = Int(exactly: seconds) }
+        }
         let stalled = now - lastChange >= 30
         if now - lastLog >= (stalled ? 30 : 10) { record(stalled ? "stalled" : "progress", now) }
     }

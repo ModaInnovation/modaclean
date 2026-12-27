@@ -244,6 +244,10 @@ struct Activity {
 
     private static let cache = OSAllocatedUnfairLock<(Date, Activity)?>(initialState: nil)
 
+    static func invalidateRecent() {
+        cache.withLock { $0 = nil }
+    }
+
     private static func find(_ path: String, in paths: [String: String]) -> String? {
         paths[path]
     }

@@ -147,6 +147,7 @@ public final class Cleaner: @unchecked Sendable {
     /// How many `Scanner` passes `clean` ran for Dev re-verification. Tests assert this stays 1 for a multi-item batch.
     var devRescanPasses = 0
     private var batchedFresh: [String: Item]?
+    private var eraseChecks: EraseChecks?
     private let leftovers: [(URL, Identity)]
     public var needsRecovery: Bool { !leftovers.isEmpty || !interruptedTrash.isEmpty }
     private let interruptedTrash: [CleanRecord]
@@ -235,23 +236,31 @@ public final class Cleaner: @unchecked Sendable {
         if !Task.isCancelled && !isStopped {
             prepareDevRescan(selected) { files in emit(.preflight(items: selected.count, files: files)) }
         }
-        defer { batchedFresh = nil }
+        defer {
+            batchedFresh = nil
+            eraseChecks = nil
+        }
         var interrupted = false
         for (index, item) in selected.enumerated() {
             if interrupted || isStopped || Task.isCancelled {
                 finish(index, .failed("cancelled"))
                 continue
             }
-            slots.wait()
+            if slots.wait(timeout: .now()) == .timedOut {
+                slots.wait()
+                // Invalidate even if this item is skipped before its occupancy
+                // check. The next item may take a free slot immediately.
+                Activity.invalidateRecent()
+            }
             emit(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
-            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots, emit: emit) { staged in
+            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots, emit: emit) { staged, plan in
                 var target = item
                 target.files = staged.eraseProgress?.total ?? 0
                 emit(.staged(target))
                 self.eraser.addOperation {
                     defer { slots.signal() }
-                    finish(index, self.erase(staged, item: item, emit: emit))
+                    finish(index, self.erase(staged, item: item, plan: plan, emit: emit))
                 }
             }
             guard let outcome else { continue }
@@ -292,7 +301,7 @@ public final class Cleaner: @unchecked Sendable {
 
     /// Staged items finish on the eraser queue, all other outcomes are synchronous.
     private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String],
-                          emit: @escaping @Sendable (CleanEvent) -> Void, enqueue: (CleanRecord) -> Void) -> CleanOutcome? {
+                          emit: @escaping @Sendable (CleanEvent) -> Void, enqueue: (CleanRecord, EraseTarget) -> Void) -> CleanOutcome? {
         if isStopped { return .failed("cancelled") }
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
         let removal = item.isPermanentTrashDelete ? TrashRemoval(item) : nil
@@ -305,9 +314,16 @@ public final class Cleaner: @unchecked Sendable {
             let supportDevice = Identity(support.deletingLastPathComponent().path)?.device
             let itemDevice = Identity(item.path)?.device
             if item.isDisposable, let supportDevice, itemDevice == supportDevice {
+                let checks = needsDevRescan(item) ? eraseChecks : nil
+                guard let plan = EraseTarget.read(item.path, inode: item.inode, device: supportDevice, checks: checks,
+                                                  isStopped: { self.isStopped || Task.isCancelled }) else {
+                    return isStopped || Task.isCancelled ? .failed("cancelled") : .skipped(.changed)
+                }
+                if let reason = recheckDisposable(item) { return .skipped(reason) }
+                if isStopped || Task.isCancelled { return .failed("cancelled") }
                 let record = try stage(item, source: source, device: supportDevice)
                 if record.eraseProgress?.issue != nil { return .partial(record) }
-                enqueue(record)
+                enqueue(record, plan)
                 return nil
             }
             return .done(try discard(item, source: source))
@@ -488,7 +504,8 @@ public final class Cleaner: @unchecked Sendable {
             return
         }
         devRescanPasses += 1
-        guard let result = rescan(targets, cancellable: true, progress: progress) else {
+        if targets.contains(where: \.isDisposable) { eraseChecks = EraseChecks() }
+        guard let result = rescan(targets, cancellable: true, eraseChecks: eraseChecks, progress: progress) else {
             batchedFresh = [:]
             return
         }
@@ -506,7 +523,24 @@ public final class Cleaner: @unchecked Sendable {
         guard let fresh else { return .changed }
         if case .usedBy(let name)? = fresh.reasons.first { return .usedBy(name) }
         guard fresh.verdict == item.verdict else { return .changed }
-        if fresh.verdict == .review, fresh.reasons != item.reasons || fresh.files != item.files || fresh.size != item.size || fresh.modified != item.modified { return .changed }
+        if fresh.verdict == .review || item.isDisposable {
+            guard fresh.reasons == item.reasons, fresh.files == item.files, fresh.size == item.size, fresh.modified == item.modified else { return .changed }
+        }
+        return nil
+    }
+
+    private func recheckDisposable(_ item: Item) -> SkipReason? {
+        let activity = Activity.recent(runningAppsOverride: options.runningAppsOverride)
+        if let user = activity.user(of: item.path) { return .usedBy(user) }
+        if item.kind == .browserClone, let user = activity.runningBrowser(item.path) { return .usedBy(user) }
+        if item.kind == .artifact, let repo = Scanner.enclosingRepository(item.path) {
+            if let user = activity.worker(in: repo) { return .usedBy(user) }
+            guard GitInspector.shared?.hasTrackedFiles(item.path, in: repo) == false else { return .changed }
+        }
+        for repo in batchedFresh?[item.path]?.repositories ?? [] {
+            let style: Repository.Style = repo.linked ? .linked : (Identity(repo.path + "/.git") == nil ? .bare : .standalone)
+            guard GitInspector.shared?.inspect(repo.path, style) == repo else { return .changed }
+        }
         return nil
     }
 
@@ -532,7 +566,8 @@ public final class Cleaner: @unchecked Sendable {
         rescan([item], cancellable: cancellable)
     }
 
-    func rescan(_ items: [Item], cancellable: Bool = false, progress: @escaping @Sendable (Int) -> Void = { _ in }) -> ScanResult? {
+    func rescan(_ items: [Item], cancellable: Bool = false, eraseChecks: EraseChecks? = nil,
+                progress: @escaping @Sendable (Int) -> Void = { _ in }) -> ScanResult? {
         var options = options
         options.targets = items.map { item in
             guard item.kind == .folderItem else { return item }
@@ -542,6 +577,7 @@ public final class Cleaner: @unchecked Sendable {
         }
         guard cancellable else { return Scanner(options: options).run() }
         let scanner = Scanner(options: options) { if case .progress(let stats) = $0 { progress(stats.files) } }
+        scanner.eraseChecks = eraseChecks
         let registered = activeLock.withLock { () -> Bool in
             if isStopped { return false }
             activeScanner = scanner
@@ -695,18 +731,21 @@ public final class Cleaner: @unchecked Sendable {
         return record
     }
 
-    private func erase(_ staged: CleanRecord, item: Item, emit: @Sendable (CleanEvent) -> Void) -> CleanOutcome {
+    private func erase(_ staged: CleanRecord, item: Item, plan: EraseTarget, emit: @Sendable (CleanEvent) -> Void) -> CleanOutcome {
         let path = staging.appendingPathComponent("erase-" + staged.id.uuidString).path
         let counter = RemovalCounter()
         emit(.deleting(item, counter))
         var record = staged
         guard var progress = staged.eraseProgress else { return .failed("history") }
-        progress.issue = Self.eraseTree(path, inode: staged.inode, device: progress.device, counter: counter, isStopped: { self.isStopped })
+        progress.issue = Self.eraseTree(path, inode: staged.inode, device: progress.device, plan: plan, counter: counter,
+                                        isStopped: { self.isStopped || Task.isCancelled })
         progress.removed += counter.removed
+        progress.remainingDigest = nil
         if progress.issue == nil {
             record.eraseProgress = nil
             record.freed = progress.estimate
         } else {
+            if progress.issue != .changed { progress.remainingDigest = plan.remainingDigest() }
             record.eraseProgress = progress
         }
         guard History(support).append(record) else {
@@ -723,38 +762,27 @@ public final class Cleaner: @unchecked Sendable {
     public func resume(onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }) -> Bool {
         guard operationLock.try() else { return false }
         defer { operationLock.unlock() }
+        guard !isStopped, !Task.isCancelled else { return false }
         let recovered = recoverTrash(interruptedTrash)
         var recoveredTrash = !recovered.isEmpty
-        let history = History(support).load()
+        let history = isStopped || Task.isCancelled ? [] : History(support).load()
         for (folder, snapshot) in leftovers {
+            if isStopped || Task.isCancelled { break }
             if recovered.contains(folder.path) || Self.verifyNoSymlinkAncestors(of: folder.path) != 0 { continue }
             if folder.deletingLastPathComponent().path != staging.path {
                 Self.eraseTree(folder.path, inode: snapshot.inode, device: snapshot.device, isStopped: { self.isStopped })
                 continue
             }
-            guard let id = Identity(folder.path), !id.isSymlink, id.inode == snapshot.inode, id.device == snapshot.device else { continue }
-            if var record = history.last(where: { folder.lastPathComponent == "erase-" + $0.id.uuidString }),
+            let id = Identity(folder.path)
+            let same = id?.inode == snapshot.inode && id?.device == snapshot.device && id?.isSymlink == false
+            if let record = history.last(where: { folder.lastPathComponent == "erase-" + $0.id.uuidString }),
                record.method == .erased, record.archive == nil, record.trashPath == nil, record.trashProgress == nil,
                [.artifact, .cache, .browserClone, .browserCache, .temporary].contains(record.kind) {
-                // A crash can leave the on-disk counter behind the actual unlinks.
-                if record.eraseProgress?.issue == nil { record.eraseProgress?.total = nil }
-                let item = Item(id: 0, path: record.path, kind: record.kind, label: record.label, files: record.eraseProgress?.remaining ?? 0)
-                guard record.eraseProgress != nil, id.inode == record.inode, id.device == record.eraseProgress?.device, id.owner == getuid(),
-                      record.eraseProgress?.issue != .changed, record.eraseProgress?.issue != .unknown else {
-                    record.eraseProgress?.issue = .changed
-                    if !History(support).append(record) { onEvent(.historyFailed) }
-                    onEvent(.finished(item, .partial(record)))
-                    continue
-                }
-                guard History(support).append(record) else {
-                    record.eraseProgress?.issue = .history
-                    onEvent(.historyFailed)
-                    onEvent(.finished(item, .partial(record)))
-                    continue
-                }
-                onEvent(.staged(item))
-                onEvent(.finished(item, erase(record, item: item, emit: onEvent)))
-            } else if var record = history.last(where: { $0.inode == id.inode }),
+                resumeErasure(record, folder: folder, identity: same ? id : nil, emit: onEvent)
+                continue
+            }
+            guard same, let id else { continue }
+            if var record = history.last(where: { $0.inode == id.inode }),
                       record.kind == .trashItem, record.method == .deletedFromTrash,
                       folder.lastPathComponent.hasPrefix("erase-") {
                 record.freed = 0
@@ -768,6 +796,35 @@ public final class Cleaner: @unchecked Sendable {
         }
         if recoveredTrash { onEvent(.recoveredTrash) }
         return recoveredTrash
+    }
+
+    private func resumeErasure(_ original: CleanRecord, folder: URL, identity: Identity?, emit: @Sendable (CleanEvent) -> Void) {
+        let item = Item(id: 0, path: original.path, kind: original.kind, label: original.label,
+                        files: original.eraseProgress?.remaining ?? 0)
+        guard let progress = original.eraseProgress, let digest = progress.remainingDigest,
+              [.stopped, .denied, .io].contains(progress.issue) else {
+            emit(.finished(item, .partial(original)))
+            return
+        }
+        // A crash may leave a stale digest. Verify the entire remaining set
+        // before authorizing even the first unlink. Only persist the outcome.
+        guard let identity, identity.isDirectory, identity.inode == original.inode,
+              identity.device == progress.device, identity.owner == getuid(),
+              let plan = EraseTarget.read(folder.path, inode: original.inode, device: progress.device,
+                                          isStopped: { self.isStopped || Task.isCancelled }),
+              plan.remainingDigest() == digest else {
+            if isStopped || Task.isCancelled { return }
+            var record = original
+            record.eraseProgress?.issue = .changed
+            record.eraseProgress?.remainingDigest = nil
+            record.eraseProgress?.total = nil
+            if !History(support).append(record) { emit(.historyFailed) }
+            emit(.finished(item, .partial(record)))
+            return
+        }
+        if isStopped || Task.isCancelled { return }
+        emit(.staged(item))
+        emit(.finished(item, erase(original, item: item, plan: plan, emit: emit)))
     }
 
     /// Returns true when `item` will be erased directly rather than moved to Trash.
@@ -1084,6 +1141,9 @@ public struct History: Sendable {
                 if records[index].eraseProgress == nil {
                     let device = Identity(staging.path)?.device ?? -1
                     records[index].eraseProgress = EraseProgress(device: device, estimate: records[index].freed)
+                }
+                if records[index].eraseProgress?.remainingDigest == nil, records[index].eraseProgress?.issue != .changed {
+                    records[index].eraseProgress?.issue = .unknown
                 }
                 records[index].freed = 0
             } else if records[index].eraseProgress != nil {

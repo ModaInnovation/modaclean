@@ -10,6 +10,7 @@ public struct EraseProgress: Codable, Equatable, Sendable {
     public var total: Int?
     public var removed = 0
     public var issue: Issue?
+    var remainingDigest: Data?
 
     public var remaining: Int? {
         guard let total, total > removed else { return nil }
@@ -30,16 +31,29 @@ public final class RemovalCounter: Sendable {
     }
 }
 
-/// Pin each parent while walking it. Never reopen a descendant through a path that
-/// might have acquired a symlink, and never retry a failed subtree by walking it again.
+/// A directory descriptor stays valid after a rename. Recheck its entire chain
+/// from the staging location before entering a directory or mutating an entry.
 private final class Erasure: @unchecked Sendable {
+    private struct Frame {
+        let target: EraseTarget
+        let name: String
+        let fd: Int32
+        var next = 0
+    }
+
     let device: dev_t
     let counter: RemovalCounter
     let stopped: () -> Bool
     let error = Atomic<Int32>(0)
+    let basePath: String
+    let base: Int32
+    let baseInode: UInt64
 
-    init(device: dev_t, counter: RemovalCounter, stopped: @escaping () -> Bool) {
-        self.device = device
+    init(basePath: String, base: Int32, info: stat, counter: RemovalCounter, stopped: @escaping () -> Bool) {
+        self.basePath = basePath
+        self.base = base
+        self.baseInode = info.st_ino
+        self.device = info.st_dev
         self.counter = counter
         self.stopped = stopped
     }
@@ -50,105 +64,143 @@ private final class Erasure: @unchecked Sendable {
         _ = error.compareExchange(expected: 0, desired: code == 0 ? EIO : code, ordering: .relaxed)
     }
 
-    func remove(_ parent: Int32, _ name: UnsafePointer<CChar>, inode: UInt64, depth: Int) {
-        guard !interrupted else { return }
+    private func attached(_ stack: [Frame]) -> Bool {
         var info = stat()
-        guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return fail() }
-        guard info.st_dev == device, info.st_ino == inode else { return fail(ESTALE) }
-        let type = info.st_mode & S_IFMT
-        let directory = type == S_IFDIR
-        if directory {
-            guard depth < 256 else { return fail(ELOOP) }
-            let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { return fail() }
-            defer { close(fd) }
-            var opened = stat()
-            guard fstat(fd, &opened) == 0, opened.st_ino == inode, opened.st_dev == device else { return fail(ESTALE) }
-            if info.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { fchflags(fd, 0) }
-            if info.st_mode & S_IRWXU != S_IRWXU { fchmod(fd, info.st_mode | S_IRWXU) }
-            children(fd, depth: depth)
-            guard !interrupted else { return }
-        } else if depth == 0 && type != S_IFREG {
-            return fail(ESTALE)
+        guard fstatat(AT_FDCWD, basePath, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+              info.st_dev == device, info.st_ino == baseInode else { return false }
+        var parent = base
+        for frame in stack {
+            guard fstatat(parent, frame.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  frame.target.matches(info, device: device) else { return false }
+            parent = frame.fd
         }
+        return true
+    }
 
+    private func enter(_ target: EraseTarget, name: String, stack: [Frame]) -> Frame? {
+        guard stack.count < 256, attached(stack) else { fail(ESTALE); return nil }
+        let fd = openat(stack.last?.fd ?? base, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { fail(); return nil }
+        var info = stat()
+        let frame = Frame(target: target, name: name, fd: fd)
+        guard fstat(fd, &info) == 0, target.matches(info, device: device) else {
+            close(fd)
+            fail(ESTALE)
+            return nil
+        }
+        if info.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 {
+            guard attached(stack + [frame]) else { close(fd); fail(ESTALE); return nil }
+            if fchflags(fd, 0) != 0 { fail(); close(fd); return nil }
+        }
+        if info.st_mode & S_IRWXU != S_IRWXU {
+            guard attached(stack + [frame]) else { close(fd); fail(ESTALE); return nil }
+            if fchmod(fd, info.st_mode | S_IRWXU) != 0 { fail(); close(fd); return nil }
+        }
+        return frame
+    }
+
+    private func unlink(_ target: EraseTarget, name: String, stack: [Frame]) {
+        let parent = stack.last?.fd ?? base
+        var flagsChanged = false
         func unlinkChecked() -> Int32 {
             var current = stat()
-            guard fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
-                  current.st_dev == device, current.st_ino == inode else {
+            guard attached(stack), fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  target.matches(current, device: device, checkChange: !flagsChanged) else {
                 errno = ESTALE
                 return -1
             }
-            return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0)
+            return unlinkat(parent, name, target.kind == .directory ? AT_REMOVEDIR : 0)
         }
         if Cleaner.retryTransient(isStopped: { self.interrupted }, unlinkChecked) != 0 {
-            guard errno == EPERM, type == S_IFREG, info.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 else { return fail() }
+            guard errno == EPERM, target.kind == .file else { return fail() }
             let fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { return fail() }
             defer { close(fd) }
             var opened = stat()
-            guard fstat(fd, &opened) == 0, opened.st_ino == inode, opened.st_dev == device else { return fail(ESTALE) }
+            guard fstat(fd, &opened) == 0, target.matches(opened, device: device), attached(stack) else { return fail(ESTALE) }
+            guard opened.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 else { return fail(EPERM) }
             guard fchflags(fd, 0) == 0 else { return fail() }
+            flagsChanged = true
             let result = Cleaner.retryTransient(isStopped: { self.interrupted }, unlinkChecked)
             let code = errno
             if opened.st_nlink > 1 || result != 0 { fchflags(fd, opened.st_flags) }
             if result != 0 { return fail(code) }
         }
-        counter.count(file: type == S_IFREG)
+        target.erased = true
+        counter.count(file: target.kind == .file)
     }
 
-    private func children(_ fd: Int32, depth: Int) {
-        let copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)
-        guard copy >= 0 else { return fail() }
-        guard let stream = fdopendir(copy) else { close(copy); return fail() }
-        defer { closedir(stream) }
-        let lock = NSLock()
-        func next() -> dirent? {
-            lock.withLock {
-                errno = 0
-                let entry = readdir(stream)?.pointee
-                if entry == nil && errno != 0 { fail() }
-                return entry
-            }
-        }
-        func walk() {
-            while !interrupted, var entry = next() {
-                withUnsafeBytes(of: &entry.d_name) { bytes in
-                    let name = bytes.bindMemory(to: CChar.self).baseAddress!
-                    guard strcmp(name, ".") != 0, strcmp(name, "..") != 0 else { return }
-                    remove(fd, name, inode: entry.d_ino, depth: depth + 1)
+    func remove(_ target: EraseTarget, name: String) {
+        if target.kind == .directory {
+            guard !interrupted, let root = enter(target, name: name, stack: []) else { return }
+            defer { close(root.fd) }
+            let next = Atomic(0)
+            DispatchQueue.concurrentPerform(iterations: min(Cleaner.eraseWorkerLimit, target.children.count)) { _ in
+                while !self.interrupted {
+                    let index = next.wrappingAdd(1, ordering: .relaxed).oldValue
+                    guard index < target.children.count else { break }
+                    self.walk(target.children[index], root: root)
                 }
             }
         }
-        if depth == 0 {
-            DispatchQueue.concurrentPerform(iterations: Cleaner.eraseWorkerLimit) { _ in walk() }
-        } else {
-            walk()
+        guard !interrupted else { return }
+        unlink(target, name: name, stack: [])
+    }
+
+    /// Iterative postorder. Each worker owns a disjoint subtree and only the
+    /// root descriptor is shared. Depth consumes descriptors, not thread stack.
+    private func walk(_ first: EraseTarget, root: Frame) {
+        var stack = [root]
+        defer { for frame in stack.dropFirst() { close(frame.fd) } }
+        var next: EraseTarget? = first
+        while !interrupted {
+            if let target = next {
+                if target.kind == .directory {
+                    guard let frame = enter(target, name: target.name, stack: stack) else { return }
+                    stack.append(frame)
+                } else {
+                    unlink(target, name: target.name, stack: stack)
+                }
+            } else {
+                guard stack.count > 1 else { return }
+                let frame = stack.removeLast()
+                close(frame.fd)
+                unlink(frame.target, name: frame.name, stack: stack)
+            }
+            guard stack.count > 1 else { return }
+            let i = stack.count - 1
+            let index = stack[i].next
+            let children = stack[i].target.children
+            next = index < children.count ? children[index] : nil
+            stack[i].next += 1
         }
     }
 }
 
 extension Cleaner {
     @discardableResult
-    static func eraseTree(_ path: String, inode: UInt64? = nil, device: dev_t? = nil,
+    static func eraseTree(_ path: String, inode: UInt64? = nil, device: dev_t? = nil, plan: EraseTarget? = nil,
                           counter: RemovalCounter = RemovalCounter(), isStopped: @escaping () -> Bool = { false }) -> EraseProgress.Issue? {
-        guard !isStopped() else { return .stopped }
         guard let root = Identity(path), !root.isSymlink, root.inode == (inode ?? root.inode),
               root.device == (device ?? root.device), !hasMount(inside: path) else { return .changed }
-        let parent = open((path as NSString).deletingLastPathComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard !isStopped() else { return .stopped }
+        let basePath = (path as NSString).deletingLastPathComponent
+        let parent = open(basePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard parent >= 0 else { return .denied }
         defer { close(parent) }
         var info = stat()
         guard fstat(parent, &info) == 0, info.st_dev == root.device else { return .changed }
-        let task = Erasure(device: root.device, counter: counter, stopped: isStopped)
-        task.remove(parent, (path as NSString).lastPathComponent, inode: root.inode, depth: 0)
+        guard let plan = plan ?? EraseTarget.read(path, inode: root.inode, device: root.device, isStopped: isStopped),
+              plan.inode == root.inode else { return isStopped() ? .stopped : .changed }
+        let task = Erasure(basePath: basePath, base: parent, info: info, counter: counter, stopped: isStopped)
+        task.remove(plan, name: (path as NSString).lastPathComponent)
         let code = task.error.load(ordering: .relaxed)
-        if code == 0, counter.processed > 0, Identity(path) == nil, errno == ENOENT { return nil }
-        if isStopped() { return .stopped }
+        if plan.erased, code == 0, Identity(path) == nil, errno == ENOENT { return nil }
+        guard let remaining = Identity(path), remaining.inode == root.inode, remaining.device == root.device else { return .changed }
         switch code {
-        case EACCES, EPERM, EROFS: return .denied
         case ELOOP, ESTALE, ENOENT, ENOTEMPTY: return .changed
-        default: return .io
+        case EACCES, EPERM, EROFS: return .denied
+        default: return isStopped() ? .stopped : .io
         }
     }
 }

@@ -697,7 +697,7 @@ final class CleanModel {
         let partialTrash = task.report.partial.contains { $0.trashProgress != nil }
         let moved = task.report.done + task.report.partial.filter { $0.eraseProgress != nil }
         if recovering {
-            let paths = Set(moved.filter { $0.eraseProgress?.issue != .changed }.map(\.path))
+            let paths = Set(moved.filter { $0.eraseProgress?.issue != .changed && $0.eraseProgress?.issue != .unknown }.map(\.path))
             if !paths.isEmpty {
                 forget(paths, in: .devAI, saveMac: false)
                 forget(paths, in: .mac, saveMac: false)

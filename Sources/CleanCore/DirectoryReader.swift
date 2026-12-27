@@ -6,6 +6,8 @@ struct Entry {
     var kind: Kind
     var allocated: Int64 = 0
     var modified: Int = 0
+    var modifiedNS: Int = 0
+    var changed: timespec?
     var links: UInt32 = 1
     var fileID: UInt64 = 0
     var cloneID: UInt64 = 0
@@ -28,10 +30,11 @@ final class DirectoryReader {
     deinit { buffer.deallocate() }
 
     /// 返回 false 表示目录没有读完整。已知条目数时，读满就停，省掉一次确认结尾的系统调用。
-    func read(_ path: String, expecting expected: Int? = nil, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
+    func read(_ path: String, expecting expected: Int? = nil, verifying: Bool = false,
+              isStopped: () -> Bool = { false }, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
         ScanMetrics.noteDirectoryRead()
         readError = nil
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_DIRECTORY | (verifying ? O_NOFOLLOW_ANY : O_NOFOLLOW) | O_CLOEXEC)
         guard fd >= 0 else {
             readError = errno
             return false
@@ -42,12 +45,14 @@ final class DirectoryReader {
         wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         wanted.commonattr = attrgroup_t(bitPattern: ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID | ATTR_CMN_ERROR)
             | attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        if verifying { wanted.commonattr |= attrgroup_t(ATTR_CMN_CHGTIME) }
         wanted.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS | ATTR_DIR_ENTRYCOUNT)
         wanted.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
         wanted.forkattr = attrgroup_t(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT)
 
         var complete = true, seen = 0
         while true {
+            if isStopped() { return false }
             let count = getattrlistbulk(fd, &wanted, buffer, Self.capacity, UInt64(FSOPT_ATTR_CMN_EXTENDED))
             if count == 0 { return complete }
             if count < 0 {
@@ -89,7 +94,12 @@ final class DirectoryReader {
             default: break
             }
         }
-        if has(returned.commonattr, ATTR_CMN_MODTIME) { entry.modified = take(timespec.self).tv_sec }
+        if has(returned.commonattr, ATTR_CMN_MODTIME) {
+            let modified = take(timespec.self)
+            entry.modified = modified.tv_sec
+            entry.modifiedNS = modified.tv_nsec
+        }
+        if has(returned.commonattr, ATTR_CMN_CHGTIME) { entry.changed = take(timespec.self) }
         if has(returned.commonattr, ATTR_CMN_FLAGS), take(UInt32.self) & UInt32(SF_DATALESS) != 0 {
             // 只在云端的内容不占本机空间，进入目录还会触发下载。但删掉它云端也会没，所以算作没读完整。
             return false

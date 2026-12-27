@@ -1110,6 +1110,26 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(model.history.isEmpty)
     }
 
+    func testCleanupProgressResetsEstimatesBelowOneFilePerSecond() throws {
+        let (_, support, _) = try emptySandbox()
+        let progress = CleanupProgress(total: 1, log: DiagnosticCenter(directoryURL: support))
+        var target = item(1, "/example/cache")
+        target.files = 100
+        let counter = RemovalCounter()
+        progress.handle(.staged(target))
+        progress.handle(.deleting(target, counter))
+        progress.handle(.erasing)
+        var now = ProcessInfo.processInfo.systemUptime
+        for (index, count) in [3, 2, 1, 3, 3, 3, 0].enumerated() {
+            for _ in 0..<count { counter.count(file: true) }
+            now += 1.02
+            progress.sample(now: now)
+            XCTAssertNotNil(progress.remaining)
+            if index == 2 || index == 6 { XCTAssertEqual(progress.speed, 0) }
+            if index == 5 { XCTAssertNotNil(progress.eta) } else { XCTAssertNil(progress.eta) }
+        }
+    }
+
     func testCleanupProgressDropsUnreliableEstimatesAndExportsOnlyAggregates() async throws {
         let (_, support, _) = try emptySandbox()
         let center = DiagnosticCenter(directoryURL: support)

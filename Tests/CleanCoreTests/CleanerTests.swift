@@ -75,6 +75,174 @@ final class CleanerTests: Fixture {
         XCTAssertNil(records.first?.eraseProgress)
     }
 
+    func testQueuedDeletionRechecksDeepChangesAndGitAfterPreflight() throws {
+        let first = try project("home/first")
+        let dirty = try project("home/dirty")
+        let swapped = try project("home/swapped")
+        try clone("home/tracked")
+        let tracked = try project("home/tracked")
+        try clone("prepared")
+        try write("prepared/new.txt", "unsaved")
+        let worker = cleaner()
+        let outcomes = worker.clean([first, dirty, swapped, tracked]) { event in
+            guard case .started(let current) = event, current.path == first.path else { return }
+            do {
+                try FileManager.default.moveItem(at: self.url("prepared"), to: self.url("home/dirty/node_modules/a/b/repo"))
+                let file = self.url("home/swapped/node_modules/a/b/c.js")
+                let old = try file.resourceValues(forKeys: [.contentModificationDateKey])
+                try Data("y".utf8).write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.modificationDate: try XCTUnwrap(old.contentModificationDate)], ofItemAtPath: file.path)
+                try self.git(self.url("home/tracked"), "add", "-f", "node_modules")
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        XCTAssertEqual(worker.devRescanPasses, 1)
+        XCTAssertEqual(Array(outcomes.dropFirst()), Array(repeating: .skipped(.changed), count: 3))
+        XCTAssertTrue(exists("home/dirty/node_modules/a/b/repo/new.txt"))
+        XCTAssertTrue(exists("home/swapped/node_modules/a/b/c.js"))
+        XCTAssertTrue(exists("home/tracked/node_modules/a/b/c.js"))
+    }
+
+    func testErasureStopsAtDetachedRootOrChildEvenWhenCancelled() throws {
+        for (index, subpath) in ["", "/a", ""].enumerated() {
+            let base = "support/Removing/tree-\(index)"
+            let moved = "home/moved-\(index)"
+            for n in 0..<100 { try write(base + "/a/b/\(n)", "old") }
+            let counter = RemovalCounter()
+            let issue = Cleaner.eraseTree(url(base).path, counter: counter) {
+                guard counter.removed >= 6 else { return false }
+                if !self.exists(moved) {
+                    do {
+                        try FileManager.default.moveItem(at: self.url(base + subpath), to: self.url(moved))
+                        for n in 0..<20 { try self.write(moved + "/new-\(n)", "keep") }
+                    } catch { XCTFail(error.localizedDescription) }
+                }
+                return index == 2
+            }
+            XCTAssertEqual(issue, .changed)
+            XCTAssertEqual(counter.removed, 6)
+            let folder = url(moved + (subpath.isEmpty ? "/a/b" : "/b"))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 94)
+            for n in 0..<20 { XCTAssertTrue(exists(moved + "/new-\(n)")) }
+        }
+    }
+
+    func testDeepErasureAndRecoveryOnSmallWorkerStack() throws {
+        let deep = String(repeating: "/d", count: 180)
+        for name in ["first", "second"] {
+            try write("home/\(name)/package.json", "{}")
+            try write("home/\(name)/node_modules" + deep + "/file", "cache")
+        }
+        let items = try scan().items.sorted { $0.path < $1.path }
+        XCTAssertEqual(items.count, 2)
+        let first = cleaner()
+        guard case .done = first.clean([items[0]]).first else { return XCTFail() }
+        let second = cleaner()
+        let stopped = second.clean([items[1]]) { if case .deleting = $0 { second.stop() } }
+        guard case .partial = stopped.first else { return XCTFail() }
+        let resume = cleaner()
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            resume.resume()
+            done.signal()
+        }
+        thread.stackSize = 512 * 1024
+        thread.start()
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(records.allSatisfy { $0.eraseProgress == nil && $0.freed > 0 })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: resume.staging.path), [])
+    }
+
+    func testRecoveryRequiresExactlyTheAuthorizedRemainder() throws {
+        for variant in ["added", "replaced", "moved", "edited", "crash"] {
+            let item = try project("home/" + variant)
+            let worker = cleaner()
+            let result = worker.clean([item]) { if case .deleting = $0 { worker.stop() } }
+            guard case .partial(var record) = result.first else { return XCTFail() }
+            let base = "support/Removing/erase-" + record.id.uuidString
+            let file = url(base + "/a/b/c.js")
+            switch variant {
+            case "added": try write(base + "/a/b/new", "keep")
+            case "replaced": try Data("x".utf8).write(to: file, options: .atomic)
+            case "moved": try FileManager.default.moveItem(at: file, to: url("home/keep"))
+            case "edited": try Data("y".utf8).write(to: file)
+            default:
+                record.eraseProgress?.remainingDigest = nil
+                record.eraseProgress?.issue = nil
+                XCTAssertTrue(History(support).append(record))
+            }
+            cleaner().resume()
+            XCTAssertTrue(exists(base + "/a/b"))
+            if variant != "moved" { XCTAssertTrue(exists(base + "/a/b/c.js")) }
+            if variant == "added" { XCTAssertTrue(exists(base + "/a/b/new")) }
+            let kept = try XCTUnwrap(records.first { $0.id == record.id })
+            XCTAssertEqual(kept.freed, 0)
+            XCTAssertEqual(kept.eraseProgress?.issue, variant == "crash" ? .unknown : .changed)
+        }
+        XCTAssertTrue(exists("home/keep"))
+    }
+
+    func testStoppedRecoveryDoesNotRewriteBacklog() throws {
+        let history = History(support)
+        var backlog: [CleanRecord] = []
+        for _ in 0..<384 {
+            let id = UUID()
+            let folder = "support/Removing/erase-" + id.uuidString
+            try FileManager.default.createDirectory(at: url(folder), withIntermediateDirectories: true)
+            let inode = try XCTUnwrap(Identity(url(folder).path)?.inode)
+            backlog.append(CleanRecord(id: id, path: "/example", kind: .artifact, label: "old",
+                                       freed: 4096, method: .erased, inode: inode))
+        }
+        let original = try JSONEncoder().encode(backlog)
+        try original.write(to: history.url)
+        let before = try XCTUnwrap(Identity(history.url.path))
+        let worker = cleaner()
+        worker.stop()
+        worker.resume { _ in XCTFail("Unexpected work after stop") }
+        let midway = cleaner()
+        nonisolated(unsafe) var events = 0
+        midway.resume { _ in
+            events += 1
+            midway.stop()
+        }
+        XCTAssertEqual(events, 1)
+        XCTAssertEqual(try Data(contentsOf: history.url), original)
+        XCTAssertEqual(Identity(history.url.path)?.inode, before.inode)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: midway.staging.path).count, 384)
+    }
+
+    func testStoppingRecoveryLeavesOtherCheckpointsIntact() throws {
+        for n in 0..<3 {
+            let item = try project("home/project-\(n)")
+            let worker = cleaner()
+            worker.clean([item]) { if case .deleting = $0 { worker.stop() } }
+        }
+        let before = records
+        XCTAssertEqual(before.count, 3)
+        let worker = cleaner()
+        worker.resume { if case .finished = $0 { worker.stop() } }
+        let pending = records.filter { $0.eraseProgress != nil }
+        XCTAssertEqual(pending.count, 2)
+        XCTAssertTrue(pending.allSatisfy { before.contains($0) })
+        cleaner().resume()
+        XCTAssertTrue(records.allSatisfy { $0.eraseProgress == nil && $0.freed > 0 })
+    }
+
+    func testRecoveryNeverDeletesAReplacementAfterValidation() throws {
+        let item = try project()
+        let worker = cleaner()
+        worker.clean([item]) { if case .deleting = $0 { worker.stop() } }
+        let id = try XCTUnwrap(records.first?.id)
+        let file = url("support/Removing/erase-" + id.uuidString + "/a/b/c.js")
+        cleaner().resume { event in
+            guard case .deleting = event else { return }
+            do { try Data("keep".utf8).write(to: file, options: .atomic) }
+            catch { XCTFail(error.localizedDescription) }
+        }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "keep")
+        XCTAssertEqual(records.first?.freed, 0)
+        XCTAssertEqual(records.first?.eraseProgress?.issue, .changed)
+    }
+
     func testCacheWriteFailureNeverCommitsUnverifiedSpace() throws {
         try XCTSkipIf(geteuid() == 0)
         let item = try project()
@@ -272,7 +440,7 @@ final class CleanerTests: Fixture {
         XCTAssertTrue(exists("bin/pending-2/a"), "没核对过的交给用户，不直接删")
     }
 
-    func testResumeSeparatesLegacyTrashFromConfirmedCacheErasure() throws {
+    func testResumeRestoresLegacyTrashButPreservesUnverifiedCache() throws {
         let cacheID = UUID()
         let cache = "support/Removing/erase-" + cacheID.uuidString
         try write(cache + "/data", "cache")
@@ -291,8 +459,9 @@ final class CleanerTests: Fixture {
         }
         XCTAssertEqual(records.first { $0.id == cacheID }?.freed, 0)
         XCTAssertTrue(cleaner().resume())
-        XCTAssertEqual(records.first { $0.id == cacheID }?.freed, 1)
-        XCTAssertFalse(exists(cache))
+        XCTAssertEqual(records.first { $0.id == cacheID }?.freed, 0)
+        XCTAssertEqual(records.first { $0.id == cacheID }?.eraseProgress?.issue, .unknown)
+        XCTAssertTrue(exists(cache + "/data"))
         XCTAssertTrue(exists("bin/erase-other/data"))
         XCTAssertTrue(exists("home/.Trash/archive/data"))
         XCTAssertTrue(exists("home/.Trash/another"))
