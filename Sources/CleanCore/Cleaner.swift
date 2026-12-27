@@ -225,6 +225,7 @@ public final class Cleaner: @unchecked Sendable {
         // Keep at most one waiting item per active worker. A stop should leave the
         // rest in place, without rewriting history for an entire staged backlog.
         let slots = DispatchSemaphore(value: 2 * eraser.maxConcurrentOperationCount)
+        let links = EraseLinks()
         let results = Mutex(Array<CleanOutcome?>(repeating: nil, count: selected.count))
         let events = NSLock()
         @Sendable func emit(_ event: CleanEvent) { events.withLock { onEvent(event) } }
@@ -254,7 +255,7 @@ public final class Cleaner: @unchecked Sendable {
             }
             emit(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
-            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots, emit: emit) { staged, plan in
+            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots, links: links, emit: emit) { staged, plan in
                 var target = item
                 target.files = staged.eraseProgress?.total ?? 0
                 emit(.staged(target))
@@ -300,7 +301,7 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     /// Staged items finish on the eraser queue, all other outcomes are synchronous.
-    private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String],
+    private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String], links: EraseLinks,
                           emit: @escaping @Sendable (CleanEvent) -> Void, enqueue: (CleanRecord, EraseTarget) -> Void) -> CleanOutcome? {
         if isStopped { return .failed("cancelled") }
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
@@ -315,7 +316,7 @@ public final class Cleaner: @unchecked Sendable {
             let itemDevice = Identity(item.path)?.device
             if item.isDisposable, let supportDevice, itemDevice == supportDevice {
                 let checks = needsDevRescan(item) ? eraseChecks : nil
-                guard let plan = EraseTarget.read(item.path, inode: item.inode, device: supportDevice, checks: checks,
+                guard let plan = EraseTarget.read(item.path, inode: item.inode, device: supportDevice, checks: checks, links: links,
                                                   isStopped: { self.isStopped || Task.isCancelled }) else {
                     return isStopped || Task.isCancelled ? .failed("cancelled") : .skipped(.changed)
                 }
@@ -766,6 +767,7 @@ public final class Cleaner: @unchecked Sendable {
         let recovered = recoverTrash(interruptedTrash)
         var recoveredTrash = !recovered.isEmpty
         let history = isStopped || Task.isCancelled ? [] : History(support).load()
+        let links = EraseLinks()
         for (folder, snapshot) in leftovers {
             if isStopped || Task.isCancelled { break }
             if recovered.contains(folder.path) || Self.verifyNoSymlinkAncestors(of: folder.path) != 0 { continue }
@@ -778,7 +780,7 @@ public final class Cleaner: @unchecked Sendable {
             if let record = history.last(where: { folder.lastPathComponent == "erase-" + $0.id.uuidString }),
                record.method == .erased, record.archive == nil, record.trashPath == nil, record.trashProgress == nil,
                [.artifact, .cache, .browserClone, .browserCache, .temporary].contains(record.kind) {
-                resumeErasure(record, folder: folder, identity: same ? id : nil, emit: onEvent)
+                resumeErasure(record, folder: folder, identity: same ? id : nil, links: links, emit: onEvent)
                 continue
             }
             guard same, let id else { continue }
@@ -798,7 +800,8 @@ public final class Cleaner: @unchecked Sendable {
         return recoveredTrash
     }
 
-    private func resumeErasure(_ original: CleanRecord, folder: URL, identity: Identity?, emit: @Sendable (CleanEvent) -> Void) {
+    private func resumeErasure(_ original: CleanRecord, folder: URL, identity: Identity?, links: EraseLinks,
+                               emit: @Sendable (CleanEvent) -> Void) {
         let item = Item(id: 0, path: original.path, kind: original.kind, label: original.label,
                         files: original.eraseProgress?.remaining ?? 0)
         guard let progress = original.eraseProgress, let digest = progress.remainingDigest,
@@ -810,9 +813,9 @@ public final class Cleaner: @unchecked Sendable {
         // before authorizing even the first unlink. Only persist the outcome.
         guard let identity, identity.isDirectory, identity.inode == original.inode,
               identity.device == progress.device, identity.owner == getuid(),
-              let plan = EraseTarget.read(folder.path, inode: original.inode, device: progress.device,
+              let plan = EraseTarget.read(folder.path, inode: original.inode, device: progress.device, links: links,
                                           isStopped: { self.isStopped || Task.isCancelled }),
-              plan.remainingDigest() == digest else {
+              plan.remainingDigest(checkpoint: false) == digest else {
             if isStopped || Task.isCancelled { return }
             var record = original
             record.eraseProgress?.issue = .changed

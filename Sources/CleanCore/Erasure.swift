@@ -100,12 +100,38 @@ private final class Erasure: @unchecked Sendable {
     }
 
     private func unlink(_ target: EraseTarget, name: String, stack: [Frame]) {
+        if let link = target.link {
+            link.withVersion { version in
+                unlink(target, name: name, stack: stack, version: &version)
+            }
+        } else {
+            var version = target.version
+            unlink(target, name: name, stack: stack, version: &version)
+        }
+    }
+
+    private func unlink(_ target: EraseTarget, name: String, stack: [Frame], version: inout EraseLinks.Version) {
         let parent = stack.last?.fd ?? base
+        var fd: Int32 = -1
+        defer { if fd >= 0 { close(fd) } }
+        func pin() -> stat? {
+            guard attached(stack) else { fail(ESTALE); return nil }
+            if fd < 0 { fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) }
+            guard fd >= 0 else { fail(); return nil }
+            var opened = stat()
+            guard fstat(fd, &opened) == 0, target.matches(opened, device: device, expected: version) else {
+                fail(ESTALE)
+                return nil
+            }
+            return opened
+        }
+        if target.link != nil, interrupted || pin() == nil { return }
         var flagsChanged = false
         func unlinkChecked() -> Int32 {
             var current = stat()
-            guard attached(stack), fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
-                  target.matches(current, device: device, checkChange: !flagsChanged) else {
+            guard target.link == nil || DirectoryReader.writeGeneration(fd) == target.generation,
+                  attached(stack), fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  target.matches(current, device: device, expected: version, checkChange: !flagsChanged) else {
                 errno = ESTALE
                 return -1
             }
@@ -113,21 +139,28 @@ private final class Erasure: @unchecked Sendable {
         }
         if Cleaner.retryTransient(isStopped: { self.interrupted }, unlinkChecked) != 0 {
             guard errno == EPERM, target.kind == .file else { return fail() }
-            let fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { return fail() }
-            defer { close(fd) }
-            var opened = stat()
-            guard fstat(fd, &opened) == 0, target.matches(opened, device: device), attached(stack) else { return fail(ESTALE) }
+            guard let opened = pin() else { return }
             guard opened.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 else { return fail(EPERM) }
+            guard attached(stack) else { return fail(ESTALE) }
             guard fchflags(fd, 0) == 0 else { return fail() }
             flagsChanged = true
             let result = Cleaner.retryTransient(isStopped: { self.interrupted }, unlinkChecked)
             let code = errno
-            if opened.st_nlink > 1 || result != 0 { fchflags(fd, opened.st_flags) }
+            if opened.st_nlink > 1 || result != 0, fchflags(fd, opened.st_flags) != 0 { fail(ESTALE) }
             if result != 0 { return fail(code) }
         }
         target.erased = true
         counter.count(file: target.kind == .file)
+        if target.link != nil {
+            // Only our own one-name decrement may advance the shared ctime.
+            // Read it on the pinned inode, never by rescanning a remaining path.
+            var after = stat()
+            guard fstat(fd, &after) == 0, UInt32(after.st_nlink) + 1 == version.count else { return fail(ESTALE) }
+            let next = EraseLinks.Version(UInt32(after.st_nlink), after.st_ctimespec)
+            guard target.matches(after, device: device, expected: next),
+                  DirectoryReader.writeGeneration(fd) == target.generation else { return fail(ESTALE) }
+            version = next
+        }
     }
 
     func remove(_ target: EraseTarget, name: String) {

@@ -8,6 +8,8 @@ struct Entry {
     var modified: Int = 0
     var modifiedNS: Int = 0
     var changed: timespec?
+    var length: Int64 = -1
+    var generation: UInt32 = 0
     var links: UInt32 = 1
     var fileID: UInt64 = 0
     var cloneID: UInt64 = 0
@@ -45,9 +47,12 @@ final class DirectoryReader {
         wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
         wanted.commonattr = attrgroup_t(bitPattern: ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID | ATTR_CMN_ERROR)
             | attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
-        if verifying { wanted.commonattr |= attrgroup_t(ATTR_CMN_CHGTIME) }
         wanted.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS | ATTR_DIR_ENTRYCOUNT)
         wanted.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+        if verifying {
+            wanted.commonattr |= attrgroup_t(ATTR_CMN_CHGTIME | ATTR_CMN_GEN_COUNT)
+            wanted.fileattr |= attrgroup_t(ATTR_FILE_DATALENGTH)
+        }
         wanted.forkattr = attrgroup_t(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT)
 
         var complete = true, seen = 0
@@ -104,6 +109,7 @@ final class DirectoryReader {
             // 只在云端的内容不占本机空间，进入目录还会触发下载。但删掉它云端也会没，所以算作没读完整。
             return false
         }
+        if has(returned.commonattr, ATTR_CMN_GEN_COUNT) { entry.generation = take(UInt32.self) }
         if has(returned.commonattr, ATTR_CMN_FILEID) { entry.fileID = take(UInt64.self) }
         if has(returned.dirattr, ATTR_DIR_ENTRYCOUNT) { entry.children = Int(take(UInt32.self)) }
         if has(returned.dirattr, ATTR_DIR_MOUNTSTATUS), take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0 {
@@ -112,11 +118,25 @@ final class DirectoryReader {
         }
         if has(returned.fileattr, ATTR_FILE_LINKCOUNT) { entry.links = take(UInt32.self) }
         if has(returned.fileattr, ATTR_FILE_ALLOCSIZE) { entry.allocated = take(Int64.self) }
+        if has(returned.fileattr, ATTR_FILE_DATALENGTH) { entry.length = take(Int64.self) }
         if has(returned.forkattr, ATTR_CMNEXT_CLONEID) { entry.cloneID = take(UInt64.self) }
         if has(returned.forkattr, ATTR_CMNEXT_EXT_FLAGS) { entry.mayShare = take(UInt64.self) & UInt64(EF_MAY_SHARE_BLOCKS) != 0 }
         if has(returned.forkattr, ATTR_CMNEXT_CLONE_REFCNT) { entry.cloneRefs = take(UInt32.self) }
         body(name, entry)
         return true
+    }
+
+    /// A nonzero write generation identifies the same file data across unlink
+    /// and flag changes. Zero (including a writable mapping) is inconclusive.
+    static func writeGeneration(_ fd: Int32) -> UInt32 {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.commonattr = attrgroup_t(ATTR_CMN_GEN_COUNT)
+        var reply = (UInt32(0), UInt32(0))
+        let status = withUnsafeMutableBytes(of: &reply) {
+            fgetattrlist(fd, &wanted, $0.baseAddress!, $0.count, UInt32(FSOPT_ATTR_CMN_EXTENDED))
+        }
+        return status == 0 && reply.0 == 8 ? reply.1 : 0
     }
 
     /// 克隆后又改过的文件只和别处共享一部分，数量很少，单独查询独占的大小。

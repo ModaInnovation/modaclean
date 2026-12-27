@@ -102,6 +102,150 @@ final class CleanerTests: Fixture {
         XCTAssertTrue(exists("home/tracked/node_modules/a/b/c.js"))
     }
 
+    private func linkedProject(_ path: String, pairs: Int = 1) throws -> Item {
+        try write(path + "/package.json", "{}")
+        let folder = path + "/node_modules"
+        for name in ["left", "right"] {
+            try FileManager.default.createDirectory(at: url(folder + "/tree/" + name), withIntermediateDirectories: true)
+        }
+        for index in 0..<pairs {
+            let file = url(folder + "/tree/left/\(index)")
+            try Data(repeating: 65, count: 20).write(to: file)
+            try FileManager.default.linkItem(at: file, to: url(folder + "/tree/right/\(index)"))
+        }
+        try age(url(folder))
+        return try item(folder)
+    }
+
+    private func overwriteKeepingTime(_ path: String, bytes: Int) throws {
+        var before = stat(), after = stat()
+        XCTAssertEqual(lstat(path, &before), 0)
+        try Data(repeating: 66, count: bytes).write(to: URL(fileURLWithPath: path))
+        var times = [before.st_atimespec, before.st_mtimespec]
+        XCTAssertEqual(utimensat(AT_FDCWD, path, &times, 0), 0)
+        XCTAssertEqual(lstat(path, &after), 0)
+        XCTAssertEqual(before.st_ino, after.st_ino)
+        XCTAssertEqual(before.st_nlink, after.st_nlink)
+        XCTAssertEqual(before.st_mtimespec.tv_sec, after.st_mtimespec.tv_sec)
+        XCTAssertEqual(before.st_mtimespec.tv_nsec, after.st_mtimespec.tv_nsec)
+        XCTAssertTrue(before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec || before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec)
+    }
+
+    func testHardLinkOverwriteDuringQueueErasureAndRecovery() throws {
+        for phase in ["queue", "erase", "restart"] {
+            for bytes in [20, 32768] {
+                let item = try linkedProject("home/\(phase)-\(bytes)")
+                let worker = cleaner()
+                let result = worker.clean([item]) { event in
+                    do {
+                        switch event {
+                        case .started where phase == "queue":
+                            try self.overwriteKeepingTime(item.path + "/tree/left/0", bytes: bytes)
+                        case .deleting where phase == "erase":
+                            let record = try XCTUnwrap(self.records.first { $0.path == item.path })
+                            try self.overwriteKeepingTime(worker.staging.path + "/erase-" + record.id.uuidString + "/tree/left/0", bytes: bytes)
+                        case .deleting where phase == "restart": worker.stop()
+                        default: break
+                        }
+                    } catch { XCTFail(error.localizedDescription) }
+                }
+                let path: String
+                if phase == "queue" {
+                    XCTAssertEqual(result, [.skipped(.changed)])
+                    path = item.path
+                } else {
+                    let record = try XCTUnwrap(records.first { $0.path == item.path })
+                    path = worker.staging.path + "/erase-" + record.id.uuidString
+                    if phase == "restart" {
+                        XCTAssertEqual(record.eraseProgress?.issue, .stopped)
+                        try overwriteKeepingTime(path + "/tree/left/0", bytes: bytes)
+                        cleaner().resume()
+                    }
+                    let kept = try XCTUnwrap(records.first { $0.id == record.id })
+                    XCTAssertEqual(kept.eraseProgress?.issue, .changed)
+                    XCTAssertEqual(kept.freed, 0)
+                }
+                for side in ["left", "right"] {
+                    XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path + "/tree/\(side)/0")), Data(repeating: 66, count: bytes))
+                }
+            }
+        }
+    }
+
+    func testHardLinkCheckpointAfterDeletingOneNameAcrossDirectories() throws {
+        let pairs = 64, limit = 11
+        let item = try linkedProject("home/app", pairs: pairs)
+        let worker = cleaner()
+        let results = worker.clean([item]) { if case .deleting = $0 { worker.stop() } }
+        guard case .partial(var record) = results.first, var progress = record.eraseProgress else { return XCTFail() }
+        let path = worker.staging.path + "/erase-" + record.id.uuidString
+        let plan = try XCTUnwrap(EraseTarget.read(path, inode: record.inode, device: progress.device, isStopped: { false }))
+        XCTAssertEqual(plan.remainingDigest(), progress.remainingDigest)
+        let counter = RemovalCounter()
+        XCTAssertEqual(Cleaner.eraseTree(path, plan: plan, counter: counter) { counter.removed >= limit }, .stopped)
+        XCTAssertEqual(counter.removed, limit)
+        progress.removed = counter.removed
+        progress.remainingDigest = plan.remainingDigest()
+        record.eraseProgress = progress
+        XCTAssertTrue(History(support).append(record))
+        XCTAssertEqual(progress.remaining, pairs * 2 - limit)
+        XCTAssertEqual(records.first?.freed, 0)
+        nonisolated(unsafe) var resumed: RemovalCounter?
+        cleaner().resume { if case .deleting(_, let count) = $0 { resumed = count } }
+        XCTAssertEqual(resumed?.removed, pairs * 2 - limit)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        XCTAssertNil(records.first?.eraseProgress)
+        XCTAssertEqual(records.first?.freed, item.freed)
+        XCTAssertEqual(item.freed * 2, item.size)
+    }
+
+    func testHardLinkEditsBetweenUnlinksAreNotAdoptedOnStop() throws {
+        for stop in [false, true] {
+            let item = try linkedProject("home/\(stop)")
+            let identity = try XCTUnwrap(Identity(item.path))
+            let plan = try XCTUnwrap(EraseTarget.read(item.path, inode: item.inode, device: identity.device, isStopped: { false }))
+            let counter = RemovalCounter()
+            var edited: String?
+            let issue = Cleaner.eraseTree(item.path, plan: plan, counter: counter) {
+                guard counter.removed == 1 else { return false }
+                if edited == nil {
+                    edited = ["left", "right"].map { item.path + "/tree/\($0)/0" }.first { FileManager.default.fileExists(atPath: $0) }
+                    do { try self.overwriteKeepingTime(XCTUnwrap(edited), bytes: 20) }
+                    catch { XCTFail(error.localizedDescription) }
+                }
+                return stop
+            }
+            XCTAssertEqual(issue, stop ? .stopped : .changed)
+            XCTAssertEqual(counter.removed, 1)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: XCTUnwrap(edited))), Data(repeating: 66, count: 20))
+            let actual = try XCTUnwrap(EraseTarget.read(item.path, inode: item.inode, device: identity.device, isStopped: { false }))
+            XCTAssertNotEqual(plan.remainingDigest(), actual.remainingDigest())
+        }
+    }
+
+    func testHardLinkSharedAcrossQueuedProjectsKeepsExternalNameAndCountsNoSpace() throws {
+        let outside = url("home/outside")
+        try write("home/outside", "keep")
+        for index in 0..<7 {
+            let project = "home/p\(index)"
+            try write(project + "/package.json", "{}")
+            let modules = url(project + "/node_modules")
+            try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+            try FileManager.default.linkItem(at: outside, to: modules.appendingPathComponent("file"))
+        }
+        let items = try scan().items
+        XCTAssertEqual(items.count, 7)
+        let result = cleaner().clean(items)
+        for outcome in result {
+            guard case .done(let record) = outcome else { return XCTFail("\(outcome)") }
+            XCTAssertEqual(record.freed, 0)
+        }
+        XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "keep")
+        var info = stat()
+        XCTAssertEqual(lstat(outside.path, &info), 0)
+        XCTAssertEqual(info.st_nlink, 1)
+    }
+
     func testErasureStopsAtDetachedRootOrChildEvenWhenCancelled() throws {
         for (index, subpath) in ["", "/a", ""].enumerated() {
             let base = "support/Removing/tree-\(index)"
