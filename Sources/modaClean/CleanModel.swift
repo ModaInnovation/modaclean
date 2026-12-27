@@ -67,6 +67,7 @@ final class CleanModel {
     var progress: Progress?
     var report: Report?
     var history: [CleanRecord] = []
+    var recoveredTrash = false
 
     // MARK: - Dev & AI State
 
@@ -140,6 +141,7 @@ final class CleanModel {
     @ObservationIgnored let store: ScanStore
     @ObservationIgnored let macStore: MacScanStore
     @ObservationIgnored let cleaner: Cleaner
+    @ObservationIgnored private var cleanJob: Task<CleanRecord?, Never>?
     @ObservationIgnored let options: ScanOptions
     @ObservationIgnored let support: URL
     @ObservationIgnored let defaults: UserDefaults?
@@ -245,7 +247,14 @@ final class CleanModel {
         disk = .current()
         history = History(support).load()
         let cleaner = cleaner
-        Task.detached(priority: .utility) { cleaner.resume() }
+        Task { [weak self] in
+            let recovered = await Task.detached(priority: .utility) { cleaner.resume() }.value
+            if recovered, let self {
+                self.history = History(self.support).load()
+                self.discardTrashSnapshot()
+                self.recoveredTrash = true
+            }
+        }
 
         if let saved = store.load() {
             if defaults?.object(forKey: Self.protectedKey) == nil {
@@ -615,7 +624,11 @@ final class CleanModel {
         }
     }
 
-    func stop() { cleaner.stop() }
+    func stop() {
+        progress?.stopping = true
+        cleanJob?.cancel()
+        cleaner.stop()
+    }
     func dismissReport() { report = nil }
 
     private func run(
@@ -630,6 +643,11 @@ final class CleanModel {
         while devScanning || macScanning || customScanning || space.scanning || apps.scanning {
             try? await Task.sleep(for: .milliseconds(20))
         }
+        if progress?.stopping == true {
+            progress = nil
+            report = Report()
+            return
+        }
         report = nil
         let before = Disk.current(), cleaner = cleaner
         let (events, feed) = AsyncStream.makeStream(of: CleanEvent.self)
@@ -637,6 +655,7 @@ final class CleanModel {
             defer { feed.finish() }
             return body(cleaner) { feed.yield($0) }
         }
+        cleanJob = job
         var result = Report(before: before)
         for await event in events {
             switch event {
@@ -645,6 +664,9 @@ final class CleanModel {
                 progress?.finished += 1
                 switch outcome {
                 case .done(let record): result.done.append(record)
+                case .partial(let record): result.partial.append(record)
+                case .skipped(.changed) where item.isPermanentTrashDelete:
+                    result.skipped.append((item, tr("项目有变化、被锁定或权限不足。", "Item changed, is locked, or lacks permissions.")))
                 case .skipped(let reason): result.skipped.append((item, Wording.skip(reason)))
                 case .failed(let message): result.skipped.append((item, Wording.failure(message)))
                 }
@@ -652,21 +674,35 @@ final class CleanModel {
             }
         }
         result.rescued = await job.value
+        cleanJob = nil
         result.after = .current()
         if !result.done.isEmpty {
-            forget(Set(result.done.map(\.path)), in: scope)
+            forget(Set(result.done.map(\.path)), in: scope, saveMac: result.partial.isEmpty)
             await space.persist()
             await apps.persist()
         }
         progress = nil
         report = result
         history = History(support).load()
+        if !result.partial.isEmpty {
+            discardTrashSnapshot()
+            rescanMac()
+        }
         if rescanAfterDev && !result.done.isEmpty {
             rescanDev()
         }
     }
 
-    private func forget(_ paths: Set<String>, in scope: CleanTargetScope) {
+    private func discardTrashSnapshot() {
+        macStore.invalidate()
+        if var mac = macResult {
+            mac.junk.items.removeAll { $0.kind == .trashItem }
+            mac.junk.trashReadIssue = .incomplete
+            showMac(mac, date: macScannedAt ?? Date())
+        }
+    }
+
+    private func forget(_ paths: Set<String>, in scope: CleanTargetScope, saveMac: Bool) {
         space.forget(paths)
         apps.forget(paths)
         appsIncluded.subtract(paths)
@@ -685,6 +721,7 @@ final class CleanModel {
             mac.large.items.removeAll { item in paths.contains { item.path == $0 || item.path.hasPrefix($0 + "/") } }
             let now = macScannedAt ?? Date()
             showMac(mac, date: now)
+            guard saveMac else { return }
             let saved = MacScanStore.Saved(date: now, includesProtected: includesProtected, result: mac)
             let targetStore = macStore
             Task.detached(priority: .utility) { targetStore.save(saved) }

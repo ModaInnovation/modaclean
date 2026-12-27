@@ -102,7 +102,7 @@ struct PlanSheet: View {
             Text(progress.erasing ? tr("正在释放空间", "Freeing up space") : isUninstall ? tr("正在卸载", "Uninstalling") : tr("正在清理", "Cleaning")).font(.system(size: 17, weight: .semibold))
             ProgressView(value: Double(progress.finished), total: Double(max(1, progress.total))).tint(ModaTheme.accentFill)
             HStack {
-                Text(progress.erasing ? tr("文件夹都已移走，可以继续做别的。", "Everything is out of the way. You can carry on.") : progress.current).lineLimit(1).truncationMode(.middle)
+                Text(progress.erasing ? tr("正在整理清理结果。", "Finishing cleanup.") : progress.current).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Text("\(progress.finished) / \(progress.total)").monospacedDigit()
             }
@@ -110,7 +110,11 @@ struct PlanSheet: View {
             .foregroundStyle(ModaTheme.quiet)
             HStack {
                 Spacer()
-                Button(tr("停止", "Stop")) { model.stop() }.buttonStyle(ActionStyle()).disabled(progress.erasing).keyboardShortcut(.cancelAction)
+                if progress.stopping {
+                    Text(tr("正在停止，当前项目处理完后将停止清理。", "Stopping after the current item."))
+                        .font(ModaTypography.caption)
+                }
+                Button(tr("停止", "Stop")) { model.stop() }.buttonStyle(ActionStyle()).disabled(progress.erasing || progress.stopping).keyboardShortcut(.cancelAction)
             }
         }
     }
@@ -141,7 +145,9 @@ struct PlanSheet: View {
             Text(tr("清空废纸篓后腾出 \(Wording.size(record.freed))，已扣除备份。", "Emptying the Trash frees \(Wording.size(record.freed)), not counting the backup.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
         } else if report.done.isEmpty {
             SymbolTile(symbol: "hand.raised", verdict: .review, size: 44)
-            Text(tr("什么都没有动", "Nothing was changed")).font(.system(size: 17, weight: .semibold))
+            if report.partial.isEmpty {
+                Text(tr("什么都没有动", "Nothing was changed")).font(.system(size: 17, weight: .semibold))
+            }
         } else if case .uninstall(let app) = plan {
             SymbolTile(symbol: "trash", verdict: .safe, size: 44)
             VStack(alignment: .leading, spacing: 4) {
@@ -168,6 +174,30 @@ struct PlanSheet: View {
                     .font(ModaTypography.caption)
                     .foregroundStyle(ModaTheme.quiet)
             }
+        }
+        if !report.partial.isEmpty {
+            Text(tr("废纸篓清理未完成", "Trash cleanup incomplete")).font(.system(size: 17, weight: .semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(report.partial) { record in
+                        if let progress = record.trashProgress {
+                            Text(Wording.title(record)).lineLimit(1).truncationMode(.middle)
+                            Text(Wording.trashProgress(progress)).foregroundStyle(ModaTheme.danger)
+                            if progress.locationUnknown {
+                                Text(tr("无法确认剩余内容的位置，请核对废纸篓。", "Couldn’t locate the remaining contents. Check Trash."))
+                            } else if record.trashPath == nil {
+                                Text(tr("剩余内容已放回废纸篓。", "The remaining contents are back in Trash."))
+                            } else {
+                                Text(tr("剩余内容保存在暂存目录，可在「清理记录」中查看。", "The remaining contents are in temporary storage. Locate them in History."))
+                            }
+                        }
+                    }
+                }
+                .font(ModaTypography.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 150)
+            .fixedSize(horizontal: false, vertical: true)
         }
         if !report.skipped.isEmpty {
             VStack(alignment: .leading, spacing: 6) {

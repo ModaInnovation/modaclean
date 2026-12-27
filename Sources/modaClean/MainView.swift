@@ -104,6 +104,12 @@ struct MainView: View {
         .ignoresSafeArea()
         .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: model.page)
         .sheet(item: $sheet) { PlanSheet(plan: $0, model: model) }
+        .alert(tr("上次废纸篓清理中断", "Trash cleanup was interrupted"), isPresented: $model.recoveredTrash) {
+            Button(tr("查看清理记录", "View History")) { model.page = .history }
+            Button(tr("好", "OK"), role: .cancel) {}
+        } message: {
+            Text(tr("部分内容可能已永久删除。请检查废纸篓和清理记录，重新扫描后再选择。", "Some contents may have been permanently deleted. Check Trash and History, then rescan before selecting items again."))
+        }
         .onAppear { focus = .list }
         .onChange(of: model.page) { focus = .list; hovered = nil }
         .background {

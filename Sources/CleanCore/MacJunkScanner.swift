@@ -692,7 +692,7 @@ public final class MacJunkScanner: @unchecked Sendable {
         _ root: String,
         rootDevice: dev_t,
         reader: DirectoryReader,
-        forTrashRemoval: Bool = false,
+        trashRemoval: TrashRemoval? = nil,
         isCancelled: () -> Bool = { false }
     ) -> MeasuredTree {
         var result = MeasuredTree()
@@ -705,13 +705,14 @@ public final class MacJunkScanner: @unchecked Sendable {
                 result.hasSymlinkEscape = true
                 continue
             }
-            if id.isLocked || (forTrashRemoval && access(current.path, W_OK | X_OK) != 0) {
-                result.hasLocked = true
-            }
+            if id.isLocked { result.hasLocked = true }
             result.directories += 1
             var subdirs: [(String, Int?)] = []
 
-            let complete = reader.read(current.path, expecting: forTrashRemoval ? nil : current.expected) { ptr, entry in
+            let complete = reader.read(current.path, expecting: trashRemoval == nil ? current.expected : nil) { ptr, entry in
+                if let trashRemoval, !trashRemoval.include(current.path + "/" + String(cString: ptr), inode: entry.fileID) {
+                    result.hasLocked = true
+                }
                 result.newest = max(result.newest, entry.modified)
                 switch entry.kind {
                 case .directory:

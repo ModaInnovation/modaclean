@@ -92,10 +92,20 @@ struct HistoryView: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 1) {
-                Text(Wording.size(members.reduce(0) { $0 + $1.freed })).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                if let progress = record.trashProgress {
+                    Text(Wording.trashProgress(progress)).font(ModaTypography.caption).foregroundStyle(ModaTheme.danger)
+                } else {
+                    Text(Wording.size(members.reduce(0) { $0 + $1.freed })).font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                }
                 Text("\(state(record)) · \(Wording.ago(record.date))").font(.system(size: 11)).foregroundStyle(ModaTheme.quiet)
             }
             HStack(spacing: 6) {
+                if record.trashProgress?.locationUnknown == false, let pending = record.trashPath {
+                    Button(tr("查看余项", "Show remaining")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: pending)])
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                }
                 if let archive = record.archive, !record.restored {
                     IconAction(title: tr("在访达中显示备份", "Show backup in Finder"), symbol: "archivebox") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: archive)])
@@ -114,6 +124,10 @@ struct HistoryView: View {
     }
 
     private func state(_ record: CleanRecord) -> String {
+        if let progress = record.trashProgress {
+            if progress.locationUnknown { return tr("请核对废纸篓", "Check Trash") }
+            return record.trashPath == nil ? tr("余项已放回废纸篓", "Remainder in Trash") : tr("余项已暂存", "Remainder staged")
+        }
         if record.restored { return tr("已放回", "Put back") }
         if record.archive != nil { return tr("已保全", "Saved") }
         switch record.method {

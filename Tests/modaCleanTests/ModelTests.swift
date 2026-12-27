@@ -523,6 +523,14 @@ final class ModelTests: XCTestCase {
                 restricted.showMac(partial, date: now)
                 restricted.focused = unreadable.path
                 try await render(MainView(model: restricted), dark, "\(directory)/trash-partial-\(name).png", size)
+                var record = CleanRecord(path: unreadable.path, kind: .trashItem, label: "archive", freed: 0,
+                                         method: .deletedFromTrash, trashPath: "/Users/demo/pending", inode: 1, source: .macJunk)
+                record.trashProgress = TrashProgress(total: 3, removed: 1)
+                restricted.report = Report(partial: [record], skipped: [(junkItems[6], Wording.failure("cancelled"))])
+                try await render(PlanSheet(plan: .clean, model: restricted), dark, "\(directory)/trash-incomplete-\(name).png", nil)
+                restricted.history = [record]
+                restricted.page = .history
+                try await render(MainView(model: restricted), dark, "\(directory)/trash-history-\(name).png", size)
                 let feedback = ModaFeedbackView(config: AppController.feedback)
                 try await render(feedback, dark, "\(directory)/feedback-\(name).png", CGSize(width: 580, height: 620))
             }
@@ -1100,6 +1108,106 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(model.selection.isEmpty)
         XCTAssertEqual(try Data(contentsOf: path), replacement)
         XCTAssertTrue(model.history.isEmpty)
+    }
+
+    func testTrashModelRecoversStagedContentsAndInvalidatesOldSelection() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let id = UUID()
+        let trash = URL(fileURLWithPath: options.home).appendingPathComponent(".Trash")
+        let pending = support.appendingPathComponent("Removing/pending-" + id.uuidString)
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: pending.appendingPathComponent("file"))
+        let path = trash.appendingPathComponent("archive").path
+        let inode = try XCTUnwrap(Identity(pending.path)?.inode)
+        var record = CleanRecord(id: id, path: path, kind: .trashItem, label: "archive", freed: 0,
+                                 method: .deletedFromTrash, trashPath: pending.path, inode: inode)
+        record.trashProgress = TrashProgress(total: 3, removed: nil)
+        XCTAssertTrue(History(support).append(record))
+        let cleaner = Cleaner(options: options, support: support) { _ in throw CocoaError(.fileWriteNoPermission) }
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support,
+                               cleaner: cleaner, defaults: defaults, access: access(Switch(), defaults))
+        model.mode = .mac
+        model.page = .macJunk
+        let stale = Item(id: 1, path: path, kind: .trashItem, label: "archive", freed: 8192, inode: inode,
+                         verdict: .review, reasons: [.inTrash])
+        let empty = ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: [])
+        var junk = empty
+        junk.items = [stale]
+        model.showMac(MacScanResult(junk: junk, large: empty, trashUnreadable: false, stats: ScanStats(), skippedFolders: []), date: Date())
+        model.toggle(stale)
+        XCTAssertEqual(model.selection.count, 1)
+        model.start()
+        let deadline = Date().addingTimeInterval(5)
+        while !model.recoveredTrash && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.recoveredTrash)
+        XCTAssertTrue(model.selection.isEmpty)
+        XCTAssertNil(model.macJunkItems[path])
+        XCTAssertEqual(model.history.first?.trashProgress?.removed, 1)
+        XCTAssertNil(model.history.first?.trashPath)
+        XCTAssertEqual(try String(contentsOfFile: path + "/file", encoding: .utf8), "keep")
+    }
+
+    func testTrashModelDistinguishesLockedPartialAndCompleteCleanup() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let folder = URL(fileURLWithPath: options.home).appendingPathComponent(".Trash/archive")
+        let locked = folder.appendingPathComponent("locked")
+        let payload = folder.appendingPathComponent("other/data")
+        try FileManager.default.createDirectory(at: payload.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 8192).write(to: locked)
+        try Data(repeating: 0x42, count: 512 * 1024).write(to: payload)
+        let cleaner = Cleaner(options: options, support: support) { _ in throw CocoaError(.fileWriteNoPermission) }
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support,
+                               cleaner: cleaner, defaults: defaults, access: access(Switch(), defaults))
+        model.mode = .mac
+        model.page = .macJunk
+        model.rescanMac()
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        let selected = try XCTUnwrap(model.macJunkItems[folder.path])
+        model.toggle(selected)
+        XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(locked.path, 0) }
+        await model.clean()
+        XCTAssertTrue(Identity(locked.path)?.isLocked == true)
+        XCTAssertEqual(try Data(contentsOf: locked).count, 8192)
+        XCTAssertEqual(try Data(contentsOf: payload).count, 512 * 1024)
+        XCTAssertEqual(model.report?.skipped.count, 1)
+        XCTAssertEqual(model.report?.partial.count, 0)
+        XCTAssertTrue(model.history.isEmpty)
+        XCTAssertEqual(chflags(locked.path, 0), 0)
+
+        let unlink = cleaner.removeTrashEntry
+        var calls = 0
+        cleaner.removeTrashEntry = { parent, name, directory in
+            calls += 1
+            if calls == 1 { return unlink(parent, name, directory) }
+            errno = EIO
+            return -1
+        }
+        if !model.isSelected(selected) { model.toggle(selected) }
+        await model.clean()
+        let report = try XCTUnwrap(model.report)
+        XCTAssertTrue(report.done.isEmpty && report.skipped.isEmpty)
+        XCTAssertEqual(report.erased, 0)
+        XCTAssertEqual(report.partial.count, 1)
+        XCTAssertEqual(report.partial, model.history)
+        let partial = try XCTUnwrap(report.partial.first)
+        XCTAssertNil(partial.trashPath)
+        XCTAssertEqual(partial.trashProgress, TrashProgress(total: 4, removed: 1))
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual([locked, payload].filter { FileManager.default.fileExists(atPath: $0.path) }.count, 1)
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.selection.isEmpty)
+        let remainder = try XCTUnwrap(model.macJunkItems[folder.path])
+        XCTAssertEqual(remainder.files, 1)
+        cleaner.removeTrashEntry = unlink
+        model.toggle(remainder)
+        await model.clean()
+        XCTAssertEqual(model.report?.done.count, 1)
+        XCTAssertEqual(model.report?.partial.count, 0)
+        XCTAssertEqual(model.history.count, 2)
+        XCTAssertNil(model.history.last?.trashProgress)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
     }
 
     func testLiveTrashGrantRechecksActualReadEvenIfItStillFails() async throws {

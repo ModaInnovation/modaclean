@@ -223,6 +223,173 @@ final class MacJunkTests: Fixture {
         XCTAssertThrowsError(try cleaner().restore(record))
     }
 
+    func testLockedTrashFileProtectsEntireFolderAfterSelection() throws {
+        let folder = "home/.Trash/archive"
+        let locked = url(folder + "/locked")
+        let payload = Data(repeating: 0x42, count: 512 * 1024)
+        try writeDated(folder + "/locked", Data(repeating: 0x41, count: 8192))
+        try writeDated(folder + "/other/data", payload)
+        let selected = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { chflags(locked.path, 0) }
+        XCTAssertEqual(cleaner().clean([selected]), [.skipped(.changed)])
+        XCTAssertTrue(Identity(locked.path)?.isLocked == true)
+        XCTAssertEqual(try Data(contentsOf: url(folder + "/other/data")), payload)
+        XCTAssertTrue(records.isEmpty)
+    }
+
+    func testTrashChildDenyDeleteACLPreventsAnyRemoval() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let file = url("home/.Trash/archive/locked")
+        try write("home/.Trash/archive/locked", "keep")
+        try write("home/.Trash/archive/other/data", "payload")
+        let selected = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        func chmodACL(_ arguments: [String]) throws {
+            let command = Process()
+            command.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            command.arguments = arguments + [file.path]
+            try command.run()
+            command.waitUntilExit()
+            XCTAssertEqual(command.terminationStatus, 0)
+        }
+        try chmodACL(["+a", "everyone deny delete"])
+        defer { try? chmodACL(["-N"]) }
+        let worker = cleaner()
+        worker.removeTrashEntry = { _, _, _ in XCTFail("Preflight must reject the whole folder"); return -1 }
+        XCTAssertEqual(worker.clean([selected]), [.skipped(.changed)])
+        XCTAssertEqual(faccessat(AT_FDCWD, file.path, _DELETE_OK, AT_SYMLINK_NOFOLLOW), -1)
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/archive/other/data"), encoding: .utf8), "payload")
+        XCTAssertTrue(records.isEmpty)
+    }
+
+    func testTrashStopFinishesCurrentFolderAndLeavesTheNextItem() throws {
+        let archive = url("home/.Trash/archive")
+        try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+        for index in 0..<512 {
+            try Data(repeating: 0x44, count: 4096).write(to: archive.appendingPathComponent("file-\(index)"))
+        }
+        try write("home/.Trash/next", "keep")
+        let items = try scanJunk().result.items.filter { $0.kind == .trashItem }.sorted { $0.path < $1.path }
+        XCTAssertEqual(items.map(\.label), ["archive", "next"])
+        let worker = cleaner()
+        let unlink = worker.removeTrashEntry
+        var calls = 0
+        worker.removeTrashEntry = { [weak worker] parent, name, directory in
+            calls += 1
+            if calls == 2 { worker?.stop() }
+            return unlink(parent, name, directory)
+        }
+        let outcomes = worker.clean(items)
+        guard case .done(let record)? = outcomes.first else { return XCTFail("\(outcomes)") }
+        XCTAssertEqual(outcomes, [.done(record), .failed("cancelled")])
+        XCTAssertEqual(calls, 513)
+        XCTAssertNil(record.trashProgress)
+        XCTAssertNil(record.trashPath)
+        XCTAssertEqual(records, [record])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/next"), encoding: .utf8), "keep")
+    }
+
+    func testTrashFailureBeforeFirstUnlinkRestoresIntactItem() throws {
+        try write("home/.Trash/archive/data", "keep")
+        let selected = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        let worker = cleaner()
+        worker.removeTrashEntry = { _, _, _ in
+            errno = EIO
+            return -1
+        }
+        XCTAssertEqual(worker.clean([selected]), [.failed("trashBlocked")])
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/archive/data"), encoding: .utf8), "keep")
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: worker.staging.path), [])
+    }
+
+    func testTrashHistoryWriteFailurePreventsDeletion() throws {
+        try XCTSkipIf(geteuid() == 0)
+        try write("home/.Trash/archive/data", "keep")
+        let selected = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        let worker = cleaner()
+        try FileManager.default.createDirectory(at: worker.staging, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(support.path, 0o555), 0)
+        defer { chmod(support.path, 0o700) }
+        worker.removeTrashEntry = { _, _, _ in
+            XCTFail("An interrupted deletion must be recoverable before it starts")
+            return -1
+        }
+        XCTAssertEqual(worker.clean([selected]), [.failed("trashHistory")])
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/archive/data"), encoding: .utf8), "keep")
+        XCTAssertTrue(records.isEmpty)
+    }
+
+    func testTrashPartialFailureKeepsStagedRemainderUntilOriginalPathIsFree() throws {
+        try write("home/.Trash/archive/first", "one")
+        try write("home/.Trash/archive/second", "two")
+        try write("home/.Trash/next", "next")
+        let items = try scanJunk().result.items.filter { $0.kind == .trashItem }.sorted { $0.path < $1.path }
+        let folder = url("home/.Trash/archive")
+        let worker = cleaner()
+        let unlink = worker.removeTrashEntry
+        var calls = 0
+        worker.removeTrashEntry = { parent, name, directory in
+            calls += 1
+            if calls == 1 {
+                XCTAssertEqual(self.records.first?.trashProgress, TrashProgress(total: 3, removed: nil))
+                return unlink(parent, name, directory)
+            }
+            do { try Data("replacement".utf8).write(to: folder) } catch { XCTFail("\(error)") }
+            errno = EIO
+            return -1
+        }
+        let outcomes = worker.clean(items)
+        guard case .partial(let record)? = outcomes.first else { return XCTFail("\(outcomes)") }
+        XCTAssertEqual(outcomes, [.partial(record), .failed("cancelled")])
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(record.trashProgress, TrashProgress(total: 3, removed: 1))
+        XCTAssertEqual(record.freed, 0)
+        XCTAssertEqual(records, [record])
+        let pending = try XCTUnwrap(record.trashPath)
+        XCTAssertTrue(cleaner().resume())
+        XCTAssertEqual(try String(contentsOf: folder, encoding: .utf8), "replacement")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pending).count, 1)
+        try FileManager.default.moveItem(at: folder, to: url("replacement"))
+        XCTAssertTrue(cleaner().resume())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, 1)
+        XCTAssertNil(records.first?.trashPath)
+        XCTAssertEqual(records.first?.trashProgress?.removed, 1)
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/next"), encoding: .utf8), "next")
+        XCTAssertFalse(cleaner().resume())
+    }
+
+    func testTrashRestartRecoversInterruptedDeletionWithoutResumingIt() throws {
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".Trash"), withIntermediateDirectories: true)
+        let history = History(support)
+        func interrupt(_ name: String, total: Int) throws -> CleanRecord {
+            let id = UUID()
+            let path = "support/Removing/pending-" + id.uuidString
+            try write(path + "/data", "keep")
+            let inode = try XCTUnwrap(Identity(url(path).path)?.inode)
+            var record = CleanRecord(id: id, path: url("home/.Trash/" + name).path, kind: .trashItem,
+                                     label: name, freed: 0, method: .deletedFromTrash, trashPath: url(path).path, inode: inode)
+            record.trashProgress = TrashProgress(total: total, removed: nil)
+            XCTAssertTrue(history.append(record))
+            return record
+        }
+        _ = try interrupt("intact", total: 2)
+        _ = try interrupt("partial", total: 3)
+        let missing = try interrupt("missing", total: 3)
+        try FileManager.default.moveItem(atPath: XCTUnwrap(missing.trashPath), toPath: url("elsewhere").path)
+        XCTAssertTrue(cleaner().resume())
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/intact/data"), encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOf: url("home/.Trash/partial/data"), encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOf: url("elsewhere/data"), encoding: .utf8), "keep")
+        XCTAssertEqual(records.map(\.label), ["partial", "missing"])
+        XCTAssertEqual(records.first?.trashProgress, TrashProgress(total: 3, removed: 1))
+        XCTAssertNil(records.first?.trashPath)
+        XCTAssertTrue(records.last?.trashProgress?.locationUnknown == true)
+        XCTAssertNil(records.last?.trashProgress?.removed)
+        XCTAssertFalse(cleaner().resume())
+    }
+
     func testPartiallyReadTrashFolderCannotBeDeletedEvenFromAnOlderScan() throws {
         try XCTSkipIf(geteuid() == 0)
         let hidden = url("home/.Trash/archive/private")

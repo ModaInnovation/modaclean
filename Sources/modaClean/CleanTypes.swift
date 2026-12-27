@@ -271,12 +271,14 @@ struct Progress: Equatable {
     var finished = 0
     var current = ""
     var erasing = false
+    var stopping = false
     var stage: RescueStage?
 }
 
 struct Report {
     var rescued: CleanRecord?
     var done: [CleanRecord] = []
+    var partial: [CleanRecord] = []
     var skipped: [(item: Item, why: String)] = []
     var before = Disk()
     var after = Disk()

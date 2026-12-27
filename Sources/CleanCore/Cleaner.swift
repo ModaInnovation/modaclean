@@ -51,6 +51,8 @@ public struct CleanRecord: Codable, Identifiable, Sendable, Equatable {
     public var source: CleanSource? = nil
     /// Shared by everything one uninstall moved, so it can be put back together.
     public var batch: UUID? = nil
+    /// Present while a permanent deletion is pending or when some entries remain.
+    public var trashProgress: TrashProgress?
 
     public init(
         id: UUID = UUID(),
@@ -99,6 +101,7 @@ public enum SkipReason: Equatable, Sendable {
 
 public enum CleanOutcome: Equatable, Sendable {
     case done(CleanRecord)
+    case partial(CleanRecord)
     case skipped(SkipReason)
     case failed(String)
 }
@@ -138,6 +141,10 @@ public final class Cleaner: @unchecked Sendable {
     var devRescanPasses = 0
     private var batchedFresh: [String: Item]?
     private let leftovers: [URL]
+    private let interruptedTrash: [CleanRecord]
+    var removeTrashEntry: (Int32, String, Bool) -> Int32 = { parent, name, directory in
+        unlinkat(parent, name, directory ? AT_REMOVEDIR : 0)
+    }
 
     public static let defaultSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("modaClean")
 
@@ -170,6 +177,7 @@ public final class Cleaner: @unchecked Sendable {
         self.support = canonicalSupport
         self.trash = trash
         home = Scanner.canonical(options.home)
+        interruptedTrash = History(canonicalSupport).load().filter { $0.trashProgress != nil && $0.trashPath != nil }
         leftovers = ["Removing", "Working"].flatMap { name in
             (try? FileManager.default.contentsOfDirectory(at: canonicalSupport.appendingPathComponent(name), includingPropertiesForKeys: nil)) ?? []
         }
@@ -205,12 +213,23 @@ public final class Cleaner: @unchecked Sendable {
         let selected = items.filter { !$0.hasAncestor(in: folders) }
         prepareDevRescan(selected)
         defer { batchedFresh = nil }
-        let outcomes = selected.compactMap { item -> CleanOutcome? in
-            if isStopped { return nil }
+        var interrupted = false
+        let outcomes = selected.map { item -> CleanOutcome in
+            if interrupted || isStopped || Task.isCancelled {
+                onEvent(.finished(item, .failed("cancelled")))
+                return .failed("cancelled")
+            }
             onEvent(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
             let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots)
-            if case .done(let record) = outcome { History(support).append(record) }
+            switch outcome {
+            case .done(let record): History(support).append(record)
+            case .partial(let record):
+                History(support).append(record)
+                interrupted = true
+            case .failed: interrupted = item.isPermanentTrashDelete
+            case .skipped: break
+            }
             onEvent(.finished(item, outcome))
             return outcome
         }
@@ -242,16 +261,17 @@ public final class Cleaner: @unchecked Sendable {
     private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String]) -> CleanOutcome {
         if isStopped { return .failed("cancelled") }
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
-        if let reason = check(item, customRoots: customRoots) { return .skipped(reason) }
+        let removal = item.isPermanentTrashDelete ? TrashRemoval(item) : nil
+        if let reason = check(item, customRoots: customRoots, trashRemoval: removal) { return .skipped(reason) }
         if isStopped { return .failed("cancelled") }
         do {
-            if item.isPermanentTrashDelete {
-                return .done(try erase(item, method: .deletedFromTrash, source: .macJunk))
+            if let removal {
+                return try deleteFromTrash(item, removal: removal)
             }
             let supportDevice = Identity(support.deletingLastPathComponent().path)?.device
             let itemDevice = Identity(item.path)?.device
             if item.isDisposable, let supportDevice, itemDevice == supportDevice {
-                return .done(try erase(item, method: .erased, source: source))
+                return .done(try erase(item, source: source))
             }
             return .done(try discard(item, source: source))
         } catch let error as CleanFailure {
@@ -262,7 +282,7 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     /// Final pre-clean verification. Nil means the item still matches what the user approved.
-    func check(_ item: Item, customRoots: [String] = []) -> SkipReason? {
+    func check(_ item: Item, customRoots: [String] = [], trashRemoval: TrashRemoval? = nil) -> SkipReason? {
         guard let identity = Identity(item.path) else { return .missing }
         guard item.inode != 0, identity.inode == item.inode else { return .changed }
         if let expectedDevice = item.device, Int32(identity.device) != expectedDevice { return .changed }
@@ -351,10 +371,12 @@ public final class Cleaner: @unchecked Sendable {
             }
             return nil
         case .trashItem:
-            guard item.isPermanentTrashDelete, !identity.isLocked else { return .notAllowed }
+            guard item.isPermanentTrashDelete else { return .notAllowed }
+            let removal = trashRemoval ?? TrashRemoval(item)
+            guard removal.include(item.path, inode: item.inode) else { return .changed }
             if let proc = Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path) { return .usedBy(proc) }
             if identity.isDirectory {
-                let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader, forTrashRemoval: true)
+                let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader, trashRemoval: removal)
                 guard !fresh.hasSymlinkEscape else { return .notAllowed }
                 guard fresh.unreadable == 0, !fresh.hasLocked else { return .changed }
                 let freshMod = fresh.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(fresh.newest)) : identity.modified
@@ -592,47 +614,58 @@ public final class Cleaner: @unchecked Sendable {
 
     // MARK: - Direct Erasure
 
-    private var staging: URL { support.appendingPathComponent("Removing") }
+    var staging: URL { support.appendingPathComponent("Removing") }
 
-    private func erase(_ item: Item, method: CleanRecord.Method, source: CleanSource) throws -> CleanRecord {
+    private func erase(_ item: Item, source: CleanSource) throws -> CleanRecord {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let id = UUID().uuidString, pending = staging.appendingPathComponent("pending-" + id).path, ready = staging.appendingPathComponent("erase-" + id).path
+        let id = UUID()
+        let pending = staging.appendingPathComponent("pending-" + id.uuidString).path
+        let ready = staging.appendingPathComponent("erase-" + id.uuidString).path
         let folder = (item.path as NSString).deletingLastPathComponent
         var before = stat()
         let known = stat(folder, &before) == 0
-        let fromTrash = method == .deletedFromTrash
-        try Self.move(item.path, pending, allowPermissionChanges: !fromTrash)
+        try Self.move(item.path, pending)
         guard Identity(pending)?.inode == item.inode else {
-            try? Self.move(pending, item.path, allowPermissionChanges: !fromTrash)
+            try? Self.move(pending, item.path)
             throw CleanFailure(message: "changed")
         }
-        if fromTrash {
-            // Keep Trash in pending so an interrupted deletion can never resume as a forced cache erase.
-            Self.remove(pending, allowPermissionChanges: false, isStopped: { self.isStopped })
-            var remaining = stat()
-            guard lstat(pending, &remaining) != 0, errno == ENOENT else {
-                try? Self.move(pending, item.path, allowPermissionChanges: false)
-                throw CleanFailure(message: isStopped ? "cancelled" : "denied")
-            }
-        } else {
-            try Self.move(pending, ready)
-            if known {
-                var times = [before.st_atimespec, before.st_mtimespec]
-                utimensat(AT_FDCWD, folder, &times, 0)
-            }
-            eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
+        try Self.move(pending, ready)
+        if known {
+            var times = [before.st_atimespec, before.st_mtimespec]
+            utimensat(AT_FDCWD, folder, &times, 0)
         }
-        return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: method, inode: item.inode, source: source)
+        eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
+        return CleanRecord(id: id, path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .erased, inode: item.inode, source: source)
     }
 
-    public func resume() {
+    @discardableResult
+    public func resume() -> Bool {
+        let recovered = recoverTrash(interruptedTrash)
+        var recoveredTrash = !recovered.isEmpty
+        let history = History(support).load()
         for folder in leftovers {
-            if folder.lastPathComponent.hasPrefix("pending-") {
-                _ = try? trash(folder)
-            } else {
+            if recovered.contains(folder.path) || Self.verifyNoSymlinkAncestors(of: folder.path) != 0 { continue }
+            if folder.deletingLastPathComponent().path != staging.path {
                 Self.eraseTree(folder.path, isStopped: { self.isStopped })
+                continue
+            }
+            // Older releases used erase-* for both caches and Trash. Only resume a proven cache erase.
+            guard let id = Identity(folder.path), !id.isSymlink else { continue }
+            let record = history.last { $0.inode == id.inode }
+            if let record, record.method == .erased, record.kind != .trashItem,
+               folder.lastPathComponent == "erase-" + record.id.uuidString {
+                Self.eraseTree(folder.path, isStopped: { self.isStopped })
+            } else if var record, record.kind == .trashItem, record.method == .deletedFromTrash,
+                      folder.lastPathComponent.hasPrefix("erase-") {
+                record.trashPath = folder.path
+                record.trashProgress = TrashProgress(total: nil, removed: nil)
+                recoverTrash([record])
+                recoveredTrash = true
+            } else {
+                _ = try? trash(folder)
             }
         }
+        return recoveredTrash
     }
 
     /// Returns true when `item` will be erased directly rather than moved to Trash.
@@ -789,7 +822,7 @@ public final class Cleaner: @unchecked Sendable {
            Identity(source)?.isSymlink == false,
            Identity(target) == nil {
             if retryTransient({ renamex_np(source, target, UInt32(RENAME_EXCL)) }) == 0 { return }
-            if errno == ENOTSUP, Identity(target) == nil, retryTransient({ rename(source, target) }) == 0 { return }
+            if allowPermissionChanges, errno == ENOTSUP, Identity(target) == nil, retryTransient({ rename(source, target) }) == 0 { return }
             throw CleanFailure(message: String(cString: strerror(errno)))
         }
         throw CleanFailure(message: String(cString: strerror(originalErrno)))
@@ -825,7 +858,7 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     /// Deletes physically without following symlinks or crossing devices.
-    private static func remove(_ path: String, allowPermissionChanges: Bool = true, isStopped: () -> Bool = { false }) {
+    private static func remove(_ path: String, isStopped: () -> Bool = { false }) {
         guard let start = strdup(path) else { return }
         defer { free(start) }
         var roots: [UnsafeMutablePointer<CChar>?] = [start, nil]
@@ -836,19 +869,15 @@ public final class Cleaner: @unchecked Sendable {
             let target = entry.pointee.fts_accpath!
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
-                guard allowPermissionChanges else { continue }
                 if entry.pointee.fts_statp.pointee.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(target, 0) }
                 if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
             case FTS_DP:
-                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, allowPermissionChanges, errno == EPERM {
+                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, errno == EPERM {
                     lchflags(target, 0)
                     _ = retryTransient(isStopped: isStopped, { rmdir(target) })
                 }
-            case FTS_DNR, FTS_ERR, FTS_NS:
-                if !allowPermissionChanges { return }
-                fallthrough
             default:
-                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || !allowPermissionChanges || errno != EPERM { continue }
+                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || errno != EPERM { continue }
                 let info = entry.pointee.fts_statp.pointee
                 let other = info.st_nlink > 1 && info.st_mode & S_IFMT == S_IFREG ? open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
                 lchflags(target, 0)
@@ -1006,23 +1035,28 @@ public struct History: Sendable {
         return (try? JSONDecoder().decode([CleanRecord].self, from: data)) ?? []
     }
 
-    func append(_ record: CleanRecord) { change { $0.removeAll { $0.id == record.id }; $0.append(record) } }
+    @discardableResult
+    func append(_ record: CleanRecord) -> Bool { change { $0.removeAll { $0.id == record.id }; $0.append(record) } }
     func remove(_ id: UUID) { change { $0.removeAll { $0.id == id } } }
 
     func markRestored(_ id: UUID) {
         change { records in if let index = records.firstIndex(where: { $0.id == id }) { records[index].restored = true } }
     }
 
-    private func change(_ body: (inout [CleanRecord]) -> Void) {
+    @discardableResult
+    private func change(_ body: (inout [CleanRecord]) -> Void) -> Bool {
         Self.lock.withLock {
             var records = load()
             if records.isEmpty, FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.copyItem(at: url, to: url.appendingPathExtension("unreadable")) }
             body(&records)
-            let old = records.dropLast(Self.limit).filter { $0.archive != nil && !$0.restored }
-            guard let data = try? JSONEncoder().encode(old + records.suffix(Self.limit)) else { return }
+            let old = records.dropLast(Self.limit).filter {
+                ($0.archive != nil && !$0.restored) || ($0.trashProgress != nil && $0.trashPath != nil)
+            }
+            guard let data = try? JSONEncoder().encode(old + records.suffix(Self.limit)) else { return false }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? data.write(to: url, options: .atomic)
+            guard (try? data.write(to: url, options: .atomic)) != nil else { return false }
             chmod(url.path, 0o600)
+            return true
         }
     }
 }
