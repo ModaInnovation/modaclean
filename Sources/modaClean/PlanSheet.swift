@@ -62,7 +62,9 @@ struct PlanSheet: View {
         .background(ModaTheme.surfaceWindow)
         .tint(ModaTheme.accentFill)
         .interactiveDismissDisabled(model.working)
-        .onDisappear { model.dismissReport() }
+        .onChange(of: model.working) {
+            if !model.working && model.report == nil { dismiss() }
+        }
     }
 
     @ViewBuilder private var confirm: some View {
@@ -87,7 +89,7 @@ struct PlanSheet: View {
 
     // MARK: - Progress
 
-    @ViewBuilder private func running(_ progress: Progress) -> some View {
+    @ViewBuilder private func running(_ progress: CleanupProgress) -> some View {
         if case .rescue(let item) = plan {
             Text(tr("正在保全「\(Wording.title(item))」", "Saving “\(Wording.title(item))”")).font(.system(size: 17, weight: .semibold))
             ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
@@ -99,23 +101,47 @@ struct PlanSheet: View {
             }
             Text(tr("核对通过之前，原文件夹不会动。", "The original stays put until the backup is proven good.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
         } else {
-            Text(progress.erasing ? tr("正在释放空间", "Freeing up space") : isUninstall ? tr("正在卸载", "Uninstalling") : tr("正在清理", "Cleaning")).font(.system(size: 17, weight: .semibold))
-            ProgressView(value: Double(progress.finished), total: Double(max(1, progress.total))).tint(ModaTheme.accentFill)
             HStack {
-                Text(progress.erasing ? tr("正在整理清理结果。", "Finishing cleanup.") : progress.current).lineLimit(1).truncationMode(.middle)
+                Text(isUninstall ? tr("正在卸载", "Uninstalling") : progress.title)
+                    .font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Text("\(progress.finished) / \(progress.total)").monospacedDigit()
+                Text(Wording.duration(progress.elapsed)).font(ModaTypography.caption).monospacedDigit()
             }
-            .font(ModaTypography.caption)
-            .foregroundStyle(ModaTheme.quiet)
-            HStack {
-                Spacer()
-                if progress.stopping {
-                    Text(tr("正在停止，当前项目处理完后将停止清理。", "Stopping after the current item."))
-                        .font(ModaTypography.caption)
+            if let left = progress.remaining, left > max(1, progress.removed / 100), !progress.stopping {
+                ProgressView(value: Double(progress.removed), total: Double(progress.removed + left))
+            } else {
+                ProgressView().progressViewStyle(.linear)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(progress.detail).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if progress.total > 0 && progress.finished < progress.total {
+                        Text(tr("已处理 \(progress.finished)／\(progress.total) 项", "\(progress.finished) of \(progress.total) items processed"))
+                    }
                 }
-                Button(tr("停止", "Stop")) { model.stop() }.buttonStyle(ActionStyle()).disabled(progress.erasing || progress.stopping).keyboardShortcut(.cancelAction)
+                if progress.pending > 0 || progress.removed > 0 {
+                    HStack {
+                        Text(progress.files)
+                        Spacer()
+                        if progress.speed > 0 { Text(tr("\(progress.speed) 个／秒", "\(progress.speed) files/s")) }
+                        if let eta = progress.eta { Text(tr("约需 \(Wording.duration(eta))", "About \(Wording.duration(eta)) left")) }
+                    }
+                }
+                if progress.trashed + progress.skipped + progress.failed > 0 {
+                    Text(tr("移到废纸篓 \(progress.trashed) 项 · 跳过 \(progress.skipped) 项 · 未完成 \(progress.failed) 项",
+                            "\(progress.trashed) moved to Trash · \(progress.skipped) skipped · \(progress.failed) incomplete"))
+                }
             }
+            .font(ModaTypography.caption).monospacedDigit().foregroundStyle(ModaTheme.quiet)
+        }
+        HStack {
+            if progress.stopping {
+                Text(progress.stoppingDetail).font(ModaTypography.caption)
+            }
+            Spacer()
+            Button(tr("后台运行", "Run in Background")) { dismiss() }.buttonStyle(ActionStyle())
+            Button(tr("停止", "Stop")) { model.stop() }.buttonStyle(ActionStyle()).disabled(progress.stopping).keyboardShortcut(.cancelAction)
         }
     }
 
@@ -135,6 +161,13 @@ struct PlanSheet: View {
     // MARK: - Finished
 
     @ViewBuilder private func finished(_ report: Report) -> some View {
+        if report.stopped {
+            Text(tr("已停止", "Stopped")).font(.system(size: 17, weight: .semibold))
+        }
+        if report.historyFailed {
+            Text(tr("部分清理记录未能保存。请核对暂存目录和废纸篓。", "Some records couldn’t be saved. Check temporary storage and Trash."))
+                .foregroundStyle(ModaTheme.danger)
+        }
         if let record = report.rescued {
             SymbolTile(symbol: "checkmark.shield", verdict: .safe, size: 44)
             VStack(alignment: .leading, spacing: 4) {
@@ -143,9 +176,9 @@ struct PlanSheet: View {
                     .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
             }
             Text(tr("清空废纸篓后腾出 \(Wording.size(record.freed))，已扣除备份。", "Emptying the Trash frees \(Wording.size(record.freed)), not counting the backup.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-        } else if report.done.isEmpty {
+        } else if report.done.isEmpty && report.partial.isEmpty {
             SymbolTile(symbol: "hand.raised", verdict: .review, size: 44)
-            if report.partial.isEmpty {
+            if !report.stopped {
                 Text(tr("什么都没有动", "Nothing was changed")).font(.system(size: 17, weight: .semibold))
             }
         } else if case .uninstall(let app) = plan {
@@ -157,14 +190,19 @@ struct PlanSheet: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text(tr("已腾出", "Freed")).font(.system(size: 13, weight: .medium)).foregroundStyle(ModaTheme.quiet)
-                Text(Wording.size(report.erased)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(Verdict.safe.color)
-                Text(tr("清理了 \(report.done.count) 项。可用空间从 \(Wording.size(report.before.free)) 变成 \(Wording.size(report.after.free))。", "Cleaned \(report.done.count) items. Free space went from \(Wording.size(report.before.free)) to \(Wording.size(report.after.free))."))
-                    .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
+                if report.erased > 0 {
+                    Text(tr("已完整删除的项目（估算大小）", "Completed deletions (estimated size)")).font(.system(size: 13, weight: .medium)).foregroundStyle(ModaTheme.quiet)
+                    Text(Wording.size(report.erased)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(Verdict.safe.color)
+                }
+                Text(tr("已完成 \(report.done.count) 项，本次删除 \(report.removed) 个文件。", "\(report.done.count) items completed · \(report.removed) files deleted this run"))
+                if report.before.total > 0 && report.after.total > 0 {
+                    Text(tr("系统盘可用空间：\(Wording.size(report.before.free)) → \(Wording.size(report.after.free))", "Available on startup disk: \(Wording.size(report.before.free)) → \(Wording.size(report.after.free))"))
+                        .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
+                }
             }
-            if report.trashed > 0 {
+            if report.done.contains(where: { $0.method == .trashed }) {
                 ModaInlineBanner(
-                    message: tr("还有 \(Wording.size(report.trashed)) 在废纸篓里，清空后才会腾出。", "\(Wording.size(report.trashed)) more is in the Trash and is freed once you empty it."),
+                    message: tr("约 \(Wording.size(report.trashed)) 已移到废纸篓，清空后才会腾出。", "About \(Wording.size(report.trashed)) moved to Trash. Empty Trash to reclaim that space."),
                     actionTitle: tr("打开废纸篓", "Open Trash"),
                     onAction: openTrash
                 )
@@ -176,11 +214,14 @@ struct PlanSheet: View {
             }
         }
         if !report.partial.isEmpty {
-            Text(tr("废纸篓清理未完成", "Trash cleanup incomplete")).font(.system(size: 17, weight: .semibold))
+            Text(tr("尚有 \(report.partial.count) 项未完成", "Incomplete items · \(report.partial.count)")).font(.system(size: 17, weight: .semibold))
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(report.partial) { record in
-                        if let progress = record.trashProgress {
+                        if let progress = record.eraseProgress {
+                            Text(Wording.title(record)).lineLimit(1).truncationMode(.middle)
+                            Text(Wording.eraseProgress(progress)).foregroundStyle(ModaTheme.quiet)
+                        } else if let progress = record.trashProgress {
                             Text(Wording.title(record)).lineLimit(1).truncationMode(.middle)
                             Text(Wording.trashProgress(progress)).foregroundStyle(ModaTheme.danger)
                             if progress.locationUnknown {
@@ -196,12 +237,14 @@ struct PlanSheet: View {
                 .font(ModaTypography.body)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 150)
+            .frame(maxHeight: 112)
             .fixedSize(horizontal: false, vertical: true)
         }
         if !report.skipped.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text(tr("跳过了 \(report.skipped.count) 项", "Skipped \(report.skipped.count)")).font(.system(size: 13, weight: .semibold))
+                let skipped = report.skipped.count - report.failed - report.cancelled
+                Text(tr("跳过 \(skipped) 项 · 失败 \(report.failed) 项 · 取消 \(report.cancelled) 项",
+                        "\(skipped) skipped · \(report.failed) failed · \(report.cancelled) cancelled")).font(.system(size: 13, weight: .semibold))
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(report.skipped, id: \.item.path) { skipped in
@@ -214,14 +257,14 @@ struct PlanSheet: View {
                         }
                     }
                 }
-                .frame(maxHeight: 150)
+                .frame(maxHeight: 100)
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
         Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
         HStack {
             Spacer()
-            Button(tr("完成", "Done")) { dismiss() }.buttonStyle(ActionStyle(prominent: true)).keyboardShortcut(.defaultAction)
+            Button(tr("完成", "Done")) { dismiss(); model.dismissReport() }.buttonStyle(ActionStyle(prominent: true)).keyboardShortcut(.defaultAction)
         }
     }
 
@@ -234,7 +277,7 @@ struct PlanSheet: View {
         let review = normalChosen.filter { $0.verdict == .review }.count
 
         VStack(alignment: .leading, spacing: 4) {
-            Text(tr("将腾出", "This frees")).font(.system(size: 13, weight: .medium)).foregroundStyle(ModaTheme.quiet)
+            Text(tr("预计可腾出", "Estimated reclaimable space")).font(.system(size: 13, weight: .medium)).foregroundStyle(ModaTheme.quiet)
             Text(Wording.size(model.selected.freed)).font(.system(size: 32, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(trashPermanent.isEmpty ? Verdict.safe.color : ModaTheme.danger)
             Text(tr("动手前每一项都会再检查一遍，有变化的自动跳过。", "Each item is checked again right before it goes. Anything that changed is skipped.")).font(ModaTypography.body).foregroundStyle(ModaTheme.quiet)
         }

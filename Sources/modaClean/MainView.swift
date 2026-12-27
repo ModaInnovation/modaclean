@@ -78,7 +78,10 @@ struct MainView: View {
                         list
                     }
                 }
-                if showsFooter {
+                if model.progress != nil || model.report != nil {
+                    Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
+                    CleanupStatus(model: model) { sheet = model.activePlan }
+                } else if showsFooter {
                     Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                     footer
                 }
@@ -97,6 +100,7 @@ struct MainView: View {
                     }
                 }
                 .frame(width: 280)
+                .disabled(model.working || model.report != nil)
             }
         }
         .foregroundStyle(ModaTheme.textPrimary)
@@ -309,7 +313,7 @@ struct MainView: View {
                         ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes")
                         : hasTrashPermanent
                             ? tr("包含废纸篓永久删除项 · \(Wording.size(model.selected.freed))", "Includes permanent Trash delete · \(Wording.size(model.selected.freed))")
-                            : tr("可腾出 \(Wording.size(model.selected.freed))", "Frees \(Wording.size(model.selected.freed))")
+                            : tr("预计可腾出 \(Wording.size(model.selected.freed))", "Estimated \(Wording.size(model.selected.freed))")
                 )
                 .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
                 .foregroundStyle(hasTrashPermanent ? ModaTheme.danger : ModaTheme.textPrimary)
@@ -318,10 +322,38 @@ struct MainView: View {
             Spacer()
             Button(tr("清理…", "Clean…")) { sheet = .clean }
                 .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
+                .disabled(model.working || model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
                 .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal, model.page == .overview || model.page == .history ? ModaSettingsLayout.contentInset : 18)
+        .frame(height: 54)
+    }
+}
+
+private struct CleanupStatus: View {
+    let model: CleanModel
+    let open: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let progress = model.progress {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(progress.title).font(.system(size: 13, weight: .semibold))
+                    Text(progress.removed > 0 ? progress.files : progress.detail)
+                        .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Button(tr("查看", "Details"), action: open).buttonStyle(ActionStyle(size: .small))
+                Button(tr("停止", "Stop")) { model.stop() }.buttonStyle(ActionStyle(size: .small)).disabled(progress.stopping)
+            } else {
+                Text(model.report?.stopped == true ? tr("清理已停止", "Cleanup stopped") : tr("清理结果", "Cleanup results"))
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button(tr("查看结果", "View Results"), action: open).buttonStyle(ActionStyle(prominent: true, size: .small))
+            }
+        }
+        .padding(.horizontal, 16)
         .frame(height: 54)
     }
 }
@@ -600,7 +632,7 @@ private struct Sidebar: View {
                 IconAction(
                     title: model.scannedAt == nil ? tr("开始扫描（⌘R）", "Start Scan (⌘R)") : tr("重新扫描（⌘R）", "Scan again (⌘R)"),
                     symbol: model.scannedAt == nil ? "play.circle" : "arrow.clockwise"
-                ) { model.rescan() }
+                ) { model.rescan() }.disabled(model.working)
             }
         }
         .padding(.leading, 8)

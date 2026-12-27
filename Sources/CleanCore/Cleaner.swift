@@ -53,6 +53,7 @@ public struct CleanRecord: Codable, Identifiable, Sendable, Equatable {
     public var batch: UUID? = nil
     /// Present while a permanent deletion is pending or when some entries remain.
     public var trashProgress: TrashProgress?
+    public var eraseProgress: EraseProgress?
 
     public init(
         id: UUID = UUID(),
@@ -109,7 +110,12 @@ public enum CleanOutcome: Equatable, Sendable {
 public enum RescueStage: Int, Sendable, CaseIterable { case packing, verifying, moving }
 
 public enum CleanEvent: Sendable {
+    case preflight(items: Int, files: Int)
     case started(Item)
+    case staged(Item)
+    case deleting(Item, RemovalCounter)
+    case historyFailed
+    case recoveredTrash
     case finished(Item, CleanOutcome)
     /// All targets have been moved aside and background deletion is finishing.
     case erasing
@@ -131,6 +137,7 @@ public final class Cleaner: @unchecked Sendable {
     var archiver = "/usr/bin/aa"
     var siblingStageOverride = false
     private let eraser = OperationQueue()
+    let operationLock = NSLock()
     let stopped = Atomic(false)
     var isStopped: Bool { stopped.load(ordering: .sequentiallyConsistent) }
     let activeLock = NSLock()
@@ -140,7 +147,8 @@ public final class Cleaner: @unchecked Sendable {
     /// How many `Scanner` passes `clean` ran for Dev re-verification. Tests assert this stays 1 for a multi-item batch.
     var devRescanPasses = 0
     private var batchedFresh: [String: Item]?
-    private let leftovers: [URL]
+    private let leftovers: [(URL, Identity)]
+    public var needsRecovery: Bool { !leftovers.isEmpty || !interruptedTrash.isEmpty }
     private let interruptedTrash: [CleanRecord]
     var removeTrashEntry: (Int32, String, Bool) -> Int32 = { parent, name, directory in
         unlinkat(parent, name, directory ? AT_REMOVEDIR : 0)
@@ -180,7 +188,7 @@ public final class Cleaner: @unchecked Sendable {
         interruptedTrash = History(canonicalSupport).load().filter { $0.trashProgress != nil && $0.trashPath != nil }
         leftovers = ["Removing", "Working"].flatMap { name in
             (try? FileManager.default.contentsOfDirectory(at: canonicalSupport.appendingPathComponent(name), includingPropertiesForKeys: nil)) ?? []
-        }
+        }.compactMap { url in Identity(url.path).map { (url, $0) } }
         eraser.maxConcurrentOperationCount = 2
         eraser.qualityOfService = .utility
     }
@@ -194,6 +202,8 @@ public final class Cleaner: @unchecked Sendable {
         customRoots: [String] = [],
         onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }
     ) -> [CleanOutcome] {
+        guard operationLock.try() else { return items.map { _ in .failed("busy") } }
+        defer { operationLock.unlock() }
         stopped.store(false, ordering: .sequentiallyConsistent)
         gitSession.reset()
         devRescanPasses = 0
@@ -211,31 +221,53 @@ public final class Cleaner: @unchecked Sendable {
         let effectiveRoots = Array(Set(options.customRoots + customRoots)).map(Scanner.canonical)
         let folders = Set(items.map(\.path))
         let selected = items.filter { !$0.hasAncestor(in: folders) }
-        prepareDevRescan(selected)
+        // Keep at most one waiting item per active worker. A stop should leave the
+        // rest in place, without rewriting history for an entire staged backlog.
+        let slots = DispatchSemaphore(value: 2 * eraser.maxConcurrentOperationCount)
+        let results = Mutex(Array<CleanOutcome?>(repeating: nil, count: selected.count))
+        let events = NSLock()
+        @Sendable func emit(_ event: CleanEvent) { events.withLock { onEvent(event) } }
+        @Sendable func finish(_ index: Int, _ outcome: CleanOutcome) {
+            results.withLock { $0[index] = outcome }
+            emit(.finished(selected[index], outcome))
+        }
+        emit(.preflight(items: selected.count, files: 0))
+        if !Task.isCancelled && !isStopped {
+            prepareDevRescan(selected) { files in emit(.preflight(items: selected.count, files: files)) }
+        }
         defer { batchedFresh = nil }
         var interrupted = false
-        let outcomes = selected.map { item -> CleanOutcome in
+        for (index, item) in selected.enumerated() {
             if interrupted || isStopped || Task.isCancelled {
-                onEvent(.finished(item, .failed("cancelled")))
-                return .failed("cancelled")
+                finish(index, .failed("cancelled"))
+                continue
             }
-            onEvent(.started(item))
+            slots.wait()
+            emit(.started(item))
             let resolvedSource = source ?? Self.inferSource(for: item)
-            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots)
+            let outcome = cleanOne(item, source: resolvedSource, customRoots: effectiveRoots, emit: emit) { staged in
+                var target = item
+                target.files = staged.eraseProgress?.total ?? 0
+                emit(.staged(target))
+                self.eraser.addOperation {
+                    defer { slots.signal() }
+                    finish(index, self.erase(staged, item: item, emit: emit))
+                }
+            }
+            guard let outcome else { continue }
+            slots.signal()
             switch outcome {
-            case .done(let record): History(support).append(record)
-            case .partial(let record):
-                History(support).append(record)
-                interrupted = true
-            case .failed: interrupted = item.isPermanentTrashDelete
+            case .done(let record), .partial(let record):
+                if !History(support).append(record) { emit(.historyFailed) }
+                if case .partial = outcome { interrupted = true }
+            case .failed(let reason): interrupted = item.isPermanentTrashDelete || reason == "history"
             case .skipped: break
             }
-            onEvent(.finished(item, outcome))
-            return outcome
+            finish(index, outcome)
         }
-        onEvent(.erasing)
+        emit(.erasing)
         eraser.waitUntilAllOperationsAreFinished()
-        return outcomes
+        return results.withLock { $0.map { $0 ?? .failed("cancelled") } }
     }
 
     public func stop() {
@@ -258,7 +290,9 @@ public final class Cleaner: @unchecked Sendable {
         }
     }
 
-    private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String]) -> CleanOutcome {
+    /// Staged items finish on the eraser queue, all other outcomes are synchronous.
+    private func cleanOne(_ item: Item, source: CleanSource, customRoots: [String],
+                          emit: @escaping @Sendable (CleanEvent) -> Void, enqueue: (CleanRecord) -> Void) -> CleanOutcome? {
         if isStopped { return .failed("cancelled") }
         guard item.verdict == .safe || item.verdict == .review else { return .skipped(.notAllowed) }
         let removal = item.isPermanentTrashDelete ? TrashRemoval(item) : nil
@@ -266,12 +300,15 @@ public final class Cleaner: @unchecked Sendable {
         if isStopped { return .failed("cancelled") }
         do {
             if let removal {
-                return try deleteFromTrash(item, removal: removal)
+                return try deleteFromTrash(item, removal: removal, emit: emit)
             }
             let supportDevice = Identity(support.deletingLastPathComponent().path)?.device
             let itemDevice = Identity(item.path)?.device
             if item.isDisposable, let supportDevice, itemDevice == supportDevice {
-                return .done(try erase(item, source: source))
+                let record = try stage(item, source: source, device: supportDevice)
+                if record.eraseProgress?.issue != nil { return .partial(record) }
+                enqueue(record)
+                return nil
             }
             return .done(try discard(item, source: source))
         } catch let error as CleanFailure {
@@ -444,17 +481,18 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     /// One targeted `Scanner` pass over every selected Dev item, instead of N independent rescans.
-    private func prepareDevRescan(_ items: [Item]) {
+    private func prepareDevRescan(_ items: [Item], progress: @escaping @Sendable (Int) -> Void) {
         let targets = items.filter(needsDevRescan)
         guard !targets.isEmpty else {
             batchedFresh = [:]
             return
         }
         devRescanPasses += 1
-        guard let result = rescan(targets, cancellable: true) else {
+        guard let result = rescan(targets, cancellable: true, progress: progress) else {
             batchedFresh = [:]
             return
         }
+        progress(result.stats.files)
         batchedFresh = Dictionary(result.items.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
     }
 
@@ -494,7 +532,7 @@ public final class Cleaner: @unchecked Sendable {
         rescan([item], cancellable: cancellable)
     }
 
-    func rescan(_ items: [Item], cancellable: Bool = false) -> ScanResult? {
+    func rescan(_ items: [Item], cancellable: Bool = false, progress: @escaping @Sendable (Int) -> Void = { _ in }) -> ScanResult? {
         var options = options
         options.targets = items.map { item in
             guard item.kind == .folderItem else { return item }
@@ -503,7 +541,7 @@ public final class Cleaner: @unchecked Sendable {
             return proxy
         }
         guard cancellable else { return Scanner(options: options).run() }
-        let scanner = Scanner(options: options)
+        let scanner = Scanner(options: options) { if case .progress(let stats) = $0 { progress(stats.files) } }
         let registered = activeLock.withLock { () -> Bool in
             if isStopped { return false }
             activeScanner = scanner
@@ -616,7 +654,7 @@ public final class Cleaner: @unchecked Sendable {
 
     var staging: URL { support.appendingPathComponent("Removing") }
 
-    private func erase(_ item: Item, source: CleanSource) throws -> CleanRecord {
+    private func stage(_ item: Item, source: CleanSource, device: dev_t) throws -> CleanRecord {
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let id = UUID()
         let pending = staging.appendingPathComponent("pending-" + id.uuidString).path
@@ -624,47 +662,111 @@ public final class Cleaner: @unchecked Sendable {
         let folder = (item.path as NSString).deletingLastPathComponent
         var before = stat()
         let known = stat(folder, &before) == 0
-        try Self.move(item.path, pending)
-        guard Identity(pending)?.inode == item.inode else {
-            try? Self.move(pending, item.path)
+        guard Self.verifyNoSymlinkAncestors(of: pending) == 0,
+              Self.verifyNoSymlinkTarget(item.path, expectedInode: item.inode, expectedDevice: device) == 0 else {
             throw CleanFailure(message: "changed")
         }
-        try Self.move(pending, ready)
+        var record = CleanRecord(id: id, path: item.path, kind: item.kind, label: item.label, freed: 0,
+                                 method: .erased, inode: item.inode, source: source)
+        let fresh = batchedFresh?[item.path]
+        let total = fresh?.files ?? item.files
+        record.eraseProgress = EraseProgress(device: device, estimate: fresh?.freed ?? item.freed, total: total > 0 ? total : nil)
+        try Self.move(item.path, pending)
+        var staged = pending
+        do {
+            guard Self.verifyNoSymlinkTarget(pending, expectedInode: item.inode, expectedDevice: device) == 0 else {
+                throw CleanFailure(message: "changed")
+            }
+            try Self.move(pending, ready)
+            staged = ready
+            guard History(support).append(record) else { throw CleanFailure(message: "history") }
+        } catch {
+            guard Self.verifyNoSymlinkTarget(staged, expectedInode: item.inode, expectedDevice: device) == 0,
+                  (try? Self.move(staged, item.path, allowPermissionChanges: false)) != nil else {
+                record.eraseProgress?.issue = .unknown
+                return record
+            }
+            throw error
+        }
         if known {
             var times = [before.st_atimespec, before.st_mtimespec]
             utimensat(AT_FDCWD, folder, &times, 0)
         }
-        eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
-        return CleanRecord(id: id, path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: .erased, inode: item.inode, source: source)
+        return record
+    }
+
+    private func erase(_ staged: CleanRecord, item: Item, emit: @Sendable (CleanEvent) -> Void) -> CleanOutcome {
+        let path = staging.appendingPathComponent("erase-" + staged.id.uuidString).path
+        let counter = RemovalCounter()
+        emit(.deleting(item, counter))
+        var record = staged
+        guard var progress = staged.eraseProgress else { return .failed("history") }
+        progress.issue = Self.eraseTree(path, inode: staged.inode, device: progress.device, counter: counter, isStopped: { self.isStopped })
+        progress.removed += counter.removed
+        if progress.issue == nil {
+            record.eraseProgress = nil
+            record.freed = progress.estimate
+        } else {
+            record.eraseProgress = progress
+        }
+        guard History(support).append(record) else {
+            emit(.historyFailed)
+            progress.issue = .history
+            record.eraseProgress = progress
+            record.freed = 0
+            return .partial(record)
+        }
+        return progress.issue == nil ? .done(record) : .partial(record)
     }
 
     @discardableResult
-    public func resume() -> Bool {
+    public func resume(onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }) -> Bool {
+        guard operationLock.try() else { return false }
+        defer { operationLock.unlock() }
         let recovered = recoverTrash(interruptedTrash)
         var recoveredTrash = !recovered.isEmpty
         let history = History(support).load()
-        for folder in leftovers {
+        for (folder, snapshot) in leftovers {
             if recovered.contains(folder.path) || Self.verifyNoSymlinkAncestors(of: folder.path) != 0 { continue }
             if folder.deletingLastPathComponent().path != staging.path {
-                Self.eraseTree(folder.path, isStopped: { self.isStopped })
+                Self.eraseTree(folder.path, inode: snapshot.inode, device: snapshot.device, isStopped: { self.isStopped })
                 continue
             }
-            // Older releases used erase-* for both caches and Trash. Only resume a proven cache erase.
-            guard let id = Identity(folder.path), !id.isSymlink else { continue }
-            let record = history.last { $0.inode == id.inode }
-            if let record, record.method == .erased, record.kind != .trashItem,
-               folder.lastPathComponent == "erase-" + record.id.uuidString {
-                Self.eraseTree(folder.path, isStopped: { self.isStopped })
-            } else if var record, record.kind == .trashItem, record.method == .deletedFromTrash,
+            guard let id = Identity(folder.path), !id.isSymlink, id.inode == snapshot.inode, id.device == snapshot.device else { continue }
+            if var record = history.last(where: { folder.lastPathComponent == "erase-" + $0.id.uuidString }),
+               record.method == .erased, record.archive == nil, record.trashPath == nil, record.trashProgress == nil,
+               [.artifact, .cache, .browserClone, .browserCache, .temporary].contains(record.kind) {
+                // A crash can leave the on-disk counter behind the actual unlinks.
+                if record.eraseProgress?.issue == nil { record.eraseProgress?.total = nil }
+                let item = Item(id: 0, path: record.path, kind: record.kind, label: record.label, files: record.eraseProgress?.remaining ?? 0)
+                guard record.eraseProgress != nil, id.inode == record.inode, id.device == record.eraseProgress?.device, id.owner == getuid(),
+                      record.eraseProgress?.issue != .changed, record.eraseProgress?.issue != .unknown else {
+                    record.eraseProgress?.issue = .changed
+                    if !History(support).append(record) { onEvent(.historyFailed) }
+                    onEvent(.finished(item, .partial(record)))
+                    continue
+                }
+                guard History(support).append(record) else {
+                    record.eraseProgress?.issue = .history
+                    onEvent(.historyFailed)
+                    onEvent(.finished(item, .partial(record)))
+                    continue
+                }
+                onEvent(.staged(item))
+                onEvent(.finished(item, erase(record, item: item, emit: onEvent)))
+            } else if var record = history.last(where: { $0.inode == id.inode }),
+                      record.kind == .trashItem, record.method == .deletedFromTrash,
                       folder.lastPathComponent.hasPrefix("erase-") {
+                record.freed = 0
                 record.trashPath = folder.path
                 record.trashProgress = TrashProgress(total: nil, removed: nil)
                 recoverTrash([record])
                 recoveredTrash = true
-            } else {
+            } else if !isStopped {
                 _ = try? trash(folder)
             }
         }
+        if recoveredTrash { onEvent(.recoveredTrash) }
         return recoveredTrash
     }
 
@@ -828,68 +930,6 @@ public final class Cleaner: @unchecked Sendable {
         throw CleanFailure(message: String(cString: strerror(originalErrno)))
     }
 
-    static func eraseTree(_ path: String) {
-        eraseTree(path, isStopped: { false })
-    }
-
-    static func eraseTree(_ path: String, isStopped: @escaping () -> Bool) {
-        guard !isStopped(), let root = Identity(path) else { return }
-        if !root.isDirectory {
-            remove(path, isStopped: isStopped)
-            return
-        }
-        let children = (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []
-        if children.isEmpty {
-            if !isStopped() { remove(path, isStopped: isStopped) }
-            return
-        }
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = eraseWorkerLimit
-        queue.qualityOfService = .utility
-        for childName in children {
-            queue.addOperation {
-                if isStopped() { return }
-                let child = path + "/" + childName
-                if Identity(child)?.device == root.device { remove(child, isStopped: isStopped) }
-            }
-        }
-        queue.waitUntilAllOperationsAreFinished()
-        if !isStopped() { remove(path, isStopped: isStopped) }
-    }
-
-    /// Deletes physically without following symlinks or crossing devices.
-    private static func remove(_ path: String, isStopped: () -> Bool = { false }) {
-        guard let start = strdup(path) else { return }
-        defer { free(start) }
-        var roots: [UnsafeMutablePointer<CChar>?] = [start, nil]
-        guard let walk = fts_open(&roots, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil) else { return }
-        defer { fts_close(walk) }
-        while let entry = fts_read(walk) {
-            if isStopped() { return }
-            let target = entry.pointee.fts_accpath!
-            switch Int32(entry.pointee.fts_info) {
-            case FTS_D:
-                if entry.pointee.fts_statp.pointee.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(target, 0) }
-                if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
-            case FTS_DP:
-                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, errno == EPERM {
-                    lchflags(target, 0)
-                    _ = retryTransient(isStopped: isStopped, { rmdir(target) })
-                }
-            default:
-                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || errno != EPERM { continue }
-                let info = entry.pointee.fts_statp.pointee
-                let other = info.st_nlink > 1 && info.st_mode & S_IFMT == S_IFREG ? open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
-                lchflags(target, 0)
-                _ = retryTransient(isStopped: isStopped, { unlink(target) })
-                if other >= 0 {
-                    fchflags(other, info.st_flags)
-                    close(other)
-                }
-            }
-        }
-    }
-
     // MARK: - Move to Trash
 
     func discard(_ item: Item, archive: String? = nil, id: UUID = UUID(), source: CleanSource? = nil, batch: UUID? = nil) throws -> CleanRecord {
@@ -936,6 +976,8 @@ public final class Cleaner: @unchecked Sendable {
     /// Returns false when files returned safely but linked worktree metadata could not reconnect.
     @discardableResult
     public func restore(_ record: CleanRecord) throws -> Bool {
+        guard operationLock.try() else { throw RestoreFailure.denied }
+        defer { operationLock.unlock() }
         guard record.method == .trashed else { throw RestoreFailure.gone }
         let ancestorCode = Self.verifyNoSymlinkAncestors(of: record.path)
         guard ancestorCode == 0 else {
@@ -1032,7 +1074,25 @@ public struct History: Sendable {
 
     public func load() -> [CleanRecord] {
         guard let data = try? Data(contentsOf: url) else { return [] }
-        return (try? JSONDecoder().decode([CleanRecord].self, from: data)) ?? []
+        guard var records = try? JSONDecoder().decode([CleanRecord].self, from: data) else { return [] }
+        let staging = url.deletingLastPathComponent().appendingPathComponent("Removing")
+        let names = Set((try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? [])
+        for index in records.indices where records[index].method == .erased {
+            let name = "erase-" + records[index].id.uuidString
+            if names.contains(name) {
+                // Older releases saved the estimate as freed before starting deletion.
+                if records[index].eraseProgress == nil {
+                    let device = Identity(staging.path)?.device ?? -1
+                    records[index].eraseProgress = EraseProgress(device: device, estimate: records[index].freed)
+                }
+                records[index].freed = 0
+            } else if records[index].eraseProgress != nil {
+                // Missing after interruption is not proof that we completed deletion.
+                records[index].eraseProgress?.issue = .unknown
+                records[index].freed = 0
+            }
+        }
+        return records
     }
 
     @discardableResult
@@ -1046,11 +1106,18 @@ public struct History: Sendable {
     @discardableResult
     private func change(_ body: (inout [CleanRecord]) -> Void) -> Bool {
         Self.lock.withLock {
-            var records = load()
-            if records.isEmpty, FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.copyItem(at: url, to: url.appendingPathExtension("unreadable")) }
+            var records: [CleanRecord] = []
+            if let id = Identity(url.path) {
+                guard id.isRegularFile, let data = try? Data(contentsOf: url) else { return false }
+                if let decoded = try? JSONDecoder().decode([CleanRecord].self, from: data) {
+                    records = decoded
+                } else {
+                    guard (try? FileManager.default.copyItem(at: url, to: url.appendingPathExtension("unreadable"))) != nil else { return false }
+                }
+            } else if errno != ENOENT { return false }
             body(&records)
             let old = records.dropLast(Self.limit).filter {
-                ($0.archive != nil && !$0.restored) || ($0.trashProgress != nil && $0.trashPath != nil)
+                ($0.archive != nil && !$0.restored) || $0.eraseProgress != nil || ($0.trashProgress != nil && $0.trashPath != nil)
             }
             guard let data = try? JSONEncoder().encode(old + records.suffix(Self.limit)) else { return false }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

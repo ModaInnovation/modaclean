@@ -14,6 +14,7 @@ final class TrashRemoval {
         let suffix: String
         let inode: UInt64
         let directory: Bool
+        let file: Bool
     }
 
     private let rootLength: Int
@@ -31,13 +32,13 @@ final class TrashRemoval {
               id.flags & protected == 0, id.isDirectory || id.isRegularFile || id.isSymlink,
               !id.isDirectory || access(path, R_OK | W_OK | X_OK) == 0,
               faccessat(AT_FDCWD, path, _DELETE_OK, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
-        targets.append(Target(suffix: String(path.dropFirst(rootLength)), inode: inode, directory: id.isDirectory))
+        targets.append(Target(suffix: String(path.dropFirst(rootLength)), inode: inode, directory: id.isDirectory, file: id.isRegularFile))
         return true
     }
 }
 
 extension Cleaner {
-    func deleteFromTrash(_ item: Item, removal: TrashRemoval) throws -> CleanOutcome {
+    func deleteFromTrash(_ item: Item, removal: TrashRemoval, emit: (CleanEvent) -> Void) throws -> CleanOutcome {
         let history = History(support)
         var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0,
                                  method: .deletedFromTrash, inode: item.inode, source: .macJunk)
@@ -57,6 +58,9 @@ extension Cleaner {
             return finishIncomplete(record, removed: 0, failure: "trashHistory")
         }
         if isStopped || Task.isCancelled { return finishIncomplete(record, removed: 0, failure: "cancelled") }
+        let counter = RemovalCounter()
+        emit(.staged(item))
+        emit(.deleting(item, counter))
         var removed = 0
         for target in removal.targets.reversed() {
             guard remove(target, from: pending, device: staged.device) else {
@@ -65,6 +69,10 @@ extension Cleaner {
                 return finishIncomplete(record, removed: count, failure: "trashBlocked")
             }
             removed += 1
+            counter.count(file: target.file)
+        }
+        guard Identity(pending) == nil, errno == ENOENT else {
+            return finishIncomplete(record, removed: nil, failure: "trashBlocked")
         }
         record.trashPath = nil
         record.trashProgress = nil

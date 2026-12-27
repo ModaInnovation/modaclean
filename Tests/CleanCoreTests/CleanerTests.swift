@@ -47,6 +47,110 @@ final class CleanerTests: Fixture {
         XCTAssertThrowsError(try cleaner().restore(record)) { XCTAssertEqual($0 as? Cleaner.RestoreFailure, .gone) }
     }
 
+    func testStagedStopIsNotCompletionAndResumeIsVerified() throws {
+        let item = try project()
+        let worker = cleaner()
+        let outcomes = worker.clean([item]) { event in
+            if case .deleting = event {
+                let staged = self.records.first
+                XCTAssertEqual(staged?.freed, 0)
+                XCTAssertEqual(staged?.eraseProgress?.total, 1)
+                worker.stop()
+            }
+            if case .finished(_, let result) = event {
+                guard case .partial = result else { return XCTFail("Staging is not completion") }
+            }
+        }
+        guard case .partial(let record) = outcomes.first else { return XCTFail() }
+        XCTAssertEqual(record.eraseProgress?.issue, .stopped)
+        XCTAssertEqual(record.eraseProgress?.remaining, 1)
+        XCTAssertEqual(records, [record])
+        let path = "support/Removing/erase-" + record.id.uuidString
+        XCTAssertTrue(exists(path + "/a/b/c.js"))
+        try write("home/app/node_modules/replacement", "keep")
+        cleaner().resume()
+        XCTAssertTrue(exists("home/app/node_modules/replacement"))
+        XCTAssertFalse(exists(path))
+        XCTAssertEqual(records.first?.freed, item.freed)
+        XCTAssertNil(records.first?.eraseProgress)
+    }
+
+    func testCacheWriteFailureNeverCommitsUnverifiedSpace() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let item = try project()
+        let worker = cleaner()
+        try FileManager.default.createDirectory(at: worker.staging, withIntermediateDirectories: true)
+        defer { chmod(support.path, 0o700) }
+        XCTAssertEqual(chmod(support.path, 0o555), 0)
+        XCTAssertEqual(worker.clean([item]), [.failed("history")])
+        XCTAssertTrue(exists("home/app/node_modules/a/b/c.js"))
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertEqual(chmod(support.path, 0o700), 0)
+        let result = worker.clean([item]) { event in
+            if case .deleting = event { XCTAssertEqual(chmod(self.support.path, 0o555), 0) }
+        }
+        guard case .partial(let record) = result.first else { return XCTFail() }
+        XCTAssertEqual(record.freed, 0)
+        XCTAssertEqual(record.eraseProgress?.issue, .history)
+        XCTAssertEqual(records.first?.freed, 0)
+        XCTAssertNotNil(records.first?.eraseProgress)
+    }
+
+    func testFailedRemovalPreservesPendingRecordUntilRetry() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let item = try project()
+        let worker = cleaner()
+        let outcome = worker.clean([item]) { event in
+            if case .deleting = event {
+                XCTAssertEqual(chmod(worker.staging.path, 0o555), 0)
+            }
+        }
+        defer { chmod(worker.staging.path, 0o700) }
+        guard case .partial(let record) = outcome.first else { return XCTFail() }
+        XCTAssertEqual(record.eraseProgress?.issue, .denied)
+        XCTAssertEqual(record.eraseProgress?.removed, 1)
+        XCTAssertEqual(record.freed, 0)
+        XCTAssertEqual(records, [record])
+        XCTAssertEqual(chmod(worker.staging.path, 0o700), 0)
+        cleaner().resume()
+        XCTAssertNil(records.first?.eraseProgress)
+        XCTAssertEqual(records.first?.freed, item.freed)
+    }
+
+    func testErasureRejectsReplacedRootEvenOnRestart() throws {
+        let item = try project()
+        let staging = support.appendingPathComponent("Removing")
+        let other = url("original")
+        let result = cleaner().clean([item]) { event in
+            guard case .deleting = event else { return }
+            do {
+                let ready = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil).first)
+                try FileManager.default.moveItem(at: ready, to: other)
+                try Data("keep".utf8).write(to: ready)
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        guard case .partial(let record) = result.first else { return XCTFail() }
+        XCTAssertEqual(record.eraseProgress?.issue, .changed)
+        cleaner().resume()
+        XCTAssertEqual(try String(contentsOf: staging.appendingPathComponent("erase-" + record.id.uuidString), encoding: .utf8), "keep")
+        XCTAssertTrue(exists("original/a/b/c.js"))
+        XCTAssertEqual(records.first?.freed, 0)
+    }
+
+    func testPartialErasureCountsOnlySuccessfulFilesAndKeepsSymlinkTarget() throws {
+        let root = url("home/cache")
+        try write("home/target/keep", "safe")
+        for n in 0..<200 { try write("home/cache/\(n)", "cache") }
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: url("home/target"))
+        let counter = RemovalCounter()
+        XCTAssertEqual(Cleaner.eraseTree(root.path, counter: counter, isStopped: { counter.removed >= 60 }), .stopped)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0 != "link" }
+        XCTAssertEqual(counter.removed + remaining.count, 200)
+        XCTAssertFalse(remaining.isEmpty)
+        XCTAssertNil(Cleaner.eraseTree(root.path))
+        XCTAssertTrue(exists("home/target/keep"))
+    }
+
     func testReadOnlyFoldersAreErased() throws {
         let modules = try project()
         for folder in ["home/app/node_modules/a/b", "home/app/node_modules/a", "home/app/node_modules"] { chmod(url(folder).path, 0o555) }
@@ -185,7 +289,9 @@ final class CleanerTests: Fixture {
                                      kind: .artifact, label: "cache", freed: 1, method: .erased, inode: inode)
             XCTAssertTrue(history.append(record))
         }
+        XCTAssertEqual(records.first { $0.id == cacheID }?.freed, 0)
         XCTAssertTrue(cleaner().resume())
+        XCTAssertEqual(records.first { $0.id == cacheID }?.freed, 1)
         XCTAssertFalse(exists(cache))
         XCTAssertTrue(exists("bin/erase-other/data"))
         XCTAssertTrue(exists("home/.Trash/archive/data"))

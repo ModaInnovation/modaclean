@@ -225,9 +225,9 @@ struct Disk: Equatable, Sendable {
     var free: Int64 = 0
 
     static func current() -> Disk {
-        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
+        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]
         guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys) else { return Disk() }
-        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: Int64(values.volumeAvailableCapacityForImportantUsage ?? 0))
+        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: Int64(values.volumeAvailableCapacity ?? 0))
     }
 }
 
@@ -266,16 +266,13 @@ struct Summary: Equatable, Sendable {
     var freed: Int64 = 0
 }
 
-struct Progress: Equatable {
-    var total = 0
-    var finished = 0
-    var current = ""
-    var erasing = false
-    var stopping = false
-    var stage: RescueStage?
-}
-
 struct Report {
+    var stopped = false
+    var failed = 0
+    var cancelled = 0
+    var removed = 0
+    var historyFailed = false
+    var recoveredTrash = false
     var rescued: CleanRecord?
     var done: [CleanRecord] = []
     var partial: [CleanRecord] = []
