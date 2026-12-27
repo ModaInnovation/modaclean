@@ -41,7 +41,9 @@ final class DiskAccess {
 
     // MARK: - Coming back
 
-    private static let pages: [String: Page] = ["folders": .folders, "apps": .apps, "general": .general]
+    private static let pages: [String: Page] = [
+        "macJunk": .macJunk, "folders": .folders, "apps": .apps, "general": .general,
+    ]
 
     private func remember(_ page: Page) {
         guard let name = Self.pages.first(where: { $0.value == page })?.key else { return }
@@ -62,34 +64,62 @@ final class DiskAccess {
     // MARK: - Wording that matches System Settings
 
     /// macOS 27.3 renamed the parent pane in Simplified Chinese and added a step that suggests choosing folders instead.
-    static func path(_ pane: AccessPane = .current) -> String {
+    nonisolated static func path(_ pane: AccessPane = .current) -> String {
         tr("系统设置 → \(pane == .protection ? "隐私与安全" : "隐私与安全性") → 完全磁盘访问权限", "System Settings → Privacy & Security → Full Disk Access")
     }
 
     /// Checked click by click on macOS 27.3, where System Settings stops one level above the list.
     static func steps(_ pane: AccessPane = .current) -> [String] {
-        let find = tr("在列表里打开 modaClean 的开关。没有它的话，点「＋」从「应用程序」添加。", "Turn on modaClean in the list. If it isn’t there, click + and add it from Applications.")
-        let reopen = tr("系统提示时选「现在退出」，再打开 modaClean，它会接着扫描。", "When macOS asks, choose Quit Now, then open modaClean again. It picks up where you left off.")
+        let find = tr("若列表里没有 modaClean，点「＋」从「应用程序」添加。打开 modaClean 的开关。", "If modaClean isn’t listed, click + and add it from Applications. Turn on its switch.")
+        let reopen = tr("退出并重新打开 modaClean。若系统提示，选「现在退出」。", "Quit (Quit Now if prompted) and reopen modaClean.")
         guard pane == .protection else {
             return [find, tr("按提示验证身份。", "Authenticate when asked."), reopen]
         }
         return [
-            tr("点「完全磁盘访问权限」这一行。", "Click the Full Disk Access row."),
+            tr("系统设置只会定位到「完全磁盘访问权限」这一行，点它进入列表。", "Click the highlighted Full Disk Access row to open the list."),
             find,
-            tr("系统会建议「选取文件夹」。点左下角的「绕过系统保护」。", "macOS suggests Choose Folders. Click Bypass System Protections at the lower left instead."),
-            tr("每一条都点「好」，往下滚动确认完，再点「打开完全磁盘访问」并输入密码。", "Click OK on every item, scrolling down to reach them all. Then click Turn On Full Disk Access and enter your password."),
+            tr("若出现「选取文件夹」，点左下角的「绕过系统保护」。", "If asked to choose folders, click Bypass System Protections at the bottom left."),
+            tr("向下滚动，逐项阅读并点「好」。点「打开完全磁盘访问」，按提示输入密码并确认修改。", "Scroll down and click OK for each item. Click Turn On Full Disk Access and authenticate when prompted."),
             reopen,
         ]
     }
 }
 
-/// Status, a way to System Settings, and the steps to follow there. Shared by General, Folder Sizes, and Apps.
+/// Status, a way to System Settings, and the steps to follow there.
 struct DiskAccessGuide: View {
     let model: CleanModel
+    var forTrash = false
     var onDismiss: (() -> Void)?
     @State private var expanded = false
 
     private var access: DiskAccess { model.access }
+
+    private var detail: String {
+        if forTrash {
+            if access.granted {
+                return tr("上次未能读取废纸篓。若重新扫描后仍无法读取，请重新打开 modaClean，并在访达中检查废纸篓。", "The last scan couldn’t read Trash. If a rescan fails, reopen modaClean and check Trash in Finder.")
+            }
+            return tr(
+                "废纸篓已跳过。查看其中的项目需要完全磁盘访问权限，移入文件无需此权限。授权后会自动重新扫描。",
+                "Viewing Trash requires Full Disk Access. You can still move files to Trash. modaClean rescans when access takes effect."
+            )
+        }
+        if model.page == .general {
+            return tr("用于查看废纸篓和统计受保护的应用数据、邮件与照片图库。", "Used to view Trash and measure protected app data, Mail, and photo libraries.")
+        }
+        return access.granted
+            ? tr("可以统计所有应用的数据和文件夹大小。", "modaClean can count every app’s data and every folder.")
+            : tr("可以不开。打开后才能算全其他应用的数据、邮件和照片图库。", "Optional. Without it, other apps’ data, Mail, and photo libraries aren’t counted.")
+    }
+
+    private var statusLabel: String {
+        switch access.status {
+        case .granted: tr("已打开", "On")
+        case .waitingForGrant: tr("等待打开", "Waiting")
+        case .unknown: tr("未确认", "Unknown")
+        default: tr("未打开", "Off")
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -98,21 +128,28 @@ struct DiskAccessGuide: View {
                 symbol: "internaldrive",
                 status: access.status,
                 // Short on purpose: longer labels squeeze the title out at the smallest window size.
-                statusLabel: access.granted ? tr("已打开", "On") : access.asked ? tr("等待打开", "Waiting") : tr("未打开", "Off"),
+                statusLabel: statusLabel,
                 actionTitle: tr("打开系统设置", "Open Settings"),
                 prominentAction: true,
                 onAction: access.asked ? nil : { access.openSettings(from: model.page) },
                 onRefresh: access.granted ? nil : { check() }
             )
             // Kept out of the row, whose height is fixed and can’t hold a wrapped line.
-            Text(access.granted
-                ? tr("可以统计所有应用的数据和文件夹大小。", "modaClean can count every app’s data and every folder.")
-                : tr("可以不开。打开后才能算全其他应用的数据、邮件和照片图库。", "Optional. Without it, other apps’ data, Mail, and photo libraries aren’t counted."))
+            Text(detail)
                 .font(ModaTypography.caption)
                 .foregroundStyle(ModaTheme.quiet)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 10)
-            if !access.granted {
+            if forTrash && access.granted {
+                HStack(spacing: 8) {
+                    Button(tr("重新扫描", "Rescan")) { model.rescanMac() }
+                        .buttonStyle(ActionStyle(prominent: true, size: .small))
+                    Button(tr("重新打开", "Reopen")) { access.reopen(from: .macJunk) }
+                        .buttonStyle(ActionStyle(size: .small))
+                }
+                .disabled(model.macScanning || model.working)
+                .padding(.bottom, 10)
+            } else if !access.granted {
                 if access.asked {
                     HStack(spacing: 8) {
                         Text(tr("开关打开后，重新打开 modaClean 就会生效。", "Once the switch is on, reopen modaClean to apply it."))

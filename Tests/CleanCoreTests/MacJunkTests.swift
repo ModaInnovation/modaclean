@@ -315,14 +315,35 @@ final class MacJunkTests: Fixture {
         XCTAssertEqual(Cleaner(options: opts, support: support).clean([logDir]), [.skipped(.usedBy("ExampleTool"))])
     }
 
+    func testMissingEmptyAndInvalidTrashAreDistinctFromDeniedAccess() throws {
+        let trash = url("home/.Trash")
+        let missing = try scanJunk()
+        XCTAssertFalse(missing.trashUnreadable)
+        XCTAssertNil(missing.result.trashReadIssue)
+
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: false)
+        let empty = try scanJunk()
+        XCTAssertFalse(empty.trashUnreadable)
+        XCTAssertNil(empty.result.trashReadIssue)
+        XCTAssertTrue(empty.result.items.isEmpty)
+
+        try FileManager.default.removeItem(at: trash)
+        try write("home/.Trash", "not a directory")
+        let invalid = try scanJunk()
+        XCTAssertTrue(invalid.trashUnreadable)
+        XCTAssertEqual(invalid.result.trashReadIssue, .incomplete)
+        XCTAssertTrue(invalid.result.items.isEmpty)
+    }
+
     func testUnreadableTrashSetsFlagAndSafeCacheGainingUnreadableSubdirIsSkipped() throws {
         let trashDir = url("home/.Trash")
         try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
         chmod(trashDir.path, 0)
         defer { chmod(trashDir.path, 0o700) }
-        let (_, unreadable) = try scanJunk()
+        let (denied, unreadable) = try scanJunk()
         if geteuid() != 0 {
             XCTAssertTrue(unreadable)
+            XCTAssertEqual(denied.trashReadIssue, .accessDenied)
         }
         chmod(trashDir.path, 0o700)
 

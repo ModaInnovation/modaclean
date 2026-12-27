@@ -1,5 +1,7 @@
 import CleanCore
 import Foundation
+import ModaAppCore
+import ModaPermissions
 
 func combineMacScan(junkOut: (result: ScanResult, trashUnreadable: Bool), large: ScanResult, seconds: Double) -> MacScanResult {
     let dedupedLarge = MacScanResult.deduplicatingLarge(large, against: junkOut.result)
@@ -122,6 +124,12 @@ func runCommandLineScan(_ arguments: [String]) {
             return
         }
         print(String(format: "Mac mode: %.1f s, %d files, %d folders (trashUnreadable=%@)", result.stats.seconds, result.stats.files, result.stats.directories, result.trashUnreadable ? "true" : "false"))
+        if result.junk.trashReadIssue == .accessDenied, ModaPermissionKind.fullDiskAccess.currentStatus() != .granted {
+            print(tr("查看废纸篓需要为运行此命令的应用打开完全磁盘访问权限。请在「\(DiskAccess.path())」中添加该应用，退出并重新打开后再扫描。",
+                     "To view Trash, add the app running this command in \(DiskAccess.path()). Quit and reopen it, then scan again."))
+        } else if result.trashUnreadable {
+            print(tr("未能完整读取废纸篓。请在访达中检查废纸篓后重新扫描。", "Trash couldn’t be read in full. Check it in Finder and scan again."))
+        }
         for verdict in Verdict.allCases {
             let items = result.junk.items.filter { $0.verdict == verdict }
             let total = items.reduce(Int64(0)) { $0 + $1.freed }

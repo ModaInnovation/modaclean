@@ -2,6 +2,7 @@
 @testable import modaClean
 import ModaAppCore
 import ModaDesign
+import ModaDiagnostics
 import ModaPermissions
 import SwiftUI
 import XCTest
@@ -496,6 +497,27 @@ final class ModelTests: XCTestCase {
             ModaLocale.shared.preference = .chinese
             demo.page = .general
             try await render(MainView(model: demo), true, "\(directory)/extra-general-zh-dark.png", AppController.windowSize)
+
+            let size = CGSize(width: 940, height: 580)
+            let empty = ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: [])
+            let skipped = MacScanResult(junk: empty, large: empty, trashUnreadable: true, stats: ScanStats(), skippedFolders: ["/Users/demo/Downloads"])
+            for (name, dark) in [("zh-light", false), ("en-dark", true)] {
+                ModaLocale.shared.preference = dark ? .english : .chinese
+                let permission = Switch()
+                let restricted = CleanModel(store: ScanStore(url: nil), access: access(permission, nil))
+                restricted.mode = .mac
+                restricted.showMac(skipped, date: now)
+                try await render(MainView(model: restricted), dark, "\(directory)/trash-overview-\(name).png", size)
+                restricted.page = .macJunk
+                try await render(MainView(model: restricted), dark, "\(directory)/trash-denied-\(name).png", size)
+                restricted.access.openSettings(from: .macJunk)
+                try await render(MainView(model: restricted), dark, "\(directory)/trash-steps-\(name).png", size)
+                permission.on = true
+                XCTAssertTrue(restricted.access.check())
+                try await render(MainView(model: restricted), dark, "\(directory)/trash-retry-\(name).png", size)
+                let feedback = ModaFeedbackView(config: AppController.feedback)
+                try await render(feedback, dark, "\(directory)/feedback-\(name).png", CGSize(width: 580, height: 620))
+            }
         }
 
         ModaLocale.shared.preference = .system
@@ -824,7 +846,17 @@ final class ModelTests: XCTestCase {
 
     // MARK: - Full Disk Access
 
-    private final class Switch { var on = false; var opened = 0; var reopened = 0 }
+    private final class Switch {
+        // ModaKit also probes the switch from a background queue.
+        private let lock = NSLock()
+        private var enabled = false
+        var on: Bool {
+            get { lock.withLock { enabled } }
+            set { lock.withLock { enabled = newValue } }
+        }
+        var opened = 0
+        var reopened = 0
+    }
 
     private func access(_ state: Switch, _ defaults: UserDefaults?) -> DiskAccess {
         DiskAccess(defaults: defaults, monitor: PermissionMonitor(
@@ -971,6 +1003,84 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(launch().apps.result)
     }
 
+    func testTrashAccessRestoresSystemJunkOnceAndLeavesItemsUnchecked() async throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        let trash = URL(fileURLWithPath: options.home).appendingPathComponent(".Trash")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: false)
+        try Data("test".utf8).write(to: trash.appendingPathComponent("old.txt"))
+        let store = MacScanStore(url: support.appendingPathComponent("scan.json"))
+        let empty = ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: [])
+        let legacy = MacScanResult(junk: empty, large: empty, trashUnreadable: true, stats: ScanStats(), skippedFolders: [])
+        store.save(.init(date: Date(), result: legacy))
+        func launch() -> CleanModel {
+            let model = CleanModel(store: ScanStore(url: nil), macStore: store, options: options,
+                                   support: support, defaults: defaults, access: access(state, defaults))
+            model.start()
+            return model
+        }
+        let before = launch()
+        XCTAssertEqual(before.macTrashIssue, .accessDenied)
+        before.access.openSettings(from: .macJunk)
+        XCTAssertEqual(state.opened, 1)
+        XCTAssertTrue(before.access.monitor.isPolling)
+        before.access.reopen(from: .macJunk)
+        XCTAssertEqual(state.reopened, 1)
+        state.on = true
+        let after = launch()
+        XCTAssertEqual(after.mode, .mac)
+        XCTAssertEqual(after.page, .macJunk)
+        XCTAssertTrue(after.macScanning)
+        while after.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(after.macTrashIssue)
+        XCTAssertEqual(after.all.map(\.kind), [.trashItem])
+        XCTAssertTrue(after.selection.isEmpty)
+        XCTAssertFalse(after.includesProtected)
+        XCTAssertEqual(launch().page, .overview)
+    }
+
+    func testLiveTrashGrantRechecksActualReadEvenIfItStillFails() async throws {
+        try XCTSkipIf(geteuid() == 0)
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        let trash = options.home + "/.Trash"
+        try FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(trash, 0), 0)
+        defer { chmod(trash, 0o700) }
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support,
+                               defaults: defaults, access: access(state, defaults))
+        model.start()
+        model.mode = .mac
+        model.page = .macJunk
+        model.rescan()
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.macTrashIssue, .accessDenied)
+        let first = try XCTUnwrap(model.macScannedAt)
+        let granted = expectation(description: "Off-main permission probe")
+        model.access.monitor.onStatusChanged = { _, _, status in
+            if status == .granted { granted.fulfill() }
+        }
+        model.access.openSettings(from: model.page)
+        model.access.monitor.startPolling(for: .fullDiskAccess, interval: 0.03)
+        state.on = true
+        await fulfillment(of: [granted], timeout: 5)
+        model.access.monitor.onStatusChanged = nil
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.access.granted)
+        XCTAssertNil(defaults.object(forKey: DiskAccess.returnKey))
+        XCTAssertGreaterThan(try XCTUnwrap(model.macScannedAt), first)
+        XCTAssertEqual(model.macTrashIssue, .accessDenied)
+
+        XCTAssertEqual(chmod(trash, 0o700), 0)
+        model.rescanMac()
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.macTrashIssue)
+        XCTAssertTrue(model.all.isEmpty)
+        state.on = false
+        XCTAssertFalse(model.access.check())
+        state.on = true
+        XCTAssertTrue(model.access.check())
+        XCTAssertFalse(model.macScanning, "An empty, readable Trash needs no rescan")
+    }
+
     func testTurningOnAccessComesBackToTheSamePageAndScans() async throws {
         let (options, support, defaults) = try emptySandbox(), state = Switch()
         func launch() -> CleanModel {
@@ -1049,6 +1159,18 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(DiskAccess.steps(.deviceControl).joined().contains("绕过系统保护"))
         ModaLocale.shared.preference = .english
         XCTAssertTrue(DiskAccess.steps(.protection)[2].contains("Bypass System Protections"))
+    }
+
+    func testFeedbackUsesModaCleanDestinations() throws {
+        let config = AppController.feedback
+        XCTAssertEqual(config.appName, "modaClean")
+        let draft = IssueReportDraft(title: "Example")
+        let issue = IssueReportBuilder.buildGitHubIssuePlan(config: config, draft: draft, fullMarkdown: "Example")
+        XCTAssertEqual(issue.url.host, "github.com")
+        XCTAssertEqual(issue.url.path, "/ModaInnovation/modaclean/issues/new")
+        let mail = try XCTUnwrap(IssueReportBuilder.buildMailtoPlan(config: config, draft: draft, fullMarkdown: "Example"))
+        XCTAssertEqual(mail.url.scheme, "mailto")
+        XCTAssertEqual(mail.url.path, "support@modainnovation.com")
     }
 
     func testAnUninstallIsOneHistoryRow() {

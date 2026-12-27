@@ -495,7 +495,9 @@ private struct Sidebar: View {
             title: tr("系统垃圾", "System Junk"),
             symbol: "sparkles",
             verdict: .safe,
-            note: model.macJunkSummary.count == 0 ? tr("没有", "None") : tr("\(model.macJunkSummary.count) 项 · \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) · \(Wording.size(model.macJunkSummary.freed))"),
+            note: model.macJunkSummary.count == 0
+                ? (model.macTrashIssue == nil ? tr("没有", "None") : tr("废纸篓未读全", "Trash scan incomplete"))
+                : tr("\(model.macJunkSummary.count) 项 · \(Wording.size(model.macJunkSummary.freed))", "\(model.macJunkSummary.count) · \(Wording.size(model.macJunkSummary.freed))"),
             selected: model.page == .macJunk
         ) { model.page = .macJunk }
 

@@ -31,7 +31,7 @@ struct MacJunkView: View {
                         .foregroundStyle(Verdict.safe.color)
                         .contentTransition(reducedMotion ? .identity : .numericText())
                 }
-                Text(tr("应用缓存、浏览器缓存、日志与旧安装包。运行中的应用会自动跳过。", "App caches, browser caches, logs, and old installers. Running apps are protected."))
+                Text(tr("缓存、日志、旧安装包和废纸篓。自动跳过运行中的应用。", "Caches, logs, old installers, and Trash. Running apps are skipped."))
                     .font(ModaTypography.body)
                     .foregroundStyle(ModaTheme.quiet)
             }
@@ -48,19 +48,16 @@ struct MacJunkView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                    if let issue = model.macTrashIssue {
+                        trashNotice(issue)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                    }
                     if model.macScannedAt != nil && model.macSkippedDownloads {
                         ModaInlineBanner(
                             message: tr("「下载」目录尚未开启扫描，旧安装包已跳过。可在「通用」中启用或通过「指定目录」单独检查。", "Downloads is skipped until enabled in General, or scan it via Custom Folder."),
                             actionTitle: tr("包含下载", "Include Downloads"),
                             onAction: { model.rescan(includingProtected: true) }
-                        )
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                    }
-                    if model.macScannedAt != nil && model.macTrashUnreadable {
-                        ModaInlineBanner(
-                            tone: .warning,
-                            message: tr("无法读取废纸篓（需要额外权限），已自动跳过。", "Trash couldn’t be read without permission and was skipped.")
                         )
                         .padding(.horizontal, 14)
                         .padding(.bottom, 8)
@@ -102,6 +99,22 @@ struct MacJunkView: View {
                 return .handled
             }
             .onChange(of: model.focused) { _, path in if let path { proxy.scrollTo(path) } }
+        }
+    }
+
+    @ViewBuilder private func trashNotice(_ issue: TrashReadIssue) -> some View {
+        if issue == .accessDenied {
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) {
+                DiskAccessGuide(model: model, forTrash: true)
+            }
+        } else {
+            ModaInlineBanner(
+                tone: .warning,
+                message: tr("未能完整读取废纸篓。请在访达中检查废纸篓后重新扫描。", "Trash couldn’t be read in full. Check it in Finder and scan again."),
+                actionTitle: tr("重新扫描", "Rescan"),
+                onAction: { model.rescanMac() }
+            )
+            .disabled(model.macScanning || model.working)
         }
     }
 
@@ -158,7 +171,7 @@ struct MacJunkView: View {
         } else if !model.macJunkQuery.isEmpty {
             ModaEmptyState(symbol: "magnifyingglass", title: tr("没有匹配的项目", "No matches"), actionTitle: tr("清除筛选", "Clear filter"), onAction: { model.macJunkQuery = "" })
                 .padding(.top, 60)
-        } else {
+        } else if model.macTrashIssue == nil {
             ModaEmptyState(symbol: "checkmark.circle", title: tr("很干净，没有发现系统垃圾", "All clean"))
                 .padding(.top, 60)
         }

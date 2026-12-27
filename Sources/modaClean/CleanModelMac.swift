@@ -4,6 +4,7 @@ import Foundation
 extension CleanModel {
     func rescanMac() {
         guard !macScanning, progress == nil else { return }
+        let startedWithAccess = access.granted
         macScanning = true
         macStats = ScanStats()
         var scanOptions = options
@@ -47,6 +48,12 @@ extension CleanModel {
             self.macJunkScanner = nil
             self.largeScanner = nil
             guard let outcome else { return }
+            // A grant can arrive after Trash was skipped but before the large-file scan finishes.
+            if !startedWithAccess, self.access.granted, self.page == .macJunk,
+               outcome.junk.trashReadIssue == .accessDenied {
+                self.rescanMac()
+                return
+            }
             let now = Date()
             self.showMac(outcome, date: now)
             let saved = MacScanStore.Saved(date: now, includesProtected: self.includesProtected, result: outcome)
@@ -59,7 +66,7 @@ extension CleanModel {
         macResult = result
         macScannedAt = date
         macStats = result.stats
-        macTrashUnreadable = result.trashUnreadable
+        macTrashIssue = result.junk.trashReadIssue ?? (result.trashUnreadable ? .accessDenied : nil)
         macSkippedDownloads = result.skippedFolders.contains { $0.hasSuffix("/Downloads") }
         disk = .current()
         macJunkItems = ScanSnapshot.itemsByPath(result.junk.items)

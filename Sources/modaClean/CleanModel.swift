@@ -86,7 +86,7 @@ final class CleanModel {
     var macLargeSummary = Summary()
     var macFilteredLargeSummary = Summary()
     var filteredLargeFiles: [Item] = []
-    var macTrashUnreadable = false
+    var macTrashIssue: TrashReadIssue?
     var macSkippedDownloads = false
     var macStats = ScanStats()
     var macScanning = false
@@ -288,6 +288,7 @@ final class CleanModel {
         // macOS can take a moment after launch to apply the switch, so this may still be the way back.
         if !access.asked, comeBack() { return }
         access.forgetPage()
+        if page == .macJunk, macTrashIssue == .accessDenied { rescanMac() }
         if page == .folders, space.result?.fullDiskAccess == false { rescan() }
         if page == .apps, apps.result?.fullDiskAccess == false { rescan() }
     }

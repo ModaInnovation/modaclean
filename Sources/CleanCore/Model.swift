@@ -283,11 +283,18 @@ public struct ScanStats: Codable, Sendable {
     public init() {}
 }
 
+public enum TrashReadIssue: String, Codable, Sendable {
+    case accessDenied
+    case incomplete
+}
+
 public struct ScanResult: Codable, Sendable {
     public var items: [Item]
     public var bundles: [SharedBundle]
     public var stats: ScanStats
     public var skippedFolders: [String]
+    /// Only present for an incomplete System Junk scan. Older caches have just the combined flag.
+    public var trashReadIssue: TrashReadIssue?
 
     public init(items: [Item], bundles: [SharedBundle], stats: ScanStats, skippedFolders: [String]) {
         self.items = items
