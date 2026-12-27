@@ -12,6 +12,7 @@ final class AppsModel {
     private(set) var result: AppsResult?
     private(set) var scanning = false
     private(set) var scannedAt: Date?
+    private(set) var restrictedScanDate: Date?
     private(set) var stats = ScanStats()
     private(set) var visible: [InstalledApp] = []
     private(set) var map: [MapBlock] = []
@@ -26,6 +27,15 @@ final class AppsModel {
         self.options = options
         self.support = support
         self.store = store
+    }
+
+    func restore(fullDiskAccess: Bool) {
+        guard result == nil, !scanning, let saved = store.load() else { return }
+        guard !saved.result.fullDiskAccess || fullDiskAccess else {
+            restrictedScanDate = saved.date
+            return
+        }
+        show(saved.result, date: saved.date)
     }
 
     func scan() {
@@ -61,12 +71,16 @@ final class AppsModel {
     }
 
     func persist() async {
-        guard let result, let scannedAt else { return store.invalidate() }
+        guard let result, let scannedAt else {
+            restrictedScanDate = nil
+            return store.invalidate()
+        }
         await store.persist(.init(date: scannedAt, result: result))
     }
 
     func show(_ result: AppsResult, date: Date) {
         self.result = result
+        restrictedScanDate = nil
         scannedAt = date
         stats = result.stats
         rebuild()

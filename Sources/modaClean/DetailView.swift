@@ -198,6 +198,7 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             if canRescue(item) {
                 Button(tr("先保全，再清理…", "Save the work, then clean…")) { rescue(item) }.buttonStyle(ActionStyle(prominent: true))
+                    .disabled(model.scanning)
             }
             if isPreviewableFile(item) {
                 Button {
