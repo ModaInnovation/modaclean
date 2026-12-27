@@ -603,12 +603,12 @@ public final class MacJunkScanner: @unchecked Sendable {
         guard SafetyPolicy.isInsideRoot(trashRoot, root: home) else { return .incomplete }
         guard let rootDevice = Identity(trashRoot)?.device else { return issue(for: errno) }
 
-        var entries: [(name: String, isDir: Bool, allocated: Int64, modified: Int)] = []
+        var entries: [(name: String, allocated: Int64, modified: Int)] = []
         let complete = reader.read(trashRoot) { ptr, entry in
             guard entry.kind == .file || entry.kind == .directory else { return }
             let name = String(cString: ptr)
             if name == "." || name == ".." || name == ".DS_Store" || name == ".localized" { return }
-            entries.append((name, entry.kind == .directory, entry.allocated, entry.modified))
+            entries.append((name, entry.allocated, entry.modified))
         }
         var readIssue: TrashReadIssue?
         if !complete {
@@ -627,28 +627,31 @@ public final class MacJunkScanner: @unchecked Sendable {
             guard SafetyPolicy.isInsideRoot(canonical, root: trashRoot) else { continue }
 
             let measured: MeasuredTree
-            if entry.isDir {
+            if id.isDirectory {
                 measured = Self.measureTree(canonical, rootDevice: rootDevice, reader: reader) { isCancelled }
                 stats.files += measured.files
                 stats.directories += measured.directories
                 stats.unreadable += measured.unreadable
-                if measured.unreadable > 0, readIssue == nil { readIssue = .incomplete }
-            } else {
+            } else if id.isRegularFile {
                 let alloc = DirectoryReader.allocatedSize(canonical) ?? entry.allocated
                 measured = MeasuredTree(size: alloc, freed: alloc, files: 1, directories: 0, newest: max(entry.modified, Int(id.modified.timeIntervalSince1970)))
                 stats.files += 1
+            } else {
+                continue
             }
 
-            guard !isCancelled, measured.size > 0 || measured.files > 0 else { continue }
+            let incomplete = measured.unreadable > 0 || measured.hasSymlinkEscape
+            if incomplete { readIssue = .incomplete }
+            guard !isCancelled, incomplete || measured.size > 0 || measured.files > 0 else { continue }
             let modifiedDate = measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : id.modified
-            let ext = entry.isDir ? nil : (entry.name as NSString).pathExtension.lowercased()
+            let ext = id.isDirectory ? nil : (entry.name as NSString).pathExtension.lowercased()
             // Trash items are NEVER auto-selected and always require explicit confirmation.
             let item = Item(
                 id: allocID(),
                 path: canonical,
                 kind: .trashItem,
                 label: entry.name,
-                freed: measured.freed,
+                freed: incomplete ? 0 : measured.freed,
                 size: measured.size,
                 files: measured.files,
                 inode: id.inode,
@@ -657,8 +660,8 @@ public final class MacJunkScanner: @unchecked Sendable {
                 accessed: id.accessed,
                 mainType: ext,
                 fileKind: ext.map(FileCategory.categorize(extension:)),
-                verdict: .review,
-                reasons: [.inTrash]
+                verdict: incomplete ? .keep : .review,
+                reasons: incomplete ? [.unreadable(max(1, measured.unreadable))] : [.inTrash]
             )
             items.append(item)
             onEvent(.item(item))
@@ -689,6 +692,7 @@ public final class MacJunkScanner: @unchecked Sendable {
         _ root: String,
         rootDevice: dev_t,
         reader: DirectoryReader,
+        forTrashRemoval: Bool = false,
         isCancelled: () -> Bool = { false }
     ) -> MeasuredTree {
         var result = MeasuredTree()
@@ -701,11 +705,13 @@ public final class MacJunkScanner: @unchecked Sendable {
                 result.hasSymlinkEscape = true
                 continue
             }
-            if id.isLocked { result.hasLocked = true }
+            if id.isLocked || (forTrashRemoval && access(current.path, W_OK | X_OK) != 0) {
+                result.hasLocked = true
+            }
             result.directories += 1
             var subdirs: [(String, Int?)] = []
 
-            let complete = reader.read(current.path, expecting: current.expected) { ptr, entry in
+            let complete = reader.read(current.path, expecting: forTrashRemoval ? nil : current.expected) { ptr, entry in
                 result.newest = max(result.newest, entry.modified)
                 switch entry.kind {
                 case .directory:

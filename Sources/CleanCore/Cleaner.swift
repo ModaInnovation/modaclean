@@ -351,10 +351,12 @@ public final class Cleaner: @unchecked Sendable {
             }
             return nil
         case .trashItem:
+            guard item.isPermanentTrashDelete, !identity.isLocked else { return .notAllowed }
             if let proc = Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path) { return .usedBy(proc) }
             if identity.isDirectory {
-                let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader)
+                let fresh = MacJunkScanner.measureTree(item.path, rootDevice: identity.device, reader: reader, forTrashRemoval: true)
                 guard !fresh.hasSymlinkEscape else { return .notAllowed }
+                guard fresh.unreadable == 0, !fresh.hasLocked else { return .changed }
                 let freshMod = fresh.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(fresh.newest)) : identity.modified
                 if let prevMod = item.modified, abs(freshMod.timeIntervalSince(prevMod)) > 1 { return .changed }
                 if fresh.files != item.files || fresh.size != item.size { return .changed }
@@ -598,17 +600,28 @@ public final class Cleaner: @unchecked Sendable {
         let folder = (item.path as NSString).deletingLastPathComponent
         var before = stat()
         let known = stat(folder, &before) == 0
-        try Self.move(item.path, pending)
+        let fromTrash = method == .deletedFromTrash
+        try Self.move(item.path, pending, allowPermissionChanges: !fromTrash)
         guard Identity(pending)?.inode == item.inode else {
-            try? Self.move(pending, item.path)
+            try? Self.move(pending, item.path, allowPermissionChanges: !fromTrash)
             throw CleanFailure(message: "changed")
         }
-        try Self.move(pending, ready)
-        if known, method == .erased {
-            var times = [before.st_atimespec, before.st_mtimespec]
-            utimensat(AT_FDCWD, folder, &times, 0)
+        if fromTrash {
+            // Keep Trash in pending so an interrupted deletion can never resume as a forced cache erase.
+            Self.remove(pending, allowPermissionChanges: false, isStopped: { self.isStopped })
+            var remaining = stat()
+            guard lstat(pending, &remaining) != 0, errno == ENOENT else {
+                try? Self.move(pending, item.path, allowPermissionChanges: false)
+                throw CleanFailure(message: isStopped ? "cancelled" : "denied")
+            }
+        } else {
+            try Self.move(pending, ready)
+            if known {
+                var times = [before.st_atimespec, before.st_mtimespec]
+                utimensat(AT_FDCWD, folder, &times, 0)
+            }
+            eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
         }
-        eraser.addOperation { [weak self] in Self.eraseTree(ready, isStopped: { self?.isStopped ?? false }) }
         return CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: item.freed, method: method, inode: item.inode, source: source)
     }
 
@@ -758,10 +771,10 @@ public final class Cleaner: @unchecked Sendable {
     static var eraseWorkerLimit: Int { min(6, max(2, ProcessInfo.processInfo.activeProcessorCount)) }
 
     /// Renames without following symlinks and without overwriting any destination.
-    static func move(_ source: String, _ target: String) throws {
+    static func move(_ source: String, _ target: String, allowPermissionChanges: Bool = true) throws {
         let flags = UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)
         if retryTransient({ renamex_np(source, target, flags) }) == 0 { return }
-        if errno == EACCES, let id = Identity(source), !id.isSymlink {
+        if allowPermissionChanges, errno == EACCES, let id = Identity(source), !id.isSymlink {
             let mode = id.mode
             chmod(source, mode | S_IWUSR)
             if retryTransient({ renamex_np(source, target, flags) }) == 0 { return }
@@ -812,7 +825,7 @@ public final class Cleaner: @unchecked Sendable {
     }
 
     /// Deletes physically without following symlinks or crossing devices.
-    private static func remove(_ path: String, isStopped: () -> Bool = { false }) {
+    private static func remove(_ path: String, allowPermissionChanges: Bool = true, isStopped: () -> Bool = { false }) {
         guard let start = strdup(path) else { return }
         defer { free(start) }
         var roots: [UnsafeMutablePointer<CChar>?] = [start, nil]
@@ -823,15 +836,19 @@ public final class Cleaner: @unchecked Sendable {
             let target = entry.pointee.fts_accpath!
             switch Int32(entry.pointee.fts_info) {
             case FTS_D:
+                guard allowPermissionChanges else { continue }
                 if entry.pointee.fts_statp.pointee.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 { lchflags(target, 0) }
                 if entry.pointee.fts_statp.pointee.st_mode & S_IRWXU != S_IRWXU { chmod(target, S_IRWXU) }
             case FTS_DP:
-                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, errno == EPERM {
+                if retryTransient(isStopped: isStopped, { rmdir(target) }) != 0, allowPermissionChanges, errno == EPERM {
                     lchflags(target, 0)
                     _ = retryTransient(isStopped: isStopped, { rmdir(target) })
                 }
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                if !allowPermissionChanges { return }
+                fallthrough
             default:
-                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || errno != EPERM { continue }
+                if retryTransient(isStopped: isStopped, { unlink(target) }) == 0 || !allowPermissionChanges || errno != EPERM { continue }
                 let info = entry.pointee.fts_statp.pointee
                 let other = info.st_nlink > 1 && info.st_mode & S_IFMT == S_IFREG ? open(target, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
                 lchflags(target, 0)
@@ -953,7 +970,7 @@ extension Item {
 
     /// True when the item is already inside `~/.Trash` and cleaning it permanently deletes it.
     public var isPermanentTrashDelete: Bool {
-        kind == .trashItem && reasons.contains(.inTrash)
+        kind == .trashItem && verdict == .review && reasons == [.inTrash]
     }
 
     /// True for items that can be regenerated and erased directly when on the support volume.

@@ -407,7 +407,10 @@ final class CleanModel {
     func isSelected(_ tile: MapTile) -> Bool { tile.items.allSatisfy(isSelected) }
 
     func canSelect(_ item: Item) -> Bool {
-        item.verdict == .safe || item.verdict == .review
+        if item.kind == .trashItem {
+            return item.isPermanentTrashDelete && macJunkItems[item.path] == item
+        }
+        return item.verdict == .safe || item.verdict == .review
     }
 
     func toggle(_ item: Item) {
@@ -573,6 +576,7 @@ final class CleanModel {
     func clean() async {
         let chosen = selection
         guard !working, !chosen.isEmpty else { return }
+        if macScanning, chosen.contains(where: \.isPermanentTrashDelete) { return }
         let scope: CleanTargetScope = page == .customFolder ? .customFolder : (mode == .mac ? .mac : .devAI)
         let source: CleanSource? = switch page {
         case .customFolder: .customFolder

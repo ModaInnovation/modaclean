@@ -223,6 +223,69 @@ final class MacJunkTests: Fixture {
         XCTAssertThrowsError(try cleaner().restore(record))
     }
 
+    func testPartiallyReadTrashFolderCannotBeDeletedEvenFromAnOlderScan() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let hidden = url("home/.Trash/archive/private")
+        let payload = Data(repeating: 0x42, count: 512 * 1024)
+        try writeDated("home/.Trash/archive/visible", Data(repeating: 0x41, count: 8192))
+        try writeDated("home/.Trash/archive/private/data", payload)
+        XCTAssertEqual(chmod(hidden.path, 0), 0)
+        defer { chmod(hidden.path, 0o700) }
+
+        let scan = try scanJunk()
+        XCTAssertEqual(scan.result.trashReadIssue, .incomplete)
+        let folder = try XCTUnwrap(scan.result.items.first { $0.kind == .trashItem })
+        XCTAssertEqual(folder.verdict, .keep)
+        XCTAssertTrue(folder.reasons.contains(.unreadable(1)))
+        XCTAssertFalse(folder.isPermanentTrashDelete)
+        XCTAssertEqual(cleaner().clean([folder]), [.skipped(.notAllowed)])
+
+        // Older snapshots listed the visible file and omitted the failed directory read.
+        var legacy = folder
+        legacy.verdict = .review
+        legacy.reasons = [.inTrash]
+        XCTAssertEqual(cleaner().clean([legacy]), [.skipped(.changed)])
+        XCTAssertEqual(Identity(hidden.path).map { $0.mode & 0o777 }, 0)
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertEqual(chmod(hidden.path, 0o700), 0)
+        XCTAssertEqual(try Data(contentsOf: hidden.appendingPathComponent("data")), payload)
+    }
+
+    func testTrashFolderBecomingUnreadableIsSkippedUntilACompleteRescan() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let hidden = url("home/.Trash/archive/private")
+        try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: true)
+        try writeDated("home/.Trash/archive/visible", Data(repeating: 0x41, count: 8192), daysAgo: 0)
+        let selected = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        XCTAssertEqual(selected.verdict, .review)
+
+        // The visible file count and size still match, so only a complete traversal can catch this.
+        let payload = Data(repeating: 0x42, count: 512 * 1024)
+        let file = hidden.appendingPathComponent("data")
+        let originalDate = try XCTUnwrap(Identity(hidden.path)?.modified)
+        try payload.write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: hidden.path)
+        XCTAssertEqual(chmod(hidden.path, 0), 0)
+        defer { chmod(hidden.path, 0o700) }
+        XCTAssertEqual(cleaner().clean([selected]), [.skipped(.changed)])
+        XCTAssertEqual(Identity(hidden.path).map { $0.mode & 0o777 }, 0)
+        XCTAssertTrue(records.isEmpty)
+        XCTAssertEqual(chmod(hidden.path, 0o700), 0)
+        XCTAssertEqual(try Data(contentsOf: file), payload)
+
+        let rescanned = try XCTUnwrap(scanJunk().result.items.first { $0.kind == .trashItem })
+        XCTAssertEqual(rescanned.files, 2)
+        XCTAssertEqual(chmod(hidden.path, 0o555), 0)
+        XCTAssertEqual(cleaner().clean([rescanned]), [.skipped(.changed)])
+        XCTAssertEqual(Identity(hidden.path).map { $0.mode & 0o777 }, 0o555)
+        XCTAssertEqual(try Data(contentsOf: file), payload)
+        XCTAssertEqual(chmod(hidden.path, 0o700), 0)
+        guard case .done(let record)? = cleaner().clean([rescanned]).first else { return XCTFail() }
+        XCTAssertEqual(record.method, .deletedFromTrash)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rescanned.path))
+        XCTAssertEqual(records.count, 1)
+    }
+
     func testSymlinkEscapesAreRejectedByScannerAndCleaner() throws {
         let payload = Data(repeating: 0x44, count: 8_000)
         try writeDated("home/important/file.txt", payload)

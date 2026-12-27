@@ -189,7 +189,7 @@ public struct Repository: Codable, Hashable, Sendable {
     public init(path: String) { self.path = path }
 }
 
-public struct Item: Codable, Identifiable, Sendable {
+public struct Item: Codable, Identifiable, Equatable, Sendable {
     public var id: Int
     public var path: String
     public var kind: Kind

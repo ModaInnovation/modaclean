@@ -76,7 +76,7 @@ struct PlanSheet: View {
                     : tr("清理 \(model.selected.count) 项", "Clean \(model.selected.count) items")
             ) { Task { await model.clean() } }
                 .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.selected.count == 0)
+                .disabled(model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
         case .rescue(let item):
             Button(tr("保全并清理", "Save and clean")) { Task { await model.rescue(item) } }.buttonStyle(ActionStyle(prominent: true))
         case .uninstall(let app):

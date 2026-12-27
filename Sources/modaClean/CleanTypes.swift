@@ -114,6 +114,8 @@ struct Group: Identifiable, Equatable, Sendable {
 
     static func == (a: Group, b: Group) -> Bool {
         guard a.kind == b.kind, a.freed == b.freed, a.main.count == b.main.count, a.small.count == b.small.count else { return false }
+        // A Trash entry can be replaced without changing its path or allocated size.
+        if a.kind == .trashItem { return a.main == b.main && a.small == b.small }
         for index in a.main.indices where a.main[index].path != b.main[index].path { return false }
         return true
     }

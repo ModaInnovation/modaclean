@@ -73,8 +73,11 @@ extension CleanModel {
         // Keep installers discovered by both scans in System Junk only (prevents duplicate map IDs and double totals).
         macLargeItems = MacScanResult.deduplicatingLarge(result.large, against: result.junk).items
         macLargeByPath = ScanSnapshot.itemsByPath(macLargeItems)
-        let validKeys = Set(macJunkItems.keys).union(macLargeByPath.keys)
-        macIncluded.formIntersection(validKeys)
+        // A permanent deletion always requires a new choice after a scan.
+        macIncluded = macIncluded.filter { path in
+            if let item = macJunkItems[path] { return item.kind != .trashItem }
+            return macLargeByPath[path] != nil
+        }
         rebuildMac()
         rebuildLargeFiles()
         updateSelected()

@@ -176,6 +176,9 @@ enum Wording {
         case .oldInstaller:
             return item.reasons.first.map(reason) ?? path(item.path)
         case .trashItem:
+            if item.verdict == .keep {
+                return tr("未能完整读取，已禁止清理", "Incomplete scan. This folder can’t be cleaned.")
+            }
             return tr("从废纸篓永久删除（无法撤销）", "Permanently delete from Trash (cannot be undone)")
         case .largeFile:
             let parent = path((item.path as NSString).deletingLastPathComponent)

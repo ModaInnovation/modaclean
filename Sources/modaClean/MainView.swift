@@ -312,7 +312,7 @@ struct MainView: View {
             Spacer()
             Button(tr("清理…", "Clean…")) { sheet = .clean }
                 .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.selected.count == 0)
+                .disabled(model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
                 .keyboardShortcut(.return, modifiers: .command)
         }
         .padding(.horizontal, model.page == .overview || model.page == .history ? ModaSettingsLayout.contentInset : 18)
@@ -804,8 +804,7 @@ struct ItemRow: View, Equatable {
     @State private var hovered = false
 
     static func == (a: ItemRow, b: ItemRow) -> Bool {
-        a.item.path == b.item.path && a.share == b.share && a.item.freed == b.item.freed && a.item.size == b.item.size
-            && a.item.reasons == b.item.reasons && a.selected == b.selected && a.selectable == b.selectable
+        a.item == b.item && a.share == b.share && a.selected == b.selected && a.selectable == b.selectable
             && a.focused == b.focused && a.useTotalSize == b.useTotalSize && a.showQuickLook == b.showQuickLook
             && a.titleOverride == b.titleOverride
     }
