@@ -254,7 +254,9 @@ struct Activity {
         // Index every ancestor so `user(of:)` / `worker(in:)` stay O(1) instead of scanning every process path.
         var current = path
         while current.count > 1 {
-            if self[keyPath: list][current] == nil { self[keyPath: list][current] = name }
+            // The first visit already indexed this path and all its ancestors in this snapshot.
+            guard self[keyPath: list][current] == nil else { break }
+            self[keyPath: list][current] = name
             let parent = (current as NSString).deletingLastPathComponent
             if parent == current { break }
             current = parent
