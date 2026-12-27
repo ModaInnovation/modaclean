@@ -6,6 +6,10 @@ struct Entry {
     var kind: Kind
     var allocated: Int64 = 0
     var modified: Int = 0
+    var modifiedNS: Int = 0
+    var changed: timespec?
+    var length: Int64 = -1
+    var generation: UInt32 = 0
     var links: UInt32 = 1
     var fileID: UInt64 = 0
     var cloneID: UInt64 = 0
@@ -28,10 +32,11 @@ final class DirectoryReader {
     deinit { buffer.deallocate() }
 
     /// 返回 false 表示目录没有读完整。已知条目数时，读满就停，省掉一次确认结尾的系统调用。
-    func read(_ path: String, expecting expected: Int? = nil, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
+    func read(_ path: String, expecting expected: Int? = nil, verifying: Bool = false,
+              isStopped: () -> Bool = { false }, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
         ScanMetrics.noteDirectoryRead()
         readError = nil
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(path, O_RDONLY | O_DIRECTORY | (verifying ? O_NOFOLLOW_ANY : O_NOFOLLOW) | O_CLOEXEC)
         guard fd >= 0 else {
             readError = errno
             return false
@@ -44,10 +49,15 @@ final class DirectoryReader {
             | attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
         wanted.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS | ATTR_DIR_ENTRYCOUNT)
         wanted.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
+        if verifying {
+            wanted.commonattr |= attrgroup_t(ATTR_CMN_CHGTIME | ATTR_CMN_GEN_COUNT)
+            wanted.fileattr |= attrgroup_t(ATTR_FILE_DATALENGTH)
+        }
         wanted.forkattr = attrgroup_t(ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS | ATTR_CMNEXT_CLONE_REFCNT)
 
         var complete = true, seen = 0
         while true {
+            if isStopped() { return false }
             let count = getattrlistbulk(fd, &wanted, buffer, Self.capacity, UInt64(FSOPT_ATTR_CMN_EXTENDED))
             if count == 0 { return complete }
             if count < 0 {
@@ -89,11 +99,17 @@ final class DirectoryReader {
             default: break
             }
         }
-        if has(returned.commonattr, ATTR_CMN_MODTIME) { entry.modified = take(timespec.self).tv_sec }
+        if has(returned.commonattr, ATTR_CMN_MODTIME) {
+            let modified = take(timespec.self)
+            entry.modified = modified.tv_sec
+            entry.modifiedNS = modified.tv_nsec
+        }
+        if has(returned.commonattr, ATTR_CMN_CHGTIME) { entry.changed = take(timespec.self) }
         if has(returned.commonattr, ATTR_CMN_FLAGS), take(UInt32.self) & UInt32(SF_DATALESS) != 0 {
             // 只在云端的内容不占本机空间，进入目录还会触发下载。但删掉它云端也会没，所以算作没读完整。
             return false
         }
+        if has(returned.commonattr, ATTR_CMN_GEN_COUNT) { entry.generation = take(UInt32.self) }
         if has(returned.commonattr, ATTR_CMN_FILEID) { entry.fileID = take(UInt64.self) }
         if has(returned.dirattr, ATTR_DIR_ENTRYCOUNT) { entry.children = Int(take(UInt32.self)) }
         if has(returned.dirattr, ATTR_DIR_MOUNTSTATUS), take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0 {
@@ -102,11 +118,25 @@ final class DirectoryReader {
         }
         if has(returned.fileattr, ATTR_FILE_LINKCOUNT) { entry.links = take(UInt32.self) }
         if has(returned.fileattr, ATTR_FILE_ALLOCSIZE) { entry.allocated = take(Int64.self) }
+        if has(returned.fileattr, ATTR_FILE_DATALENGTH) { entry.length = take(Int64.self) }
         if has(returned.forkattr, ATTR_CMNEXT_CLONEID) { entry.cloneID = take(UInt64.self) }
         if has(returned.forkattr, ATTR_CMNEXT_EXT_FLAGS) { entry.mayShare = take(UInt64.self) & UInt64(EF_MAY_SHARE_BLOCKS) != 0 }
         if has(returned.forkattr, ATTR_CMNEXT_CLONE_REFCNT) { entry.cloneRefs = take(UInt32.self) }
         body(name, entry)
         return true
+    }
+
+    /// A nonzero write generation identifies the same file data across unlink
+    /// and flag changes. Zero (including a writable mapping) is inconclusive.
+    static func writeGeneration(_ fd: Int32) -> UInt32 {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.commonattr = attrgroup_t(ATTR_CMN_GEN_COUNT)
+        var reply = (UInt32(0), UInt32(0))
+        let status = withUnsafeMutableBytes(of: &reply) {
+            fgetattrlist(fd, &wanted, $0.baseAddress!, $0.count, UInt32(FSOPT_ATTR_CMN_EXTENDED))
+        }
+        return status == 0 && reply.0 == 8 ? reply.1 : 0
     }
 
     /// 克隆后又改过的文件只和别处共享一部分，数量很少，单独查询独占的大小。

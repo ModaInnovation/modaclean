@@ -14,6 +14,7 @@ final class TrashRemoval {
         let suffix: String
         let inode: UInt64
         let directory: Bool
+        let file: Bool
     }
 
     private let rootLength: Int
@@ -31,13 +32,13 @@ final class TrashRemoval {
               id.flags & protected == 0, id.isDirectory || id.isRegularFile || id.isSymlink,
               !id.isDirectory || access(path, R_OK | W_OK | X_OK) == 0,
               faccessat(AT_FDCWD, path, _DELETE_OK, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
-        targets.append(Target(suffix: String(path.dropFirst(rootLength)), inode: inode, directory: id.isDirectory))
+        targets.append(Target(suffix: String(path.dropFirst(rootLength)), inode: inode, directory: id.isDirectory, file: id.isRegularFile))
         return true
     }
 }
 
 extension Cleaner {
-    func deleteFromTrash(_ item: Item, removal: TrashRemoval) throws -> CleanOutcome {
+    func deleteFromTrash(_ item: Item, removal: TrashRemoval, emit: (CleanEvent) -> Void) throws -> CleanOutcome {
         let history = History(support)
         var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0,
                                  method: .deletedFromTrash, inode: item.inode, source: .macJunk)
@@ -57,6 +58,9 @@ extension Cleaner {
             return finishIncomplete(record, removed: 0, failure: "trashHistory")
         }
         if isStopped || Task.isCancelled { return finishIncomplete(record, removed: 0, failure: "cancelled") }
+        let counter = RemovalCounter()
+        emit(.staged(item))
+        emit(.deleting(item, counter))
         var removed = 0
         for target in removal.targets.reversed() {
             guard remove(target, from: pending, device: staged.device) else {
@@ -65,6 +69,10 @@ extension Cleaner {
                 return finishIncomplete(record, removed: count, failure: "trashBlocked")
             }
             removed += 1
+            counter.count(file: target.file)
+        }
+        guard Identity(pending) == nil, errno == ENOENT else {
+            return finishIncomplete(record, removed: nil, failure: "trashBlocked")
         }
         record.trashPath = nil
         record.trashProgress = nil
@@ -116,6 +124,7 @@ extension Cleaner {
         let history = History(support)
         var handled: Set<String> = []
         for var record in records {
+            if isStopped || Task.isCancelled { break }
             guard record.kind == .trashItem, record.method == .deletedFromTrash, record.inode != 0,
                   (record.path as NSString).deletingLastPathComponent == home + "/.Trash",
                   let pending = record.trashPath, (pending as NSString).deletingLastPathComponent == staging.path,
@@ -144,8 +153,9 @@ extension Cleaner {
             }
             var removed = progress.removed
             if removed == nil, let total = progress.total {
-                removed = Self.removedEntries(in: remaining, total: total)
+                removed = Self.removedEntries(in: remaining, total: total, isStopped: { self.isStopped || Task.isCancelled })
             }
+            if isStopped || Task.isCancelled { break }
             if case .partial(let updated) = finishIncomplete(record, removed: removed, failure: "trashBlocked") {
                 history.append(updated)
             }
@@ -153,13 +163,14 @@ extension Cleaner {
         return handled
     }
 
-    private static func removedEntries(in root: String, total: Int) -> Int? {
+    private static func removedEntries(in root: String, total: Int, isStopped: () -> Bool = { false }) -> Int? {
         guard total > 0, let id = Identity(root), !id.isSymlink else { return nil }
         if !id.isDirectory { return total == 1 ? 0 : nil }
         let reader = DirectoryReader()
         var count = 1
         var directories = [root]
         while let path = directories.popLast() {
+            if isStopped() { return nil }
             guard reader.read(path, { name, entry in
                 count += 1
                 if entry.kind == .directory { directories.append(path + "/" + String(cString: name)) }

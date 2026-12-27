@@ -64,7 +64,9 @@ final class CleanModel {
     var folderPickerTrigger = 0
     var includesProtected = false
     var disk = Disk()
-    var progress: Progress?
+    var progress: CleanupProgress?
+    var activePlan: PlanSheet.Plan = .clean
+    private(set) var restoring = false
     var report: Report?
     var history: [CleanRecord] = []
     var recoveredTrash = false
@@ -246,16 +248,6 @@ final class CleanModel {
     func start() {
         disk = .current()
         history = History(support).load()
-        let cleaner = cleaner
-        Task { [weak self] in
-            let recovered = await Task.detached(priority: .utility) { cleaner.resume() }.value
-            if recovered, let self {
-                self.history = History(self.support).load()
-                self.discardTrashSnapshot()
-                self.recoveredTrash = true
-            }
-        }
-
         if let saved = store.load() {
             if defaults?.object(forKey: Self.protectedKey) == nil {
                 includesProtected = saved.includesProtected
@@ -275,6 +267,22 @@ final class CleanModel {
         refreshDerived()
 
         access.monitor.onGranted = { [weak self] _ in self?.countWhatWasMissing() }
+        if cleaner.needsRecovery {
+            let recovery = CleanupProgress(total: 0, recovering: true)
+            progress = recovery
+            Task {
+                await run(recovery, scope: .devAI, rescanAfterDev: false) { cleaner, notify in
+                    cleaner.resume(onEvent: notify)
+                    return nil
+                }
+                scanOnStart()
+            }
+        } else {
+            scanOnStart()
+        }
+    }
+
+    private func scanOnStart() {
         // Back from turning on Full Disk Access: return to the same page and finish the job.
         if comeBack() { return }
 
@@ -560,7 +568,7 @@ final class CleanModel {
 
     // MARK: - Cleaning & Rescue
 
-    var working: Bool { progress != nil }
+    var working: Bool { progress != nil || restoring }
 
     var backups: Summary {
         let archives = history.filter { !$0.restored }.compactMap(\.archive)
@@ -594,7 +602,8 @@ final class CleanModel {
         default: mode == .devAI ? .devAI : nil
         }
         let roots = scope == .customFolder ? customRoots : []
-        await run(total: chosen.count, scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
+        activePlan = .clean
+        await run(CleanupProgress(total: chosen.count), scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
             cleaner.clean(chosen, source: source, customRoots: roots, onEvent: notify)
             return nil
         }
@@ -604,9 +613,11 @@ final class CleanModel {
         guard !working else { return }
         let scope: CleanTargetScope = page == .customFolder || item.kind == .folderItem ? .customFolder : .devAI
         let roots = scope == .customFolder ? customRoots : []
-        await run(total: 1, scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
+        activePlan = .rescue(item)
+        let progress = CleanupProgress(total: 1)
+        await run(progress, scope: scope, rescanAfterDev: scope == .devAI) { cleaner, notify in
             notify(.started(item))
-            let outcome = cleaner.rescue(item, customRoots: roots) { stage in Task { @MainActor in self.progress?.stage = stage } }
+            let outcome = cleaner.rescue(item, customRoots: roots) { stage in Task { @MainActor in progress.stage = stage } }
             notify(.finished(item, outcome))
             if case .done(let record) = outcome { return record }
             return nil
@@ -618,79 +629,97 @@ final class CleanModel {
         let items = app.uninstallItems
         guard !working, app.canUninstall, let body = items.first else { return }
         let related = items.dropFirst().filter { picked.contains($0.path) }
-        await run(total: 1 + related.count, scope: .mac, rescanAfterDev: false) { cleaner, notify in
+        activePlan = .uninstall(app)
+        await run(CleanupProgress(total: 1 + related.count), scope: .mac, rescanAfterDev: false) { cleaner, notify in
             cleaner.uninstall(body, related: related, onEvent: notify)
             return nil
         }
     }
 
     func stop() {
-        progress?.stopping = true
+        progress?.stop()
         cleanJob?.cancel()
         cleaner.stop()
     }
     func dismissReport() { report = nil }
 
     private func run(
-        total: Int,
+        _ task: CleanupProgress,
         scope: CleanTargetScope,
         rescanAfterDev: Bool,
         _ body: @escaping @Sendable (Cleaner, @escaping @Sendable (CleanEvent) -> Void) -> CleanRecord?
     ) async {
-        progress = Progress(total: total)
+        let recovering = task.phase == .recovering
+        progress = task
+        report = nil
+        let timer = Task {
+            while !Task.isCancelled {
+                task.sample()
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        defer { timer.cancel() }
         cancelAllScans()
         // Finish any outstanding snapshot writes before removing cleaned paths.
         while devScanning || macScanning || customScanning || space.scanning || apps.scanning {
+            if Task.isCancelled { break }
             try? await Task.sleep(for: .milliseconds(20))
         }
-        if progress?.stopping == true {
+        if Task.isCancelled { task.stop() }
+        if task.stopping && !recovering {
+            task.finish()
             progress = nil
-            report = Report()
+            report = task.report
             return
         }
-        report = nil
-        let before = Disk.current(), cleaner = cleaner
+        task.report.before = .current()
+        let cleaner = cleaner
         let (events, feed) = AsyncStream.makeStream(of: CleanEvent.self)
         let job = Task.detached(priority: .userInitiated) {
             defer { feed.finish() }
             return body(cleaner) { feed.yield($0) }
         }
         cleanJob = job
-        var result = Report(before: before)
-        for await event in events {
-            switch event {
-            case .started(let item): progress?.current = Wording.title(item)
-            case .finished(let item, let outcome):
-                progress?.finished += 1
-                switch outcome {
-                case .done(let record): result.done.append(record)
-                case .partial(let record): result.partial.append(record)
-                case .skipped(.changed) where item.isPermanentTrashDelete:
-                    result.skipped.append((item, tr("项目有变化、被锁定或权限不足。", "Item changed, is locked, or lacks permissions.")))
-                case .skipped(let reason): result.skipped.append((item, Wording.skip(reason)))
-                case .failed(let message): result.skipped.append((item, Wording.failure(message)))
-                }
-            case .erasing: progress?.erasing = true
-            }
+        // Cancelling an AsyncStream consumer would drop the final partial results.
+        let reader = Task {
+            for await event in events { task.handle(event) }
         }
-        result.rescued = await job.value
+        await withTaskCancellationHandler {
+            await reader.value
+        } onCancel: {
+            job.cancel()
+            cleaner.stop()
+        }
+        if Task.isCancelled { task.stop() }
+        task.report.rescued = await job.value
         cleanJob = nil
-        result.after = .current()
-        if !result.done.isEmpty {
-            forget(Set(result.done.map(\.path)), in: scope, saveMac: result.partial.isEmpty)
+        task.transition(.verifying)
+        let partialTrash = task.report.partial.contains { $0.trashProgress != nil }
+        let moved = task.report.done + task.report.partial.filter { $0.eraseProgress != nil }
+        if recovering {
+            let paths = Set(moved.filter { $0.eraseProgress?.issue != .changed && $0.eraseProgress?.issue != .unknown }.map(\.path))
+            if !paths.isEmpty {
+                forget(paths, in: .devAI, saveMac: false)
+                forget(paths, in: .mac, saveMac: false)
+            }
+        } else if !moved.isEmpty {
+            forget(Set(moved.map(\.path)), in: scope, saveMac: !partialTrash)
             await space.persist()
             await apps.persist()
         }
+        let historyStore = History(support)
+        history = await Task.detached { historyStore.load() }.value
+        disk = .current()
+        task.report.after = disk
+        task.finish()
         progress = nil
-        report = result
-        history = History(support).load()
-        if !result.partial.isEmpty {
+        if !recovering || !moved.isEmpty { report = task.report }
+        if partialTrash || task.report.recoveredTrash {
             discardTrashSnapshot()
-            rescanMac()
+            recoveredTrash = task.report.recoveredTrash
+            if partialTrash { rescanMac() }
         }
-        if rescanAfterDev && !result.done.isEmpty {
-            rescanDev()
-        }
+        if rescanAfterDev && !moved.isEmpty { rescanDev() }
     }
 
     private func discardTrashSnapshot() {
@@ -735,6 +764,9 @@ final class CleanModel {
     }
 
     func restore(_ record: CleanRecord) async -> String? {
+        guard !working else { return Wording.failure("busy") }
+        restoring = true
+        defer { restoring = false }
         let cleaner = cleaner
         let result = await Task.detached(priority: .userInitiated) { Result { try cleaner.restore(record) } }.value
         history = History(support).load()

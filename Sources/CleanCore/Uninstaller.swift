@@ -12,12 +12,14 @@ extension Cleaner {
     /// Everything is checked before anything moves. The app goes first, and if it can’t, its data stays put.
     @discardableResult
     public func uninstall(_ app: Item, related: [Item], onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }) -> [CleanOutcome] {
+        guard operationLock.try() else { return [.failed("busy")] }
+        defer { operationLock.unlock() }
         stopped.store(false, ordering: .sequentiallyConsistent)
         let batch = UUID()
         func move(_ item: Item) -> CleanOutcome {
             do {
                 let record = try discard(item, source: .apps, batch: batch)
-                History(support).append(record)
+                if !History(support).append(record) { onEvent(.historyFailed) }
                 return .done(record)
             } catch let error as CleanFailure {
                 return .failed(error.message)
@@ -37,7 +39,7 @@ extension Cleaner {
         let matcher = AppsScanner.matcher(installed), target = installed.firstIndex { $0.app.path == app.path }
         let approved = related.map { ($0, approve($0, for: app, matcher: matcher, target: target)) }
 
-        var outcomes = [isStopped ? .failed("cancelled") : move(app)]
+        var outcomes = [isStopped || Task.isCancelled ? .failed("cancelled") : move(app)]
         onEvent(.finished(app, outcomes[0]))
         guard case .done = outcomes[0] else { return outcomes }
         for (item, fresh) in approved {

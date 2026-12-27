@@ -9,7 +9,10 @@ import Synchronization
 extension Cleaner {
     /// Blocks until rescue finishes; call off the main thread.
     public func rescue(_ item: Item, customRoots: [String] = [], onStage: @escaping @Sendable (RescueStage) -> Void = { _ in }) -> CleanOutcome {
+        guard operationLock.try() else { return .failed("busy") }
+        defer { operationLock.unlock() }
         stopped.store(false, ordering: .sequentiallyConsistent)
+        guard !Task.isCancelled else { return .failed("cancelled") }
         gitSession.reset()
         return GitSessions.bind(gitSession) {
             rescueBound(item, customRoots: customRoots, onStage: onStage)
@@ -78,7 +81,10 @@ extension Cleaner {
             try Self.move(packed.path, backup.path)
             chmod(backup.path, 0o600)
             var record = CleanRecord(path: item.path, kind: item.kind, label: item.label, freed: 0, method: .trashed, inode: fresh.inode, archive: backup.path, source: source)
-            History(support).append(record)
+            guard History(support).append(record) else {
+                try? FileManager.default.removeItem(at: backup)
+                throw CleanFailure(message: "history")
+            }
             do {
                 var target = fresh
                 target.kind = item.kind

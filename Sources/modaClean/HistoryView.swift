@@ -92,7 +92,11 @@ struct HistoryView: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 1) {
-                if let progress = record.trashProgress {
+                if let progress = record.eraseProgress {
+                    Text(tr("已删除 \(progress.removed) 个文件", "\(progress.removed) files deleted"))
+                        .font(ModaTypography.caption).foregroundStyle(ModaTheme.warning)
+                        .help(Wording.eraseProgress(progress))
+                } else if let progress = record.trashProgress {
                     Text(Wording.trashProgress(progress)).font(ModaTypography.caption).foregroundStyle(ModaTheme.danger)
                 } else {
                     Text(Wording.size(members.reduce(0) { $0 + $1.freed })).font(.system(size: 12.5, weight: .medium).monospacedDigit())
@@ -100,6 +104,13 @@ struct HistoryView: View {
                 Text("\(state(record)) · \(Wording.ago(record.date))").font(.system(size: 11)).foregroundStyle(ModaTheme.quiet)
             }
             HStack(spacing: 6) {
+                if record.eraseProgress != nil {
+                    Button(tr("查看暂存", "Show staging")) {
+                        NSWorkspace.shared.open(model.support.appendingPathComponent("Removing"))
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                    .disabled(model.working)
+                }
                 if record.trashProgress?.locationUnknown == false, let pending = record.trashPath {
                     Button(tr("查看余项", "Show remaining")) {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: pending)])
@@ -124,6 +135,13 @@ struct HistoryView: View {
     }
 
     private func state(_ record: CleanRecord) -> String {
+        if let progress = record.eraseProgress {
+            switch progress.issue {
+            case .changed, .unknown, .history: return tr("删除结果待核对", "Check deletion")
+            case .io, .denied: return tr("删除失败，余项已暂存", "Failed · remainder staged")
+            default: return tr("已暂存，待继续", "Staged · pending")
+            }
+        }
         if let progress = record.trashProgress {
             if progress.locationUnknown { return tr("请核对废纸篓", "Check Trash") }
             return record.trashPath == nil ? tr("余项已放回废纸篓", "Remainder in Trash") : tr("余项已暂存", "Remainder staged")

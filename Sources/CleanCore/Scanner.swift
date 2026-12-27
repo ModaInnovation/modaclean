@@ -112,6 +112,7 @@ public final class Scanner: @unchecked Sendable {
     private let checks = OperationQueue()
     private let context = DispatchGroup()
     private var activity = Activity()
+    var eraseChecks: EraseChecks?
     private var sessions: [String: Agent] = [:]
     /// Session folders plus every ancestor, so `agent(of:)` is a dictionary lookup.
     private var sessionIndex: [String: Agent] = [:]
@@ -385,7 +386,9 @@ public final class Scanner: @unchecked Sendable {
         let seeking = looking || job.mode == .artifact
 
         // 工作树在读到 .git 时才认出来，因此先把大小记在局部，最后再决定归给谁。
-        let complete = reader.read(job.path, expecting: job.children) { name, entry in
+        var targets: [EraseTarget] = []
+        let complete = reader.read(job.path, expecting: job.children, verifying: eraseChecks != nil) { name, entry in
+            if eraseChecks != nil { targets.append(EraseTarget(name: String(cString: name), entry: entry)) }
             newest = max(newest, entry.modified)
             switch entry.kind {
             case .directory:
@@ -423,6 +426,7 @@ public final class Scanner: @unchecked Sendable {
             }
         }
 
+        if complete { eraseChecks?.record(targets, at: job.path) }
         // Swift 包管理器自己的下载镜像，不是谁的仓库。
         let mirror = job.mode == .artifact && job.node?.label == ".build" && job.path.hasPrefix(job.node!.path + "/repositories/")
         let bare = hasHead && bareFolders == 2 && !gitFolder && !gitFile && !mirror

@@ -1110,6 +1110,72 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(model.history.isEmpty)
     }
 
+    func testCleanupProgressResetsEstimatesBelowOneFilePerSecond() throws {
+        let (_, support, _) = try emptySandbox()
+        let progress = CleanupProgress(total: 1, log: DiagnosticCenter(directoryURL: support))
+        var target = item(1, "/example/cache")
+        target.files = 100
+        let counter = RemovalCounter()
+        progress.handle(.staged(target))
+        progress.handle(.deleting(target, counter))
+        progress.handle(.erasing)
+        var now = ProcessInfo.processInfo.systemUptime
+        for (index, count) in [3, 2, 1, 3, 3, 3, 0].enumerated() {
+            for _ in 0..<count { counter.count(file: true) }
+            now += 1.02
+            progress.sample(now: now)
+            XCTAssertNotNil(progress.remaining)
+            if index == 2 || index == 6 { XCTAssertEqual(progress.speed, 0) }
+            if index == 5 { XCTAssertNotNil(progress.eta) } else { XCTAssertNil(progress.eta) }
+        }
+    }
+
+    func testCleanupProgressDropsUnreliableEstimatesAndExportsOnlyAggregates() async throws {
+        let (_, support, _) = try emptySandbox()
+        let center = DiagnosticCenter(directoryURL: support)
+        let progress = CleanupProgress(total: 1, log: center)
+        var target = item(1, "/Users/Example/private-project/node_modules")
+        target.files = 2
+        let counter = RemovalCounter()
+        progress.handle(.preflight(items: 1, files: 2))
+        progress.handle(.started(target))
+        progress.handle(.staged(target))
+        progress.handle(.deleting(target, counter))
+        progress.handle(.erasing)
+        counter.count(file: true)
+        progress.sample()
+        XCTAssertEqual(progress.remaining, 1)
+        XCTAssertEqual(progress.finished, 0)
+        counter.count(file: true)
+        progress.sample()
+        XCTAssertNil(progress.remaining)
+        XCTAssertNil(progress.eta)
+        let now = ProcessInfo.processInfo.systemUptime
+        for _ in 0..<1000 { progress.sample(now: now + 31) }
+        progress.stop()
+        progress.handle(.finished(target, .failed("private-project@example.com")))
+        progress.finish()
+        XCTAssertEqual(progress.report.failed, 1)
+        let zip = support.appendingPathComponent("test.zip")
+        let logs = await center.recentLogsAsync()
+        try DiagnosticBundleExporter.exportArchive(environment: .current(displays: []), logText: logs, to: zip)
+        let unzip = Process(), output = Pipe()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-p", zip.path, "runtime.log"]
+        unzip.standardOutput = output
+        try unzip.run()
+        let exported = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        unzip.waitUntilExit()
+        XCTAssertEqual(unzip.terminationStatus, 0)
+        XCTAssertFalse(exported.contains("private-project") || exported.contains("node_modules") || exported.contains("/Users/"))
+        let entries = try exported.split(separator: "\n").map { try JSONDecoder().decode(DiagnosticLogEntry.self, from: Data($0.utf8)) }
+        XCTAssertEqual(entries.filter { $0.event == "stalled" }.count, 1)
+        XCTAssertLessThan(entries.count, 12)
+        XCTAssertTrue(entries.contains { $0.event == "stop" && $0.fields["queued"] == "1" })
+        XCTAssertEqual(entries.last?.fields["reason"], "other")
+        XCTAssertEqual(entries.last?.fields["removed"], "2")
+    }
+
     func testTrashModelRecoversStagedContentsAndInvalidatesOldSelection() async throws {
         let (options, support, defaults) = try emptySandbox()
         let id = UUID()
@@ -1146,6 +1212,41 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.history.first?.trashProgress?.removed, 1)
         XCTAssertNil(model.history.first?.trashPath)
         XCTAssertEqual(try String(contentsOfFile: path + "/file", encoding: .utf8), "keep")
+    }
+
+    func testCancelledCallerStillCollectsInFlightTrashResult() async throws {
+        let (options, support, _) = try emptySandbox()
+        let file = URL(fileURLWithPath: options.home).appendingPathComponent(".Trash/selected")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: file)
+        let cleaner = Cleaner(options: options, support: support) { _ in throw CocoaError(.fileWriteNoPermission) }
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support, cleaner: cleaner)
+        model.mode = .mac
+        model.page = .macJunk
+        model.rescanMac()
+        while model.macScanning { try await Task.sleep(for: .milliseconds(10)) }
+        model.toggle(try XCTUnwrap(model.macJunkItems[file.path]))
+        let started = expectation(description: "Trash item verified")
+        let proceed = DispatchSemaphore(value: 0)
+        let unlink = cleaner.removeTrashEntry
+        cleaner.removeTrashEntry = { parent, name, directory in
+            started.fulfill()
+            XCTAssertEqual(proceed.wait(timeout: .now() + 10), .success)
+            return unlink(parent, name, directory)
+        }
+        let job = Task { await model.clean() }
+        await fulfillment(of: [started], timeout: 30)
+        model.page = .general
+        await model.clean()
+        XCTAssertTrue(model.working)
+        job.cancel()
+        proceed.signal()
+        await job.value
+        XCTAssertTrue(model.report?.stopped == true)
+        XCTAssertEqual(model.report?.removed, 1)
+        XCTAssertEqual(model.report?.done, model.history)
+        XCTAssertEqual(model.history.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testTrashModelDistinguishesLockedPartialAndCompleteCleanup() async throws {

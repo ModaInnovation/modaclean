@@ -343,6 +343,8 @@ enum Wording {
 
     static func failure(_ message: String) -> String {
         switch message {
+        case "busy": tr("请等待当前操作完成。", "Wait for the current operation to finish.")
+        case "history": tr("无法保存清理记录，项目留在原处。", "Couldn’t save the record. The item remains in place.")
         case "trashBlocked": tr("未能删除，项目已放回废纸篓。", "Couldn’t delete this item. It was returned to Trash.")
         case "trashHistory": tr("无法保存清理记录，项目已放回废纸篓。", "Couldn’t save the cleanup record. The item was returned to Trash.")
         case "verify": tr("备份核对不一致，原文件夹没有动", "The backup didn’t match, so the original wasn’t touched")
@@ -351,6 +353,25 @@ enum Wording {
         case "changed": tr("扫描后有变化，没有动它", "Changed since the scan, so it was left alone")
         case "noTrash": tr("此卷宗不支持废纸篓，未删除任何文件。", "This volume doesn’t have a Trash, so nothing was deleted.")
         default: tr("没有成功，原文件夹没有动（\(message)）", "Didn’t work, and the original wasn’t touched (\(message))")
+        }
+    }
+
+    static func duration(_ seconds: Int) -> String {
+        let minutes = seconds / 60
+        return minutes < 60 ? String(format: "%d:%02d", minutes, seconds % 60)
+            : String(format: "%d:%02d:%02d", minutes / 60, minutes % 60, seconds % 60)
+    }
+
+    static func eraseProgress(_ progress: EraseProgress) -> String {
+        switch progress.issue {
+        case .unknown, .changed, .history:
+            return tr("无法核实删除结果。请在「清理记录」中核对暂存内容。", "Deletion couldn’t be verified. Check temporary storage in History.")
+        case .denied, .io:
+            return tr("删除失败。请在「清理记录」中查看余项，下次打开时将重试。", "Deletion failed. Check remaining items in History. modaClean will retry on next launch.")
+        default:
+            let count = progress.remaining.map { tr("约剩 \($0) 个文件。", "About \($0) files left. ") }
+                ?? tr("剩余数量未知。", "Remaining count unknown. ")
+            return count + tr("余项已暂存，下次打开时继续删除。", "Staged items will resume on next launch.")
         }
     }
 
