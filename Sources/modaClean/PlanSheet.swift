@@ -48,11 +48,13 @@ struct PlanSheet: View {
                 case .rescue(let item): rescue(item)
                 case .uninstall(let app): uninstall(app)
                 }
+                rescanPrompt
                 Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                 HStack(spacing: 10) {
                     Spacer()
                     Button(tr("取消", "Cancel")) { dismiss() }.buttonStyle(ActionStyle()).keyboardShortcut(.cancelAction)
                     confirm
+                        .disabled(model.scanning || model.working)
                 }
             }
         }
@@ -65,6 +67,23 @@ struct PlanSheet: View {
         .onChange(of: model.working) {
             if !model.working && model.report == nil { dismiss() }
         }
+        .onChange(of: model.scanning) {
+            if model.scanning && !model.working && model.report == nil { dismiss() }
+        }
+    }
+
+    private var rescanPrompt: some View {
+        ModaInlineBanner(
+            message: tr("文件可能已变化。要先重新扫描，再核对清单吗？", "Files may have changed. Rescan and review the list first?"),
+            title: model.scannedAt.map { tr("上次扫描 \(Wording.date($0))", "Last scan \(Wording.date($0))") },
+            symbol: "clock",
+            actionTitle: tr("重新扫描", "Rescan"),
+            onAction: {
+                dismiss()
+                model.rescan()
+            }
+        )
+        .disabled(model.scanning || model.working)
     }
 
     @ViewBuilder private var confirm: some View {
@@ -78,7 +97,7 @@ struct PlanSheet: View {
                     : tr("清理 \(model.selected.count) 项", "Clean \(model.selected.count) items")
             ) { Task { await model.clean() } }
                 .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
+                .disabled(model.selected.count == 0)
         case .rescue(let item):
             Button(tr("保全并清理", "Save and clean")) { Task { await model.rescue(item) } }.buttonStyle(ActionStyle(prominent: true))
         case .uninstall(let app):

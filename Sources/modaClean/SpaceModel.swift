@@ -11,6 +11,7 @@ final class SpaceModel {
     private(set) var current = SpaceResult.top
     private(set) var scanning = false
     private(set) var scannedAt: Date?
+    private(set) var restrictedScanDate: Date?
     private(set) var stats = ScanStats()
 
     @ObservationIgnored private let options: ScanOptions
@@ -23,6 +24,17 @@ final class SpaceModel {
     }
 
     // MARK: - Scanning
+
+    func restore(fullDiskAccess: Bool, includingProtected: Bool) {
+        guard result == nil, !scanning, let saved = store.load() else { return }
+        // 可以展示范围更小的旧结果，不能展示当前权限或设置已排除的位置。
+        guard !saved.result.fullDiskAccess || fullDiskAccess,
+              includingProtected || (!saved.includesProtected && saved.result.skippedProtected) else {
+            restrictedScanDate = saved.date
+            return
+        }
+        show(saved.result, date: saved.date)
+    }
 
     func scan(includingProtected: Bool) {
         guard !scanning else { return }
@@ -59,12 +71,16 @@ final class SpaceModel {
     }
 
     func persist() async {
-        guard let result, let scannedAt else { return store.invalidate() }
+        guard let result, let scannedAt else {
+            restrictedScanDate = nil
+            return store.invalidate()
+        }
         await store.persist(.init(date: scannedAt, includesProtected: !result.skippedProtected, result: result))
     }
 
     func show(_ result: SpaceResult, date: Date) {
         self.result = result
+        restrictedScanDate = nil
         scannedAt = date
         stats = result.stats
         stayInside()

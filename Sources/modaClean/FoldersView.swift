@@ -21,6 +21,9 @@ struct FoldersView: View {
                 scanning
             } else if let result = space.result {
                 results(result)
+            } else if let date = space.restrictedScanDate {
+                RestrictedScanView(model: model, date: date)
+                beforeScan
             } else {
                 ModaEmptyState(
                     symbol: "chart.pie",
@@ -89,7 +92,9 @@ struct FoldersView: View {
     private func results(_ result: SpaceResult) -> some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                if !result.fullDiskAccess, !model.access.granted, !hideAccessHint {
+                if (!result.fullDiskAccess && model.access.granted) || (result.skippedProtected && model.includesProtected) {
+                    ModaInlineBanner(message: tr("上次扫描范围较小，重新扫描可统计更多目录。", "The last scan covered fewer folders. Rescan to include more."))
+                } else if !result.fullDiskAccess, !hideAccessHint {
                     ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
                 } else if result.skippedProtected {
                     ModaInlineBanner(

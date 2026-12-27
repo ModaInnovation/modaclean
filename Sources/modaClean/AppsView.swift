@@ -24,6 +24,9 @@ struct AppsView: View {
                 scanning
             } else if let result = apps.result {
                 results(result)
+            } else if let date = apps.restrictedScanDate {
+                RestrictedScanView(model: model, date: date)
+                beforeScan
             } else {
                 ModaEmptyState(
                     symbol: "square.grid.3x3",
@@ -56,7 +59,7 @@ struct AppsView: View {
                             .foregroundStyle(ModaTheme.accentText)
                     }
                 }
-                Text(tr("本体、缓存和数据加在一起，勾选可清理缓存。", "Check an app to clean its caches."))
+                Text(tr("本体、缓存和数据加在一起，勾选可清理缓存。", "Select apps to clear caches."))
                     .font(ModaTypography.body)
                     .foregroundStyle(ModaTheme.quiet)
                     .lineLimit(1)
@@ -96,7 +99,9 @@ struct AppsView: View {
     private func results(_ result: AppsResult) -> some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                if !result.fullDiskAccess, !model.access.granted, !hideAccessHint {
+                if !result.fullDiskAccess && model.access.granted {
+                    ModaInlineBanner(message: tr("上次扫描时权限有限，重新扫描可统计更多应用数据。", "The last scan had limited access. Rescan to include more app data."))
+                } else if !result.fullDiskAccess, !hideAccessHint {
                     ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
                 }
                 if !guiding, apps.map.first.map({ $0.tiles.count > 1 }) == true {
@@ -367,7 +372,7 @@ struct AppDetail: View {
             if app.canUninstall {
                 Button(tr("卸载…", "Uninstall…")) { uninstall(app) }
                     .buttonStyle(ActionStyle(destructive: true))
-                    .disabled(model.working)
+                    .disabled(model.working || model.scanning)
             } else if app.needsAdmin {
                 hint(tr("卸载这个应用需要管理员密码。请在访达中把它移到废纸篓。", "Removing this app takes an administrator password. Move it to the Trash in Finder."))
             }

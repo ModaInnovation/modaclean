@@ -997,7 +997,9 @@ final class ModelTests: XCTestCase {
 
         defaults.set(true, forKey: CleanModel.protectedKey)
         let expanded = launch()
-        XCTAssertNil(expanded.space.result)
+        XCTAssertEqual(expanded.space.scannedAt, date)
+        XCTAssertEqual(expanded.space.result?.skippedProtected, true)
+        XCTAssertFalse(expanded.space.scanning)
         XCTAssertNotNil(expanded.apps.result)
         defaults.set(false, forKey: CleanModel.protectedKey)
         try Data("broken".utf8).write(to: XCTUnwrap(store.apps.url))
@@ -1008,8 +1010,12 @@ final class ModelTests: XCTestCase {
         store.apps.save(.init(date: date, result: demoApps()))
         state.on = true
         let granted = launch()
-        XCTAssertNil(granted.space.result)
-        XCTAssertNil(granted.apps.result)
+        XCTAssertEqual(granted.space.scannedAt, date)
+        XCTAssertEqual(granted.apps.scannedAt, date)
+        XCTAssertEqual(granted.space.result?.fullDiskAccess, false)
+        XCTAssertEqual(granted.apps.result?.fullDiskAccess, false)
+        XCTAssertFalse(granted.apps.scanning)
+        XCTAssertTrue(granted.appsIncluded.isEmpty)
 
         var full = demoApps()
         full.fullDiskAccess = true
@@ -1017,6 +1023,79 @@ final class ModelTests: XCTestCase {
         XCTAssertNotNil(launch().apps.result)
         state.on = false
         XCTAssertNil(launch().apps.result)
+    }
+
+    func testRestrictedScansReturnWhenAccessAndFolderScopeCatchUp() throws {
+        let (options, support, defaults) = try emptySandbox(), state = Switch()
+        let store = MacScanStore(url: support.appendingPathComponent("last-scan-mac.json"))
+        let date = Date(timeIntervalSinceNow: -86_400)
+        var fullFolders = folders(home: options.home)
+        fullFolders.fullDiskAccess = true
+        fullFolders.skippedProtected = false
+        store.folders.save(.init(date: date, includesProtected: true, result: fullFolders))
+        var fullApps = demoApps()
+        fullApps.fullDiskAccess = true
+        store.apps.save(.init(date: date, result: fullApps))
+
+        let model = CleanModel(store: ScanStore(url: nil), macStore: store, options: options,
+                               support: support, defaults: defaults, access: access(state, defaults))
+        model.start()
+        model.mode = .mac
+        for page in [Page.apps, .folders] {
+            model.page = page
+            XCTAssertNil(model.scannedAt)
+            XCTAssertEqual(model.restrictedScanDate, date)
+            XCTAssertTrue(model.visible.isEmpty)
+        }
+        model.page = .overview
+        state.on = true
+        XCTAssertTrue(model.access.check())
+        XCTAssertEqual(model.apps.scannedAt, date)
+        XCTAssertNil(model.apps.restrictedScanDate)
+        XCTAssertNil(model.space.result)
+        model.setIncludeProtected(true)
+        XCTAssertEqual(model.space.scannedAt, date)
+        XCTAssertNil(model.space.restrictedScanDate)
+        XCTAssertFalse(model.space.scanning || model.apps.scanning)
+    }
+
+    func testManualRescanUsesActivePageAndNeverStartsCleanup() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let model = CleanModel(store: ScanStore(url: nil), options: options, support: support,
+                               defaults: defaults, access: access(Switch(), defaults))
+        let folder = URL(fileURLWithPath: options.home).appendingPathComponent("Folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: file)
+        model.customRoots = [folder.path]
+
+        for mode in CleanMode.allCases {
+            model.mode = mode
+            for page in Page.all(for: mode) {
+                switch page {
+                case .history, .general, .updates: continue
+                default: break
+                }
+                model.page = page
+                let previous = model.scannedAt
+                model.rescan()
+                XCTAssertTrue(model.scanning)
+                switch page {
+                case .folders: XCTAssertTrue(model.space.scanning)
+                case .apps: XCTAssertTrue(model.apps.scanning)
+                case .customFolder: XCTAssertTrue(model.customScanning)
+                default: XCTAssertTrue(mode == .mac ? model.macScanning : model.devScanning)
+                }
+                while model.scanning { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertNotNil(model.scannedAt)
+                XCTAssertNotEqual(model.scannedAt, previous)
+                XCTAssertNil(model.progress)
+                XCTAssertNil(model.report)
+            }
+        }
+        XCTAssertEqual(model.customResult?.roots, [folder.path])
+        XCTAssertEqual(try Data(contentsOf: file), Data("keep".utf8))
+        XCTAssertTrue(model.history.isEmpty)
     }
 
     func testTrashAccessRestoresSystemJunkOnceAndLeavesItemsUnchecked() async throws {

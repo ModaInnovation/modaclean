@@ -33,16 +33,10 @@ struct MainView: View {
 
     private var showsFooter: Bool {
         switch model.page {
-        case .general, .updates, .history, .folders:
+        case .general, .updates, .history:
             return false
-        case .overview:
-            return model.scannedAt != nil && !model.scanning
-        case .customFolder:
-            return model.customResult != nil
-        case .apps:
-            return model.apps.result != nil && !model.apps.scanning
         default:
-            return true
+            return model.scannedAt != nil && !model.scanning
         }
     }
 
@@ -142,7 +136,9 @@ struct MainView: View {
                     } else {
                         model.rescan()
                     }
-                }.keyboardShortcut("r")
+                }
+                .keyboardShortcut("r")
+                .disabled(model.working || model.scanning)
             }
             .opacity(0)
             .accessibilityHidden(true)
@@ -306,27 +302,64 @@ struct MainView: View {
     private var footer: some View {
         let hasTrashPermanent = model.selection.contains(where: \.isPermanentTrashDelete)
         return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(tr("已选 \(model.selected.count) 项", "\(model.selected.count) selected")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-                Text(
-                    model.page == .overview
-                        ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes")
-                        : hasTrashPermanent
-                            ? tr("包含废纸篓永久删除项 · \(Wording.size(model.selected.freed))", "Includes permanent Trash delete · \(Wording.size(model.selected.freed))")
-                            : tr("预计可腾出 \(Wording.size(model.selected.freed))", "Estimated \(Wording.size(model.selected.freed))")
-                )
-                .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
-                .foregroundStyle(hasTrashPermanent ? ModaTheme.danger : ModaTheme.textPrimary)
+            if model.page == .folders, let date = model.scannedAt {
+                Text(tr("上次扫描 \(Wording.date(date))", "Last scan \(Wording.date(date))"))
+                    .font(ModaTypography.caption)
+                    .foregroundStyle(ModaTheme.quiet)
+            } else {
+                selectionSummary(hasTrashPermanent: hasTrashPermanent)
             }
-            .accessibilityElement(children: .combine)
-            Spacer()
-            Button(tr("清理…", "Clean…")) { sheet = .clean }
-                .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
-                .disabled(model.working || model.selected.count == 0 || (hasTrashPermanent && model.macScanning))
-                .keyboardShortcut(.return, modifiers: .command)
+            Spacer(minLength: 0)
+            Button {
+                model.rescan()
+            } label: {
+                Label(tr("重新扫描", "Rescan"), systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(ActionStyle())
+            .fixedSize()
+            .help(tr("重新扫描（⌘R）", "Rescan (⌘R)"))
+            .disabled(model.working)
+            if model.page != .folders {
+                Button(tr("清理…", "Clean…")) { sheet = .clean }
+                    .buttonStyle(ActionStyle(prominent: true, destructive: hasTrashPermanent))
+                    .disabled(model.working || model.selected.count == 0)
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
         }
-        .padding(.horizontal, model.page == .overview || model.page == .history ? ModaSettingsLayout.contentInset : 18)
+        .padding(.horizontal, model.page == .overview ? ModaSettingsLayout.contentInset : 18)
         .frame(height: 54)
+    }
+
+    private func selectionSummary(hasTrashPermanent: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(tr("已选 \(model.selected.count) 项", "\(model.selected.count) selected")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+            Text(
+                model.page == .overview
+                    ? tr("动手前每一项都会再检查一遍", "Every item is checked again before it goes")
+                    : hasTrashPermanent
+                        ? tr("包含废纸篓永久删除项 · \(Wording.size(model.selected.freed))", "Includes permanent Trash delete · \(Wording.size(model.selected.freed))")
+                        : tr("预计可腾出 \(Wording.size(model.selected.freed))", "Estimated \(Wording.size(model.selected.freed))")
+            )
+            .font(.system(size: model.page == .overview ? 12.5 : 14, weight: .semibold).monospacedDigit())
+            .foregroundStyle(hasTrashPermanent ? ModaTheme.danger : ModaTheme.textPrimary)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct RestrictedScanView: View {
+    let model: CleanModel
+    let date: Date
+
+    var body: some View {
+        ModaEmptyState(
+            symbol: "lock",
+            title: tr("扫描范围已变", "Scan scope changed"),
+            message: tr("上次扫描（\(Wording.date(date))）包含当前范围外的位置。请按当前权限和设置重新扫描。", "The scan from \(Wording.date(date)) includes locations outside the current scope. Rescan with your current access and settings."),
+            actionTitle: tr("重新扫描", "Rescan"),
+            onAction: { model.rescan() }
+        )
+        .frame(maxHeight: .infinity)
     }
 }
 
@@ -550,14 +583,16 @@ private struct Sidebar: View {
         SidebarRow(
             title: tr("大目录", "Folder Sizes"),
             symbol: "chart.pie",
-            note: model.space.result.map { tr("共 \(Wording.size($0.total))", "\(Wording.size($0.total)) in total") } ?? tr("尚未扫描", "Not scanned"),
+            note: model.space.result.map { tr("共 \(Wording.size($0.total))", "\(Wording.size($0.total)) in total") }
+                ?? missingScanNote(restricted: model.space.restrictedScanDate != nil),
             selected: model.page == .folders
         ) { model.page = .folders }
 
         SidebarRow(
             title: tr("应用", "Apps"),
             symbol: "square.grid.3x3",
-            note: model.apps.result.map { tr("\($0.apps.count) 个 · \(Wording.size(model.apps.total))", "\($0.apps.count) · \(Wording.size(model.apps.total))") } ?? tr("尚未扫描", "Not scanned"),
+            note: model.apps.result.map { tr("\($0.apps.count) 个 · \(Wording.size(model.apps.total))", "\($0.apps.count) · \(Wording.size(model.apps.total))") }
+                ?? missingScanNote(restricted: model.apps.restrictedScanDate != nil),
             selected: model.page == .apps
         ) { model.page = .apps }
 
@@ -576,6 +611,10 @@ private struct Sidebar: View {
         ) { model.page = .history }
     }
 
+    private func missingScanNote(restricted: Bool) -> String {
+        restricted ? tr("扫描范围已变", "Scan scope changed") : tr("尚未扫描", "Not scanned")
+    }
+
     private var status: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
@@ -588,6 +627,13 @@ private struct Sidebar: View {
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundStyle(ModaTheme.textTertiary)
                         .lineLimit(1)
+                } else if let date = model.restrictedScanDate {
+                    Text(tr("扫描范围已变", "Scan scope changed"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.textSecondary)
+                    Text(Wording.date(date))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ModaTheme.textTertiary)
                 } else if let date = model.scannedAt {
                     TimelineView(.periodic(from: .now, by: 30)) { _ in
                         Text(tr("\(Wording.ago(date))扫描", "Scanned \(Wording.ago(date))"))
@@ -629,9 +675,10 @@ private struct Sidebar: View {
             } else if model.page == .customFolder && model.customResult == nil {
                 IconAction(title: tr("选择目录…（⌘R）", "Choose Folder… (⌘R)"), symbol: "folder.badge.plus") { model.requestFolderPicker() }
             } else {
+                let firstScan = model.scannedAt == nil && model.restrictedScanDate == nil
                 IconAction(
-                    title: model.scannedAt == nil ? tr("开始扫描（⌘R）", "Start Scan (⌘R)") : tr("重新扫描（⌘R）", "Scan again (⌘R)"),
-                    symbol: model.scannedAt == nil ? "play.circle" : "arrow.clockwise"
+                    title: firstScan ? tr("开始扫描（⌘R）", "Start Scan (⌘R)") : tr("重新扫描（⌘R）", "Scan again (⌘R)"),
+                    symbol: firstScan ? "play.circle" : "arrow.clockwise"
                 ) { model.rescan() }.disabled(model.working)
             }
         }

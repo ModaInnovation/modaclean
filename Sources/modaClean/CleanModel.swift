@@ -204,6 +204,14 @@ final class CleanModel {
         return mode == .mac ? macScannedAt : devScannedAt
     }
 
+    var restrictedScanDate: Date? {
+        switch page {
+        case .folders: space.restrictedScanDate
+        case .apps: apps.restrictedScanDate
+        default: nil
+        }
+    }
+
     var stats: ScanStats {
         if page == .customFolder { return customStats }
         if page == .folders { return space.stats }
@@ -257,13 +265,7 @@ final class CleanModel {
         if let savedMac = macStore.load() {
             showMac(savedMac.result, date: savedMac.date)
         }
-        if let saved = macStore.folders.load(),
-           saved.result.fullDiskAccess == access.granted, saved.includesProtected == includesProtected {
-            space.show(saved.result, date: saved.date)
-        }
-        if let saved = macStore.apps.load(), saved.result.fullDiskAccess == access.granted {
-            apps.show(saved.result, date: saved.date)
-        }
+        restoreFolderAndAppScans()
         refreshDerived()
 
         access.monitor.onGranted = { [weak self] _ in self?.countWhatWasMissing() }
@@ -280,6 +282,11 @@ final class CleanModel {
         } else {
             scanOnStart()
         }
+    }
+
+    private func restoreFolderAndAppScans() {
+        space.restore(fullDiskAccess: access.granted, includingProtected: includesProtected)
+        apps.restore(fullDiskAccess: access.granted)
     }
 
     private func scanOnStart() {
@@ -302,6 +309,8 @@ final class CleanModel {
 
     /// Access came on while the app was open, so results made without it are out of date.
     private func countWhatWasMissing() {
+        // macOS 可能在启动之后才确认权限，此时也要恢复尚未打开的页面。
+        restoreFolderAndAppScans()
         // macOS can take a moment after launch to apply the switch, so this may still be the way back.
         if !access.asked, comeBack() { return }
         access.forgetPage()
@@ -318,25 +327,25 @@ final class CleanModel {
     func setIncludeProtected(_ on: Bool) {
         includesProtected = on
         defaults?.set(on, forKey: Self.protectedKey)
+        if on, space.restrictedScanDate != nil {
+            space.restore(fullDiskAccess: access.granted, includingProtected: true)
+        }
     }
 
     // MARK: - Scanning
 
     func rescan(includingProtected: Bool? = nil) {
-        if let includingProtected {
-            includesProtected = includingProtected
-            defaults?.set(includingProtected, forKey: Self.protectedKey)
-        }
+        guard !working, !scanning else { return }
+        if let includingProtected { setIncludeProtected(includingProtected) }
         if page == .customFolder {
             if !customRoots.isEmpty { scanCustomFolders(customRoots) }
             return
         }
         if page == .folders {
-            if progress == nil { space.scan(includingProtected: includesProtected) }
+            space.scan(includingProtected: includesProtected)
             return
         }
         if page == .apps {
-            guard progress == nil, !apps.scanning else { return }
             appsIncluded = []
             updateSelected()
             apps.scan()
@@ -351,10 +360,7 @@ final class CleanModel {
     }
 
     func rescanMode(_ targetMode: CleanMode, includingProtected: Bool? = nil) {
-        if let includingProtected {
-            includesProtected = includingProtected
-            defaults?.set(includingProtected, forKey: Self.protectedKey)
-        }
+        if let includingProtected { setIncludeProtected(includingProtected) }
         switch targetMode {
         case .devAI: rescanDev()
         case .mac: rescanMac()
