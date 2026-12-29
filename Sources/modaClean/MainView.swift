@@ -33,7 +33,7 @@ struct MainView: View {
 
     private var showsFooter: Bool {
         switch model.page {
-        case .general, .updates, .history:
+        case .general, .updates, .moreApps, .history:
             return false
         default:
             return model.scannedAt != nil && !model.scanning
@@ -65,6 +65,9 @@ struct MainView: View {
                     GeneralPage(model: model)
                 case .updates:
                     UpdatesPage()
+                        .environment(\.modaOpenMoreApps) { model.page = .moreApps }
+                case .moreApps:
+                    MoreAppsPage()
                 case .verdict:
                     VStack(spacing: 0) {
                         header
@@ -478,6 +481,7 @@ private struct Sidebar: View {
 
                 SystemRow(title: tr("通用", "General"), symbol: "gearshape", selected: model.page == .general) { model.page = .general }
                 SystemRow(title: tr("更新", "Updates"), symbol: "arrow.triangle.2.circlepath", badge: updates.availableVersion != nil, selected: model.page == .updates) { model.page = .updates }
+                SystemRow(title: tr("更多 Moda 应用", "More Moda Apps"), symbol: "square.grid.2x2", selected: model.page == .moreApps) { model.page = .moreApps }
             }
             .focusable()
             .focusEffectDisabled()

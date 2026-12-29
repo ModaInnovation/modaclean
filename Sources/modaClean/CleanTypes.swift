@@ -242,13 +242,14 @@ enum Page: Hashable {
     case history
     case general
     case updates
+    case moreApps
 
     static func all(for mode: CleanMode) -> [Page] {
         switch mode {
         case .devAI:
-            [.overview] + Verdict.allCases.map(Page.verdict) + [.customFolder, .history, .general, .updates]
+            [.overview] + Verdict.allCases.map(Page.verdict) + [.customFolder, .history, .general, .updates, .moreApps]
         case .mac:
-            [.overview, .macJunk, .largeFiles, .folders, .apps, .customFolder, .history, .general, .updates]
+            [.overview, .macJunk, .largeFiles, .folders, .apps, .customFolder, .history, .general, .updates, .moreApps]
         }
     }
 

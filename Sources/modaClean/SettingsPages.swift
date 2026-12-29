@@ -117,3 +117,14 @@ struct UpdatesPage: View {
         }
     }
 }
+
+struct MoreAppsPage: View {
+    var body: some View {
+        SettingsPage(
+            title: tr("更多 Moda 应用", "More Moda Apps"),
+            subtitle: tr("全部免费开源 · 原生 macOS 工具", "Free, open-source native macOS utilities")
+        ) {
+            ModaMoreAppsView(allowsRemoteCatalog: false)
+        }
+    }
+}

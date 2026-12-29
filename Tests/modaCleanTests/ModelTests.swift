@@ -284,7 +284,9 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Page.adjacent(to: .verdict(.inUse), delta: 1, mode: .devAI), .customFolder)
         XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .devAI), .history)
         XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .devAI), .general)
-        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .devAI), .updates)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .devAI), .moreApps)
+        XCTAssertEqual(Page.adjacent(to: .moreApps, delta: -1, mode: .devAI), .updates)
+        XCTAssertEqual(Page.adjacent(to: .moreApps, delta: 1, mode: .devAI), .moreApps)
 
         // Mac mode
         XCTAssertEqual(Page.adjacent(to: .overview, delta: -1, mode: .mac), .overview)
@@ -296,7 +298,9 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(Page.adjacent(to: .customFolder, delta: 1, mode: .mac), .history)
         XCTAssertEqual(Page.adjacent(to: .history, delta: 1, mode: .mac), .general)
         XCTAssertEqual(Page.adjacent(to: .updates, delta: -1, mode: .mac), .general)
-        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .mac), .updates)
+        XCTAssertEqual(Page.adjacent(to: .updates, delta: 1, mode: .mac), .moreApps)
+        XCTAssertEqual(Page.adjacent(to: .moreApps, delta: -1, mode: .mac), .updates)
+        XCTAssertEqual(Page.adjacent(to: .moreApps, delta: 1, mode: .mac), .moreApps)
     }
 
     func testMainWindowMatchesModaShellStyle() {
@@ -1073,7 +1077,7 @@ final class ModelTests: XCTestCase {
             model.mode = mode
             for page in Page.all(for: mode) {
                 switch page {
-                case .history, .general, .updates: continue
+                case .history, .general, .updates, .moreApps: continue
                 default: break
                 }
                 model.page = page
