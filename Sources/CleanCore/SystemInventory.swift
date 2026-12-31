@@ -1,0 +1,660 @@
+import Darwin
+import Foundation
+
+/// Output returned by an injected or process-backed read-only command execution.
+public struct CommandOutput: Equatable, Sendable {
+    public var exitCode: Int32
+    public var stdout: String
+    public var stderr: String
+    public var timedOut: Bool
+    public var notFound: Bool
+
+    public init(
+        exitCode: Int32 = 0,
+        stdout: String = "",
+        stderr: String = "",
+        timedOut: Bool = false,
+        notFound: Bool = false
+    ) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timedOut = timedOut
+        self.notFound = notFound
+    }
+}
+
+public typealias CommandRunner = @Sendable (_ executable: String, _ arguments: [String], _ timeout: TimeInterval) -> CommandOutput
+
+/// Runs a fixed executable directly (never via a shell) with strict timeout and zombie reaping.
+public enum ProcessCommandRunner {
+    public static func run(executable: String, arguments: [String], timeout: TimeInterval = 3.0) -> CommandOutput {
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            return CommandOutput(exitCode: -1, stdout: "", stderr: "", timedOut: false, notFound: true)
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+
+        var env = ProcessInfo.processInfo.environment
+        let binDir = (executable as NSString).deletingLastPathComponent
+        let currentPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let pathParts = currentPath.split(separator: ":").map(String.init)
+        if !binDir.isEmpty && !pathParts.contains(binDir) {
+            env["PATH"] = "\(binDir):\(currentPath)"
+        }
+        process.environment = env
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            return CommandOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription, timedOut: false, notFound: false)
+        }
+
+        final class DataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ value: Data) { lock.withLock { data = value } }
+            func get() -> Data { lock.withLock { data } }
+        }
+
+        let outBox = DataBox()
+        let errBox = DataBox()
+        let drainGroup = DispatchGroup()
+
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+            drainGroup.leave()
+        }
+        drainGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+            drainGroup.leave()
+        }
+
+        let clampedTimeout = max(0.05, timeout)
+        if exitSemaphore.wait(timeout: .now() + clampedTimeout) == .timedOut {
+            let pid = process.processIdentifier
+            process.terminate()
+            if exitSemaphore.wait(timeout: .now() + 0.2) == .timedOut {
+                kill(pid, SIGKILL)
+                _ = exitSemaphore.wait(timeout: .now() + 0.2)
+            }
+            _ = drainGroup.wait(timeout: .now() + 0.2)
+            return CommandOutput(
+                exitCode: -1,
+                stdout: String(decoding: outBox.get(), as: UTF8.self),
+                stderr: String(decoding: errBox.get(), as: UTF8.self),
+                timedOut: true,
+                notFound: false
+            )
+        }
+
+        _ = drainGroup.wait(timeout: .now() + 0.5)
+        return CommandOutput(
+            exitCode: process.terminationStatus,
+            stdout: String(decoding: outBox.get(), as: UTF8.self),
+            stderr: String(decoding: errBox.get(), as: UTF8.self),
+            timedOut: false,
+            notFound: false
+        )
+    }
+}
+
+// MARK: - Docker Models & Parser
+
+public enum DockerDFCategory: String, Codable, CaseIterable, Sendable {
+    case images
+    case containers
+    case volumes
+    case buildCache
+}
+
+public struct DockerDFEntry: Codable, Equatable, Identifiable, Sendable {
+    public var category: DockerDFCategory
+    public var totalCount: Int
+    public var activeCount: Int
+    public var sizeBytes: Int64
+    public var reclaimableBytes: Int64
+    public var reclaimablePercent: Int?
+
+    public var id: DockerDFCategory { category }
+
+    public init(
+        category: DockerDFCategory,
+        totalCount: Int,
+        activeCount: Int,
+        sizeBytes: Int64,
+        reclaimableBytes: Int64,
+        reclaimablePercent: Int? = nil
+    ) {
+        self.category = category
+        self.totalCount = totalCount
+        self.activeCount = activeCount
+        self.sizeBytes = sizeBytes
+        self.reclaimableBytes = reclaimableBytes
+        self.reclaimablePercent = reclaimablePercent
+    }
+}
+
+public struct DockerVMDisk: Codable, Equatable, Identifiable, Sendable {
+    public enum Runtime: String, Codable, Sendable {
+        case dockerDesktop
+        case orbStack
+        case colima
+    }
+
+    public var runtime: Runtime
+    public var label: String
+    public var path: String
+    /// Actual allocated blocks on APFS (accurate for sparse VM disk images).
+    public var allocatedBytes: Int64
+    /// Logical maximum / apparent size reported by `lstat`.
+    public var logicalBytes: Int64
+
+    public var id: String { path }
+
+    public init(runtime: Runtime, label: String, path: String, allocatedBytes: Int64, logicalBytes: Int64) {
+        self.runtime = runtime
+        self.label = label
+        self.path = path
+        self.allocatedBytes = allocatedBytes
+        self.logicalBytes = logicalBytes
+    }
+}
+
+public struct DockerInventory: Codable, Equatable, Sendable {
+    public enum Status: Codable, Equatable, Sendable {
+        case available
+        case daemonStopped
+        case notInstalled
+        case timedOut
+        case error(String)
+    }
+
+    public var status: Status
+    public var entries: [DockerDFEntry]
+    public var vmDisks: [DockerVMDisk]
+    public var vmDisksNeedFullDiskAccess: Bool
+
+    public init(
+        status: Status,
+        entries: [DockerDFEntry] = [],
+        vmDisks: [DockerVMDisk] = [],
+        vmDisksNeedFullDiskAccess: Bool = false
+    ) {
+        self.status = status
+        self.entries = entries
+        self.vmDisks = vmDisks
+        self.vmDisksNeedFullDiskAccess = vmDisksNeedFullDiskAccess
+    }
+
+    public var totalSizeBytes: Int64 { entries.reduce(0) { $0 + $1.sizeBytes } }
+    public var totalReclaimableBytes: Int64 { entries.reduce(0) { $0 + $1.reclaimableBytes } }
+    public var totalVMDiskBytes: Int64 { vmDisks.reduce(0) { $0 + $1.allocatedBytes } }
+
+    private struct RawDFLine: Decodable {
+        let type: String?
+        let totalCount: String?
+        let active: String?
+        let size: String?
+        let reclaimable: String?
+
+        enum CodingKeys: String, CodingKey {
+            case type = "Type"
+            case totalCount = "TotalCount"
+            case active = "Active"
+            case size = "Size"
+            case reclaimable = "Reclaimable"
+        }
+    }
+
+    /// Parses either `docker system df --format '{{json .}}'` NDJSON or plain tabular output.
+    public static func parseSystemDF(_ output: String) -> [DockerDFEntry] {
+        let lines = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return [] }
+
+        var parsed: [DockerDFEntry] = []
+        let decoder = JSONDecoder()
+
+        for line in lines where line.hasPrefix("{") {
+            guard let data = line.data(using: .utf8),
+                  let raw = try? decoder.decode(RawDFLine.self, from: data),
+                  let rawType = raw.type,
+                  let category = category(for: rawType) else { continue }
+            let total = Int((raw.totalCount ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+            let active = Int((raw.active ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+            let size = parseSize(raw.size ?? "")?.bytes ?? 0
+            let reclaim = parseSize(raw.reclaimable ?? "")
+            parsed.append(DockerDFEntry(
+                category: category,
+                totalCount: max(0, total),
+                activeCount: max(0, active),
+                sizeBytes: max(0, size),
+                reclaimableBytes: max(0, reclaim?.bytes ?? 0),
+                reclaimablePercent: reclaim?.percent
+            ))
+        }
+        if !parsed.isEmpty { return orderEntries(parsed) }
+
+        // Fallback: tabular output split on runs of 2+ whitespace characters.
+        guard let separator = try? NSRegularExpression(pattern: "\\s{2,}") else { return [] }
+        for line in lines {
+            let range = NSRange(line.startIndex..., in: line)
+            let replaced = separator.stringByReplacingMatches(in: line, range: range, withTemplate: "\t")
+            let columns = replaced.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard columns.count >= 5, let category = category(for: columns[0]) else { continue }
+            let total = Int(columns[1]) ?? 0
+            let active = Int(columns[2]) ?? 0
+            let size = parseSize(columns[3])?.bytes ?? 0
+            let reclaim = parseSize(columns[4])
+            parsed.append(DockerDFEntry(
+                category: category,
+                totalCount: max(0, total),
+                activeCount: max(0, active),
+                sizeBytes: max(0, size),
+                reclaimableBytes: max(0, reclaim?.bytes ?? 0),
+                reclaimablePercent: reclaim?.percent
+            ))
+        }
+        return orderEntries(parsed)
+    }
+
+    private static func orderEntries(_ entries: [DockerDFEntry]) -> [DockerDFEntry] {
+        let rank: [DockerDFCategory: Int] = [.images: 0, .containers: 1, .volumes: 2, .buildCache: 3]
+        return entries.sorted { (rank[$0.category] ?? 99) < (rank[$1.category] ?? 99) }
+    }
+
+    private static func category(for rawType: String) -> DockerDFCategory? {
+        switch rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "images": .images
+        case "containers": .containers
+        case "local volumes", "volumes": .volumes
+        case "build cache": .buildCache
+        default: nil
+        }
+    }
+
+    /// Parses Docker size strings such as `12.4GB`, `512MiB`, `0B (0%)`, or `4.2GB (35%)`.
+    public static func parseSize(_ raw: String) -> (bytes: Int64, percent: Int?)? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        var percent: Int?
+        if let openParen = text.lastIndex(of: "("),
+           let closeParen = text.lastIndex(of: ")"),
+           openParen < closeParen {
+            let inside = text[text.index(after: openParen)..<closeParen].trimmingCharacters(in: .whitespaces)
+            if inside.hasSuffix("%"), let value = Int(inside.dropLast()) {
+                percent = max(0, min(100, value))
+            }
+            text = text[..<openParen].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let numChars = text.prefix { $0.isNumber || $0 == "." || $0 == "-" }
+        guard !numChars.isEmpty,
+              let value = Double(numChars),
+              value.isFinite,
+              value >= 0 else { return nil }
+
+        let unit = text.dropFirst(numChars.count).trimmingCharacters(in: .whitespaces).lowercased()
+        let multiplier: Double
+        switch unit {
+        case "", "b": multiplier = 1
+        case "kb", "k": multiplier = 1_000
+        case "mb", "m": multiplier = 1_000_000
+        case "gb", "g": multiplier = 1_000_000_000
+        case "tb", "t": multiplier = 1_000_000_000_000
+        case "pb", "p": multiplier = 1_000_000_000_000_000
+        case "kib": multiplier = 1_024
+        case "mib": multiplier = 1_048_576
+        case "gib": multiplier = 1_073_741_824
+        case "tib": multiplier = 1_099_511_627_776
+        case "pib": multiplier = 1_125_899_906_842_624
+        default: return nil
+        }
+
+        let scaled = value * multiplier
+        guard scaled.isFinite, scaled <= Double(Int64.max) else { return nil }
+        return (Int64(scaled.rounded()), percent)
+    }
+
+    public static func isDaemonStoppedError(_ stderr: String) -> Bool {
+        let lower = stderr.lowercased()
+        let patterns = [
+            "cannot connect to the docker daemon",
+            "is the docker daemon running",
+            "docker daemon is not running",
+            "error during connect",
+            "failed to connect to the docker api",
+            "connection refused",
+            "orbstack is not running",
+            "orbstack is stopped",
+            "colima is not running",
+        ]
+        if patterns.contains(where: { lower.contains($0) }) { return true }
+        return lower.contains("no such file or directory") && (lower.contains(".sock") || lower.contains("socket") || lower.contains("docker"))
+    }
+}
+
+// MARK: - APFS Local Snapshots Models & Parser
+
+public struct APFSSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public var name: String
+    public var dateToken: String?
+    public var date: Date?
+    public var isTimeMachine: Bool
+
+    public var id: String { name }
+
+    public init(name: String, dateToken: String? = nil, date: Date? = nil, isTimeMachine: Bool = false) {
+        self.name = name
+        self.dateToken = dateToken
+        self.date = date
+        self.isTimeMachine = isTimeMachine
+    }
+}
+
+public struct APFSSnapshotsInventory: Codable, Equatable, Sendable {
+    public enum Status: Codable, Equatable, Sendable {
+        case available
+        case timedOut
+        case unavailable(String)
+    }
+
+    public var status: Status
+    public var snapshots: [APFSSnapshot]
+
+    public init(status: Status, snapshots: [APFSSnapshot] = []) {
+        self.status = status
+        self.snapshots = snapshots
+    }
+
+    public var count: Int { snapshots.count }
+    public var oldestDate: Date? { snapshots.compactMap(\.date).min() }
+    public var newestDate: Date? { snapshots.compactMap(\.date).max() }
+    public var oldestDateToken: String? {
+        snapshots
+            .filter { $0.isTimeMachine && $0.dateToken != nil }
+            .min { ($0.date ?? .distantFuture) < ($1.date ?? .distantFuture) }?
+            .dateToken
+    }
+
+    public static func parseLocalSnapshots(_ output: String, timeZone: TimeZone = .current) -> [APFSSnapshot] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+
+        let tokenRegex = try? NSRegularExpression(pattern: "\\d{4}-\\d{2}-\\d{2}-\\d{6}")
+        var parsed: [APFSSnapshot] = []
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+            if lower.hasPrefix("snapshots for disk") || lower.hasPrefix("snapshots for volume") {
+                continue
+            }
+
+            let range = NSRange(line.startIndex..., in: line)
+            let token: String? = tokenRegex?.firstMatch(in: line, range: range).flatMap { match in
+                Range(match.range, in: line).map { String(line[$0]) }
+            }
+            let date = token.flatMap { formatter.date(from: $0) }
+            let isTimeMachine = lower.hasPrefix("com.apple.timemachine.")
+            parsed.append(APFSSnapshot(name: line, dateToken: token, date: date, isTimeMachine: isTimeMachine))
+        }
+
+        return parsed.sorted { left, right in
+            switch (left.date, right.date) {
+            case let (l?, r?) where l != r:
+                return l > r
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            default:
+                return left.name < right.name
+            }
+        }
+    }
+}
+
+// MARK: - Combined Inventory & Scanner
+
+public struct SystemInventory: Codable, Equatable, Sendable {
+    public var docker: DockerInventory
+    public var apfs: APFSSnapshotsInventory
+    public var scannedAt: Date
+
+    public init(docker: DockerInventory, apfs: APFSSnapshotsInventory, scannedAt: Date = Date()) {
+        self.docker = docker
+        self.apfs = apfs
+        self.scannedAt = scannedAt
+    }
+}
+
+/// Strictly read-only inspector for Docker storage/VM disks and APFS local snapshots.
+public struct SystemInventoryScanner: Sendable {
+    private let home: String
+    private let timeout: TimeInterval
+    private let fullDiskAccess: Bool?
+    private let tmutilPath: String
+    private let dockerBinaryLookup: @Sendable () -> String?
+    private let commandRunner: CommandRunner
+
+    public init(
+        home: String = NSHomeDirectory(),
+        timeout: TimeInterval = 3.0,
+        fullDiskAccess: Bool? = nil,
+        tmutilPath: String = "/usr/bin/tmutil",
+        dockerBinaryLookup: (@Sendable () -> String?)? = nil,
+        commandRunner: CommandRunner? = nil
+    ) {
+        self.home = Scanner.canonical(home)
+        self.timeout = max(0.05, timeout)
+        self.fullDiskAccess = fullDiskAccess
+        self.tmutilPath = tmutilPath
+        let resolvedHome = self.home
+        self.dockerBinaryLookup = dockerBinaryLookup ?? { Self.defaultDockerBinary(home: resolvedHome) }
+        self.commandRunner = commandRunner ?? { ProcessCommandRunner.run(executable: $0, arguments: $1, timeout: $2) }
+    }
+
+    public static func defaultDockerBinary(home: String = NSHomeDirectory(), environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        var candidates: [String] = []
+        if let pathEnv = environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/docker")
+            }
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/docker",
+            "/usr/local/bin/docker",
+            "/Applications/Docker.app/Contents/Resources/bin/docker",
+            home + "/.orbstack/bin/docker",
+            "/Applications/OrbStack.app/Contents/MacOS/xbin/docker",
+            home + "/.rd/bin/docker",
+        ])
+        var seen: Set<String> = []
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
+    public func inspect() -> SystemInventory {
+        final class ResultBox<T>: @unchecked Sendable {
+            var value: T?
+        }
+        let dockerBox = ResultBox<DockerInventory>()
+        let apfsBox = ResultBox<APFSSnapshotsInventory>()
+        let group = DispatchGroup()
+
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            dockerBox.value = inspectDocker()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            apfsBox.value = inspectAPFSSnapshots()
+            group.leave()
+        }
+        group.wait()
+
+        return SystemInventory(
+            docker: dockerBox.value ?? DockerInventory(status: .error("Unavailable")),
+            apfs: apfsBox.value ?? APFSSnapshotsInventory(status: .unavailable("Unavailable")),
+            scannedAt: Date()
+        )
+    }
+
+    public func inspectDocker() -> DockerInventory {
+        let vmResult = findDockerVMDisks()
+        guard let dockerPath = dockerBinaryLookup() else {
+            return DockerInventory(
+                status: .notInstalled,
+                entries: [],
+                vmDisks: vmResult.disks,
+                vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+            )
+        }
+
+        let output = commandRunner(dockerPath, ["system", "df", "--format", "{{json .}}"], timeout)
+        if output.timedOut {
+            return DockerInventory(
+                status: .timedOut,
+                entries: [],
+                vmDisks: vmResult.disks,
+                vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+            )
+        }
+        if output.notFound {
+            return DockerInventory(
+                status: .notInstalled,
+                entries: [],
+                vmDisks: vmResult.disks,
+                vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+            )
+        }
+        if output.exitCode != 0 {
+            let combined = (output.stderr + "\n" + output.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            if DockerInventory.isDaemonStoppedError(combined) {
+                return DockerInventory(
+                    status: .daemonStopped,
+                    entries: [],
+                    vmDisks: vmResult.disks,
+                    vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+                )
+            }
+            let message = combined.isEmpty ? "exit \(output.exitCode)" : combined
+            return DockerInventory(
+                status: .error(message),
+                entries: [],
+                vmDisks: vmResult.disks,
+                vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+            )
+        }
+
+        let entries = DockerInventory.parseSystemDF(output.stdout)
+        return DockerInventory(
+            status: .available,
+            entries: entries,
+            vmDisks: vmResult.disks,
+            vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+        )
+    }
+
+    public func inspectAPFSSnapshots() -> APFSSnapshotsInventory {
+        let output = commandRunner(tmutilPath, ["listlocalsnapshots", "/"], timeout)
+        if output.timedOut {
+            return APFSSnapshotsInventory(status: .timedOut, snapshots: [])
+        }
+        if output.notFound {
+            return APFSSnapshotsInventory(status: .unavailable("notFound"), snapshots: [])
+        }
+        if output.exitCode != 0 {
+            let message = (output.stderr + "\n" + output.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
+            return APFSSnapshotsInventory(status: .unavailable(message.isEmpty ? "exit \(output.exitCode)" : message), snapshots: [])
+        }
+        return APFSSnapshotsInventory(
+            status: .available,
+            snapshots: APFSSnapshotsInventory.parseLocalSnapshots(output.stdout)
+        )
+    }
+
+    public func findDockerVMDisks() -> (disks: [DockerVMDisk], needsFullDiskAccess: Bool) {
+        let hasFDA = fullDiskAccess ?? SpaceScanner.hasFullDiskAccess(home: home)
+        var disks: [DockerVMDisk] = []
+        var seen: Set<String> = []
+
+        func addIfPresent(path: String, runtime: DockerVMDisk.Runtime, label: String) {
+            guard Cleaner.verifyNoSymlinkAncestors(of: path) == 0 else { return }
+            var info = stat()
+            guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return }
+            let fileKey = "\(info.st_dev):\(info.st_ino)"
+            guard seen.insert(fileKey).inserted else { return }
+            let logical = max(0, Int64(info.st_size))
+            let allocated = max(0, DirectoryReader.allocatedSize(path) ?? logical)
+            disks.append(DockerVMDisk(
+                runtime: runtime,
+                label: label,
+                path: path,
+                allocatedBytes: allocated,
+                logicalBytes: logical
+            ))
+        }
+
+        if hasFDA {
+            let guardedCandidates: [(relative: String, runtime: DockerVMDisk.Runtime, label: String)] = [
+                ("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", .dockerDesktop, "Docker Desktop"),
+                ("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.qcow2", .dockerDesktop, "Docker Desktop"),
+                ("Library/Containers/com.docker.docker/Data/vms/0/Docker.raw", .dockerDesktop, "Docker Desktop"),
+                ("Library/Containers/com.docker.docker/Data/vms/0/Docker.qcow2", .dockerDesktop, "Docker Desktop"),
+                ("Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img", .orbStack, "OrbStack"),
+                ("Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/docker/data.img", .orbStack, "OrbStack"),
+            ]
+            for candidate in guardedCandidates {
+                addIfPresent(path: home + "/" + candidate.relative, runtime: candidate.runtime, label: candidate.label)
+            }
+        }
+
+        // Colima stores Lima disks directly inside ~/.colima (no Full Disk Access needed).
+        let colimaDisksRoot = home + "/.colima/_lima/_disks"
+        let reader = DirectoryReader()
+        var profiles: [String] = []
+        _ = reader.read(colimaDisksRoot) { namePtr, entry in
+            guard entry.kind == .directory else { return }
+            let name = String(cString: namePtr)
+            guard name != ".", name != "..", !name.hasPrefix(".") else { return }
+            profiles.append(name)
+        }
+        for profile in profiles.sorted() {
+            let label = (profile == "colima" || profile == "default") ? "Colima" : "Colima (\(profile))"
+            for image in ["datadisk", "diffdisk"] {
+                addIfPresent(path: "\(colimaDisksRoot)/\(profile)/\(image)", runtime: .colima, label: label)
+            }
+        }
+
+        disks.sort { ($0.allocatedBytes, $1.path) > ($1.allocatedBytes, $0.path) }
+        return (disks, !hasFDA)
+    }
+}

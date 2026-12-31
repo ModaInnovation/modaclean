@@ -104,7 +104,7 @@ public final class AppsScanner: @unchecked Sendable {
         "HTTPStorages", "WebKit", "Saved Application State", "Application Scripts", "LaunchAgents",
     ]
     /// Without Full Disk Access, looking inside these makes macOS ask for each app.
-    private static let guarded: Set<String> = ["Containers", "Group Containers"]
+    static let guarded: Set<String> = ["Containers", "Group Containers"]
     /// Large folders outside the usual places.
     private static let extras: [(id: String, path: String)] = [
         ("com.apple.dt.xcode", "Developer/Xcode"),
@@ -253,10 +253,10 @@ public final class AppsScanner: @unchecked Sendable {
             for name in names(in: folder) {
                 let path = folder + "/" + name
                 if name.lowercased().hasSuffix(".app") {
-                    if let app = read(path) { found.append(app) }
+                    if let app = readBundle(path) { found.append(app) }
                 } else {
                     for inner in names(in: path) where inner.lowercased().hasSuffix(".app") {
-                        if let app = read(path + "/" + inner) { found.append(app) }
+                        if let app = readBundle(path + "/" + inner) { found.append(app) }
                     }
                 }
             }
@@ -268,14 +268,21 @@ public final class AppsScanner: @unchecked Sendable {
         AppMatcher(apps.map { .init(bundleID: $0.app.bundleID, names: $0.names) })
     }
 
-    private static func read(_ path: String) -> (app: InstalledApp, names: [String])? {
+    static func readBundle(_ path: String, preferBundleDisplayName: Bool = false) -> (app: InstalledApp, names: [String])? {
         guard let id = Identity(path), id.isDirectory,
               let data = try? Data(contentsOf: URL(fileURLWithPath: path + "/Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let bundleID = info["CFBundleIdentifier"] as? String, !bundleID.isEmpty else { return nil }
         let file = String((path as NSString).lastPathComponent.dropLast(4))
-        var shown = FileManager.default.displayName(atPath: path)
-        if shown.lowercased().hasSuffix(".app") { shown.removeLast(4) }
+        let bundleDisplay = (info["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let bundleName = (info["CFBundleName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        var shown: String
+        if preferBundleDisplayName, let preferred = bundleDisplay ?? bundleName {
+            shown = preferred
+        } else {
+            shown = FileManager.default.displayName(atPath: path)
+            if shown.lowercased().hasSuffix(".app") { shown.removeLast(4) }
+        }
         let names = [file, info["CFBundleName"], info["CFBundleDisplayName"], info["CFBundleExecutable"]].compactMap { $0 as? String }
         let app = InstalledApp(
             path: path,
@@ -289,7 +296,7 @@ public final class AppsScanner: @unchecked Sendable {
     }
 
     /// Real folder and file names, without following symlinks.
-    private static func names(in folder: String) -> [String] {
+    static func names(in folder: String) -> [String] {
         var names: [String] = []
         _ = DirectoryReader().read(folder) { ptr, entry in
             let name = String(cString: ptr)

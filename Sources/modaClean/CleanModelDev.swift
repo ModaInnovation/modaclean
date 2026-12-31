@@ -4,6 +4,9 @@ import Foundation
 extension CleanModel {
     func rescanDev() {
         guard !devScanning, progress == nil else { return }
+        if inventory.autoInspectEnabled || inventory.inventory != nil {
+            inventory.refresh(fullDiskAccess: access.granted)
+        }
         devScanning = true
         devStats = ScanStats()
         pendingDevSnapshot = nil

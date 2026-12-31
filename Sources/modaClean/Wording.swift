@@ -461,6 +461,47 @@ enum Wording {
     private static func list(_ names: [String], _ separator: String) -> String {
         names.prefix(3).joined(separator: separator) + (names.count > 3 ? tr(" 等 \(names.count) 项", " and \(names.count - 3) more") : "")
     }
+
+    static func dockerCategory(_ category: DockerDFCategory) -> String {
+        switch category {
+        case .images: tr("镜像", "Images")
+        case .containers: tr("容器", "Containers")
+        case .volumes: tr("数据卷", "Local Volumes")
+        case .buildCache: tr("构建缓存", "Build Cache")
+        }
+    }
+
+    static func dockerStatusTitle(_ status: DockerInventory.Status) -> String {
+        switch status {
+        case .available: tr("Docker 守护进程已连接", "Docker daemon connected")
+        case .daemonStopped: tr("Docker 守护进程未运行", "Docker daemon is stopped")
+        case .notInstalled: tr("未检测到 Docker CLI", "Docker CLI not found")
+        case .timedOut: tr("Docker 命令读取超时", "Docker inspection timed out")
+        case .error: tr("无法读取 Docker 状态", "Couldn’t inspect Docker")
+        }
+    }
+
+    static func dockerStatusDetail(_ docker: DockerInventory) -> String {
+        switch docker.status {
+        case .available:
+            if docker.entries.isEmpty {
+                return tr("未发现镜像、容器、数据卷或构建缓存。", "No images, containers, volumes, or build cache reported.")
+            }
+            return tr("已只读解析 docker system df 输出，清理操作请在终端自行执行。", "Read-only output from docker system df. Run prune commands in Terminal if needed.")
+        case .daemonStopped:
+            return docker.vmDisks.isEmpty
+                ? tr("启动 Docker Desktop、OrbStack 或 Colima 后可查看镜像与缓存分类明细。", "Start Docker Desktop, OrbStack, or Colima to view image and cache breakdowns.")
+                : tr("守护进程未运行，下方仍显示已发现的虚拟磁盘文件占用。", "The daemon is stopped, so live breakdowns are unavailable. Discovered VM disk files are listed below.")
+        case .notInstalled:
+            return docker.vmDisks.isEmpty
+                ? tr("未在常见路径找到 docker 命令。", "No docker executable was found in standard locations.")
+                : tr("未找到 docker 命令，但仍检测到本地虚拟磁盘文件。", "No docker executable was found, though local VM disk files remain on disk.")
+        case .timedOut:
+            return tr("为避免卡住界面，读取已在短超时后自动结束。请检查 Docker 状态后重试。", "Stopped automatically after a short timeout to keep the app responsive. Check Docker and retry.")
+        case .error(let message):
+            return message
+        }
+    }
 }
 
 extension MapBlock {

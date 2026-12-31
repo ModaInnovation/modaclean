@@ -1,4 +1,5 @@
 import AppKit
+import CleanCore
 import ModaAppCore
 import ModaDesign
 import ModaDiagnostics
@@ -86,6 +87,27 @@ struct GeneralPage: View {
                     .accessibilityLabel(tr("检查桌面、文稿和下载", "Include Desktop, Documents, and Downloads"))
                 }
             }
+            ModaSettingsSection(tr("卸载残留监测", "Uninstall Residual Monitor")) {
+                ModaSettingRow(
+                    tr("废纸篓应用残留提示", "Monitor Trash for removed apps"),
+                    detail: tr("默认关闭。开启后在访达将 .app 拖入废纸篓时，检测其独占资源库残留并提示你确认；绝不会自动删除。", "Off by default. When an .app is dragged into Trash in Finder, detects exclusive Library leftovers and asks before moving them. Never deletes automatically.")
+                ) {
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { model.trashMonitorEnabled },
+                            set: { model.setTrashMonitorEnabled($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(ModaSwitchStyle())
+                    .accessibilityLabel(tr("废纸篓应用残留提示", "Monitor Trash for removed apps"))
+                }
+                if model.trashMonitorEnabled {
+                    ModaSettingsDivider()
+                    trashMonitorStatusRow
+                }
+            }
             ModaSettingsSection(tr("权限", "Permissions")) { DiskAccessGuide(model: model) }
             ModaSettingsSection(tr("备份", "Backups")) {
                 let backups = model.backups
@@ -101,6 +123,70 @@ struct GeneralPage: View {
                 }
             }
             ModaDiagnosticsSection(config: AppController.feedback)
+        }
+    }
+
+    @ViewBuilder private var trashMonitorStatusRow: some View {
+        if !model.access.granted || model.trashMonitorState == .accessDenied {
+            ModaSettingRow(
+                tr("需要完全磁盘访问权限", "Full Disk Access required"),
+                detail: tr("读取废纸篓需要此权限。授权并重新打开 modaClean 后会自动开始监测。", "Needed to watch Trash. Monitoring starts automatically once access takes effect.")
+            ) {
+                HStack(spacing: 6) {
+                    if model.access.asked {
+                        Button(tr("重新打开", "Reopen")) { model.access.reopen(from: .general) }
+                            .buttonStyle(ActionStyle(prominent: true, size: .small))
+                            .disabled(model.working)
+                    } else {
+                        Button(tr("打开系统设置", "Open Settings")) { model.access.openSettings(from: .general) }
+                            .buttonStyle(ActionStyle(prominent: true, size: .small))
+                    }
+                    Button(tr("检查", "Check")) {
+                        if model.access.check() {
+                            model.refreshTrashMonitor()
+                            ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已开始监测废纸篓", "Now monitoring Trash"), tone: .success)
+                        } else {
+                            ModaHUD.shared.show(
+                                symbol: "lock",
+                                message: model.access.asked ? tr("还没生效，请重新打开 modaClean", "Not applied yet. Reopen modaClean") : tr("还没有打开", "Not turned on yet"),
+                                tone: .warning
+                            )
+                        }
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+        } else if model.trashMonitorState == .watching {
+            ModaSettingRow(
+                tr("正在监测废纸篓", "Monitoring Trash"),
+                detail: tr("仅在拖入新 .app 时检查独占残留并提示你确认。", "Checks exclusive leftovers only when a new .app enters Trash.")
+            ) {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(ModaTheme.accentText)
+                        .accessibilityHidden(true)
+                    Text(tr("运行中", "Active"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ModaTheme.accentText)
+                }
+            }
+        } else if model.trashMonitorState == .unavailable {
+            ModaSettingRow(
+                tr("暂时无法监测废纸篓", "Trash monitoring unavailable"),
+                detail: tr("未能访问 ~/.Trash 目录，请检查后重试。", "Couldn’t access ~/.Trash. Check it and try again.")
+            ) {
+                Button(tr("重试", "Retry")) { model.refreshTrashMonitor() }
+                    .buttonStyle(ActionStyle(size: .small))
+            }
+        } else {
+            ModaSettingRow(
+                tr("监测未启动", "Monitoring paused"),
+                detail: tr("点击重新启动废纸篓监测。", "Click to restart Trash monitoring.")
+            ) {
+                Button(tr("启动", "Start")) { model.refreshTrashMonitor() }
+                    .buttonStyle(ActionStyle(size: .small))
+            }
         }
     }
 }

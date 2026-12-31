@@ -1,3 +1,4 @@
+import AppKit
 import CleanCore
 import Foundation
 import ModaAppCore
@@ -15,8 +16,24 @@ final class CleanModel {
     static let modeKey = "cleanMode"
     static let autoScanKey = "autoScanOnLaunch"
     static let protectedKey = "includesProtected"
+    static let trashMonitorKey = "trashResidualMonitorEnabled"
     static let excludedKey = "excludedPaths"
     static let recentFoldersKey = "recentCustomFolders"
+
+    nonisolated static var isTestOrSandboxProcess: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["MODACLEAN_SANDBOX"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    typealias TrashMonitorFactory = (
+        _ options: ScanOptions,
+        _ support: URL,
+        _ fullDiskAccess: Bool?,
+        _ onDetected: @escaping @Sendable (TrashedAppResiduals) -> Void,
+        _ onStateChange: @escaping @Sendable (TrashMonitorState) -> Void
+    ) -> TrashAppMonitor
 
     // MARK: - Navigation & Shared Preferences
 
@@ -61,6 +78,11 @@ final class CleanModel {
     var focused: String?
     var expanded: Set<Kind> = []
     var autoScanOnLaunch = false
+    /// Conservative default: OFF until the user explicitly enables Trash monitoring in General Settings.
+    var trashMonitorEnabled = false
+    private(set) var trashMonitorState: TrashMonitorState = .stopped
+    private(set) var pendingTrashResiduals: [TrashedAppResiduals] = []
+    var presentedTrashResidual: TrashedAppResiduals?
     var folderPickerTrigger = 0
     var includesProtected = false
     var disk = Disk()
@@ -113,6 +135,8 @@ final class CleanModel {
     /// Installed apps and what each one keeps in the Library.
     let apps: AppsModel
     let access: DiskAccess
+    /// Read-only Docker virtual disk & APFS local snapshots inventory.
+    let inventory: SystemInventoryModel
 
     // MARK: - Derived Active Summary
 
@@ -147,6 +171,11 @@ final class CleanModel {
     @ObservationIgnored let options: ScanOptions
     @ObservationIgnored let support: URL
     @ObservationIgnored let defaults: UserDefaults?
+    @ObservationIgnored private let allowLiveHostSubsystems: Bool
+    @ObservationIgnored private let trashMonitorFactory: TrashMonitorFactory?
+    @ObservationIgnored private var trashMonitor: TrashAppMonitor?
+    @ObservationIgnored private var trashMonitorFDA: Bool?
+    @ObservationIgnored private var trashMonitorGeneration = 0
 
     @ObservationIgnored var devScanner: CleanCore.Scanner?
     @ObservationIgnored var macJunkScanner: MacJunkScanner?
@@ -167,7 +196,10 @@ final class CleanModel {
         support: URL = Cleaner.defaultSupport,
         cleaner: Cleaner? = nil,
         defaults: UserDefaults? = nil,
-        access: DiskAccess? = nil
+        access: DiskAccess? = nil,
+        inventory: SystemInventoryModel? = nil,
+        allowLiveHostSubsystems: Bool = !CleanModel.isTestOrSandboxProcess,
+        trashMonitorFactory: TrashMonitorFactory? = nil
     ) {
         self.store = store
         self.macStore = macStore
@@ -175,14 +207,20 @@ final class CleanModel {
         self.support = support
         self.cleaner = cleaner ?? Cleaner(options: options, support: support)
         self.defaults = defaults
+        self.allowLiveHostSubsystems = allowLiveHostSubsystems
+        self.trashMonitorFactory = trashMonitorFactory
         space = SpaceModel(options: options, store: macStore.folders)
         apps = AppsModel(options: options, support: support, store: macStore.apps)
         self.access = access ?? DiskAccess(defaults: defaults)
+        self.inventory = inventory ?? SystemInventoryModel(autoInspectEnabled: allowLiveHostSubsystems) { fda in
+            SystemInventoryScanner(home: options.home, fullDiskAccess: fda)
+        }
 
         if let rawMode = defaults?.string(forKey: Self.modeKey), let savedMode = CleanMode(rawValue: rawMode) {
             self.mode = savedMode
         }
         self.autoScanOnLaunch = defaults?.bool(forKey: Self.autoScanKey) ?? false
+        self.trashMonitorEnabled = defaults?.bool(forKey: Self.trashMonitorKey) ?? false
         self.includesProtected = defaults?.bool(forKey: Self.protectedKey) ?? false
         self.excluded = Set(defaults?.stringArray(forKey: Self.excludedKey) ?? [])
         self.recentCustomFolders = Array((defaults?.stringArray(forKey: Self.recentFoldersKey) ?? []).prefix(Self.maxRecentFolders))
@@ -269,6 +307,7 @@ final class CleanModel {
         refreshDerived()
 
         access.monitor.onGranted = { [weak self] _ in self?.countWhatWasMissing() }
+        refreshTrashMonitor()
         if cleaner.needsRecovery {
             let recovery = CleanupProgress(total: 0, recovering: true)
             progress = recovery
@@ -311,6 +350,10 @@ final class CleanModel {
     private func countWhatWasMissing() {
         // macOS 可能在启动之后才确认权限，此时也要恢复尚未打开的页面。
         restoreFolderAndAppScans()
+        refreshTrashMonitor()
+        if inventory.inventory?.docker.vmDisksNeedFullDiskAccess == true {
+            inventory.refresh(fullDiskAccess: true)
+        }
         // macOS can take a moment after launch to apply the switch, so this may still be the way back.
         if !access.asked, comeBack() { return }
         access.forgetPage()
@@ -322,6 +365,98 @@ final class CleanModel {
     func setAutoScanOnLaunch(_ on: Bool) {
         autoScanOnLaunch = on
         defaults?.set(on, forKey: Self.autoScanKey)
+    }
+
+    func setTrashMonitorEnabled(_ on: Bool) {
+        trashMonitorEnabled = on
+        defaults?.set(on, forKey: Self.trashMonitorKey)
+        refreshTrashMonitor()
+    }
+
+    func refreshTrashMonitor() {
+        guard trashMonitorEnabled else {
+            stopTrashMonitor()
+            return
+        }
+        guard trashMonitorFactory != nil || allowLiveHostSubsystems else {
+            trashMonitor?.stop()
+            trashMonitor = nil
+            trashMonitorFDA = nil
+            trashMonitorState = .stopped
+            return
+        }
+        let fda = access.granted
+        if trashMonitor != nil, trashMonitorFDA == fda, trashMonitorState == .watching {
+            return
+        }
+        trashMonitorGeneration += 1
+        let generation = trashMonitorGeneration
+        trashMonitor?.stop()
+        let onDetected: @Sendable (TrashedAppResiduals) -> Void = { [weak self] residual in
+            Task { @MainActor in
+                guard let self, self.trashMonitorGeneration == generation else { return }
+                self.enqueueTrashResidual(residual)
+            }
+        }
+        let onStateChange: @Sendable (TrashMonitorState) -> Void = { [weak self] state in
+            Task { @MainActor in
+                guard let self, self.trashMonitorGeneration == generation else { return }
+                self.trashMonitorState = state
+            }
+        }
+        let monitor: TrashAppMonitor
+        if let trashMonitorFactory {
+            monitor = trashMonitorFactory(options, support, fda, onDetected, onStateChange)
+        } else {
+            monitor = TrashAppMonitor(
+                options: options,
+                support: support,
+                fullDiskAccess: fda,
+                onDetected: onDetected,
+                onStateChange: onStateChange
+            )
+        }
+        trashMonitor = monitor
+        trashMonitorFDA = fda
+        trashMonitorState = monitor.start()
+    }
+
+    func stopTrashMonitor() {
+        trashMonitorGeneration += 1
+        trashMonitor?.stop()
+        trashMonitor = nil
+        trashMonitorFDA = nil
+        trashMonitorState = .stopped
+    }
+
+    func enqueueTrashResidual(_ residual: TrashedAppResiduals) {
+        let alreadyPending = pendingTrashResiduals.contains {
+            $0.id == residual.id || ($0.bundleID == residual.bundleID && $0.inode == residual.inode)
+        }
+        if !alreadyPending {
+            pendingTrashResiduals.append(residual)
+        }
+        if presentedTrashResidual == nil && !working {
+            presentedTrashResidual = pendingTrashResiduals.first
+        }
+        if !Self.isTestOrSandboxProcess, let app = NSApp, !app.isActive {
+            app.requestUserAttention(.informationalRequest)
+        }
+    }
+
+    func openTrashResidual(_ residual: TrashedAppResiduals) {
+        presentedTrashResidual = residual
+    }
+
+    func dismissPresentedTrashResidual() {
+        presentedTrashResidual = nil
+    }
+
+    func dismissPendingTrashResidual(_ id: String) {
+        pendingTrashResiduals.removeAll { $0.id == id }
+        if presentedTrashResidual?.id == id {
+            presentedTrashResidual = nil
+        }
     }
 
     func setIncludeProtected(_ on: Bool) {
@@ -634,11 +769,27 @@ final class CleanModel {
     func uninstall(_ app: InstalledApp, picked: Set<String>) async {
         let items = app.uninstallItems
         guard !working, app.canUninstall, let body = items.first else { return }
+        trashMonitor?.suppressSelfUninstall(inode: body.inode, bundleID: app.bundleID)
         let related = items.dropFirst().filter { picked.contains($0.path) }
         activePlan = .uninstall(app)
         await run(CleanupProgress(total: 1 + related.count), scope: .mac, rescanAfterDev: false) { cleaner, notify in
             cleaner.uninstall(body, related: related, onEvent: notify)
             return nil
+        }
+    }
+
+    /// Moves user-confirmed Library leftovers for an app already in Trash to Trash (reversible via History).
+    func cleanTrashedAppResiduals(_ residual: TrashedAppResiduals, picked: Set<String>) async {
+        let chosen = residual.items.filter { picked.contains($0.path) }
+        guard !working, !chosen.isEmpty else { return }
+        activePlan = .trashResiduals(residual)
+        await run(CleanupProgress(total: chosen.count), scope: .mac, rescanAfterDev: false) { cleaner, notify in
+            cleaner.removeTrashedAppResiduals(for: residual, picked: chosen, onEvent: notify)
+            return nil
+        }
+        pendingTrashResiduals.removeAll { $0.id == residual.id }
+        if presentedTrashResidual?.id == residual.id {
+            presentedTrashResidual = nil
         }
     }
 

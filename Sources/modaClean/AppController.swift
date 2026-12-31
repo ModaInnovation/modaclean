@@ -53,6 +53,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        model.stopTrashMonitor()
+    }
+
     /// 清理或保全到一半时退出，先把手上这一项做完。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard model.working else { return .terminateNow }

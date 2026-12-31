@@ -52,6 +52,90 @@ extension Cleaner {
         return outcomes
     }
 
+    /// Moves user-confirmed Library leftovers for an app already dragged into `~/.Trash` to Trash.
+    ///
+    /// Re-verifies that the app bundle is still in Trash, not running, has no remaining installed copy,
+    /// and that every selected residual is exclusively owned by this bundle before moving anything.
+    @discardableResult
+    public func removeTrashedAppResiduals(
+        for trashedApp: TrashedAppResiduals,
+        picked: [Item],
+        onEvent: @escaping @Sendable (CleanEvent) -> Void = { _ in }
+    ) -> [CleanOutcome] {
+        guard !picked.isEmpty else { return [] }
+        guard operationLock.try() else { return picked.map { _ in .failed("busy") } }
+        defer { operationLock.unlock() }
+        stopped.store(false, ordering: .sequentiallyConsistent)
+
+        let trashRoot = home + "/.Trash"
+        let canonicalApp = Scanner.canonical(trashedApp.appPath)
+        guard canonicalApp == trashedApp.appPath,
+              Self.verifyNoSymlinkAncestors(of: canonicalApp) == 0,
+              (canonicalApp as NSString).deletingLastPathComponent == trashRoot,
+              canonicalApp.lowercased().hasSuffix(".app"),
+              let trashID = Identity(trashRoot),
+              let appID = Identity(canonicalApp),
+              !appID.isSymlink, appID.isDirectory, appID.device == trashID.device,
+              trashedApp.inode != 0, appID.inode == trashedApp.inode,
+              let bundle = AppsScanner.readBundle(canonicalApp, preferBundleDisplayName: true),
+              bundle.app.bundleID == trashedApp.bundleID,
+              !Self.isProtectedApp(bundle.app.bundleID) else {
+            return picked.map { item in
+                onEvent(.started(item))
+                let reason: SkipReason = Identity(canonicalApp) == nil ? .missing : .changed
+                let outcome = CleanOutcome.skipped(reason)
+                onEvent(.finished(item, outcome))
+                return outcome
+            }
+        }
+
+        if Activity.current(runningAppsOverride: options.runningAppsOverride).isRunning(app: canonicalApp, bundleID: bundle.app.bundleID) {
+            return picked.map { item in
+                onEvent(.started(item))
+                let outcome = CleanOutcome.skipped(.running)
+                onEvent(.finished(item, outcome))
+                return outcome
+            }
+        }
+
+        let installed = AppsScanner.installed(options)
+        if installed.contains(where: { $0.app.bundleID.lowercased() == bundle.app.bundleID.lowercased() }) {
+            return picked.map { item in
+                onEvent(.started(item))
+                let outcome = CleanOutcome.skipped(.changed)
+                onEvent(.finished(item, outcome))
+                return outcome
+            }
+        }
+
+        let matcher = AppsScanner.matcher([bundle] + installed)
+        let batch = UUID()
+        func move(_ item: Item) -> CleanOutcome {
+            do {
+                let record = try discard(item, source: .apps, batch: batch)
+                if !History(support).append(record) { onEvent(.historyFailed) }
+                return .done(record)
+            } catch let error as CleanFailure {
+                return .failed(error.message)
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }
+
+        var outcomes: [CleanOutcome] = []
+        outcomes.reserveCapacity(picked.count)
+        for item in picked {
+            onEvent(.started(item))
+            let fresh = approveExclusive(item, bundleID: bundle.app.bundleID, matcher: matcher, target: 0, strictTrashGuard: true)
+            let outcome = isStopped || Task.isCancelled
+                ? CleanOutcome.failed("cancelled")
+                : fresh.map(move) ?? .skipped(Identity(item.path) == nil ? .missing : .notAllowed)
+            onEvent(.finished(item, outcome))
+            outcomes.append(outcome)
+        }
+        return outcomes
+    }
+
     /// Nil when the app is still the one the user picked and nothing stands in the way.
     private func check(app: Item, installed: [InstalledApp]) -> SkipReason? {
         guard let identity = Identity(app.path) else { return .missing }
@@ -67,8 +151,14 @@ extension Cleaner {
     ///
     /// Apps rewrite their settings when they quit, so contents may differ from the scan. Ownership is what counts here.
     private func approve(_ item: Item, for app: Item, matcher: AppMatcher, target: Int?) -> Item? {
-        guard item.kind == .appData, item.bundleID == app.bundleID, let target,
+        guard let bundleID = app.bundleID, let target else { return nil }
+        return approveExclusive(item, bundleID: bundleID, matcher: matcher, target: target, strictTrashGuard: false)
+    }
+
+    private func approveExclusive(_ item: Item, bundleID: String, matcher: AppMatcher, target: Int, strictTrashGuard: Bool) -> Item? {
+        guard item.kind == .appData, item.bundleID == bundleID,
               let entry = AppsScanner.entry(of: item.path, library: home + "/Library"),
+              !strictTrashGuard || (!TrashResidualFinder.isProtectedLibraryEntry(entry.name) && !TrashResidualFinder.isSharedProfileEntry(entry.name)),
               matcher.owners(of: entry.name) == [target],
               let identity = Identity(item.path), !identity.isSymlink, identity.isDirectory || identity.isRegularFile,
               identity.owner == getuid(), identity.device == Identity(home)?.device,
