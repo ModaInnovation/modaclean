@@ -8,6 +8,7 @@ import SwiftUI
 struct OverviewView: View {
     let model: CleanModel
     @State private var hovered: MapTile?
+    @State private var inventoryTab: SystemInventoryTab?
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private var activeBlocks: [MapBlock] {
@@ -29,6 +30,17 @@ struct OverviewView: View {
         .padding(.horizontal, ModaSettingsLayout.contentInset)
         .padding(.top, ModaSettingsLayout.titleBarHeight)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $inventoryTab) { SystemInventorySheet(model: model, initialTab: $0) }
+        .onAppear {
+            if model.mode == .devAI {
+                model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
+            }
+        }
+        .onChange(of: model.mode) { _, nextMode in
+            if nextMode == .devAI {
+                model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
+            }
+        }
     }
 
     // MARK: - Idle Ready-to-Scan
@@ -59,6 +71,11 @@ struct OverviewView: View {
             if model.disk.total > 0 {
                 DiskBar(disk: model.disk, found: 0, freeing: 0)
                     .padding(.top, 18)
+            }
+
+            if model.mode == .devAI {
+                SystemInventoryStrip(model: model) { inventoryTab = $0 }
+                    .padding(.top, 12)
             }
 
             Spacer(minLength: 24)
@@ -134,6 +151,8 @@ struct OverviewView: View {
             if model.disk.total > 0 {
                 DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed).padding(.top, 16)
             }
+            SystemInventoryStrip(model: model) { inventoryTab = $0 }
+                .padding(.top, 12)
             if model.overview.isEmpty {
                 ModaEmptyState(symbol: "checkmark.circle", title: tr("很干净，没有发现可清理内容", "All clean"), message: tr("可以切换模式或扫描指定目录。", "Switch modes or scan a custom folder."))
                     .frame(maxHeight: .infinity)

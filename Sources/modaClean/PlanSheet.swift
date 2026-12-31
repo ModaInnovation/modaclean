@@ -10,12 +10,14 @@ struct PlanSheet: View {
         case clean
         case rescue(Item)
         case uninstall(InstalledApp)
+        case trashResiduals(TrashedAppResiduals)
 
         var id: String {
             switch self {
             case .clean: "clean"
             case .rescue(let item): item.path
             case .uninstall(let app): app.path
+            case .trashResiduals(let residual): "trash-residual-\(residual.id)"
             }
         }
     }
@@ -29,11 +31,14 @@ struct PlanSheet: View {
     init(plan: Plan, model: CleanModel) {
         self.plan = plan
         self.model = model
-        guard case .uninstall(let app) = plan else {
+        switch plan {
+        case .uninstall(let app):
+            _picked = State(initialValue: Set(app.uninstallItems.dropFirst().map(\.path)).subtracting(app.guessed))
+        case .trashResiduals(let residual):
+            _picked = State(initialValue: Set(residual.preselectedPaths))
+        case .clean, .rescue:
             _picked = State(initialValue: [])
-            return
         }
-        _picked = State(initialValue: Set(app.uninstallItems.dropFirst().map(\.path)).subtracting(app.guessed))
     }
 
     var body: some View {
@@ -47,8 +52,11 @@ struct PlanSheet: View {
                 case .clean: clean
                 case .rescue(let item): rescue(item)
                 case .uninstall(let app): uninstall(app)
+                case .trashResiduals(let residual): trashResiduals(residual)
                 }
-                rescanPrompt
+                if !isTrashResiduals {
+                    rescanPrompt
+                }
                 Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                 HStack(spacing: 10) {
                     Spacer()
@@ -103,6 +111,10 @@ struct PlanSheet: View {
         case .uninstall(let app):
             Button(tr("移到废纸篓", "Move to Trash")) { Task { await model.uninstall(app, picked: picked) } }
                 .buttonStyle(ActionStyle(prominent: true, destructive: true))
+        case .trashResiduals(let residual):
+            Button(tr("移到废纸篓", "Move to Trash")) { Task { await model.cleanTrashedAppResiduals(residual, picked: picked) } }
+                .buttonStyle(ActionStyle(prominent: true, destructive: true))
+                .disabled(picked.isEmpty || model.working)
         }
     }
 
@@ -121,7 +133,7 @@ struct PlanSheet: View {
             Text(tr("核对通过之前，原文件夹不会动。", "The original stays put until the backup is proven good.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
         } else {
             HStack {
-                Text(isUninstall ? tr("正在卸载", "Uninstalling") : progress.title)
+                Text(isUninstall ? tr("正在卸载", "Uninstalling") : isTrashResiduals ? tr("正在移除残留", "Removing leftovers") : progress.title)
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Text(Wording.duration(progress.elapsed)).font(ModaTypography.caption).monospacedDigit()
@@ -199,6 +211,14 @@ struct PlanSheet: View {
             SymbolTile(symbol: "hand.raised", verdict: .review, size: 44)
             if !report.stopped {
                 Text(tr("什么都没有动", "Nothing was changed")).font(.system(size: 17, weight: .semibold))
+            }
+        } else if case .trashResiduals(let residual) = plan {
+            SymbolTile(symbol: "trash", verdict: .safe, size: 44)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(tr("「\(residual.appName)」的关联残留已移到废纸篓", "Leftovers for “\(residual.appName)” are in the Trash"))
+                    .font(.system(size: 17, weight: .semibold))
+                Text(tr("共 \(Wording.size(report.trashed))，清空废纸篓后腾出。清空之前可以在「清理记录」里逐项放回。", "Emptying the Trash frees \(Wording.size(report.trashed)). Until then, each item can be put back from History."))
+                    .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
             }
         } else if case .uninstall(let app) = plan {
             SymbolTile(symbol: "trash", verdict: .safe, size: 44)
@@ -341,6 +361,45 @@ struct PlanSheet: View {
     }
 
     private var isUninstall: Bool { if case .uninstall = plan { true } else { false } }
+    private var isTrashResiduals: Bool { if case .trashResiduals = plan { true } else { false } }
+
+    @ViewBuilder private func trashResiduals(_ residual: TrashedAppResiduals) -> some View {
+        let total = residual.items.filter { picked.contains($0.path) }.reduce(0) { $0 + $1.size }
+        HStack(spacing: 12) {
+            AppIcon(path: residual.appPath, size: 44)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(tr("清理「\(residual.appName)」的关联残留？", "Remove leftovers for “\(residual.appName)”?"))
+                    .font(.system(size: 17, weight: .semibold))
+                Text(tr("检测到它已被移入废纸篓。勾选的文件也会移到废纸篓（\(Wording.size(total))），清空之前都能在「清理记录」逐项放回。", "This app was moved to Trash. Checked items move to Trash (\(Wording.size(total))) and can be put back one by one from History."))
+                    .font(ModaTypography.body).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 4) {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(residual.items.enumerated()), id: \.element.path) { index, item in
+                        if index > 0 { ModaSettingsDivider() }
+                        uninstallRow(item, guessed: residual.guessed.contains(item.path))
+                    }
+                }
+            }
+            .frame(maxHeight: 232)
+            .fixedSize(horizontal: false, vertical: true)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tr("仅自动勾选独占匹配的残留。仅名称相同的项目默认不选，请核对后再确认。", "Only exclusive bundle matches start checked. Name-only matches stay unchecked until you confirm them."))
+            if residual.skippedSharedCount > 0 {
+                Text(tr("已自动跳过 \(residual.skippedSharedCount) 个共用或受保护目录。", "Automatically skipped \(residual.skippedSharedCount) shared or protected item\(residual.skippedSharedCount == 1 ? "" : "s")."))
+            }
+            if residual.uncountedCount > 0 {
+                Text(tr("另有 \(residual.uncountedCount) 个位置没有读取权限，已留在原处。", "\(residual.uncountedCount) more location\(residual.uncountedCount == 1 ? "" : "s") couldn’t be read and stayed in place."))
+            }
+        }
+        .font(ModaTypography.caption)
+        .foregroundStyle(ModaTheme.quiet)
+        .fixedSize(horizontal: false, vertical: true)
+    }
 
     @ViewBuilder private func uninstall(_ app: InstalledApp) -> some View {
         let related = Array(app.uninstallItems.dropFirst())

@@ -75,6 +75,20 @@ struct MainView: View {
                         list
                     }
                 }
+                if let next = model.pendingTrashResiduals.first, sheet == nil, model.progress == nil, model.report == nil {
+                    Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
+                    ModaInlineBanner(
+                        message: tr(
+                            "检测到「\(next.appName)」被移入废纸篓，发现 \(next.items.count) 项关联残留（\(Wording.size(next.totalSize))）。",
+                            "“\(next.appName)” was moved to Trash with \(next.items.count) leftover item\(next.items.count == 1 ? "" : "s") (\(Wording.size(next.totalSize)))."
+                        ),
+                        actionTitle: tr("查看残留…", "Review…"),
+                        onAction: { model.openTrashResidual(next) },
+                        onDismiss: { model.dismissPendingTrashResidual(next.id) }
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                }
                 if model.progress != nil || model.report != nil {
                     Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
                     CleanupStatus(model: model) { sheet = model.activePlan }
@@ -104,7 +118,16 @@ struct MainView: View {
         .tint(ModaTheme.accentFill)
         .ignoresSafeArea()
         .animation(ModaMotion.animation(ModaMotion.quick, reducedMotion: reducedMotion), value: model.page)
-        .sheet(item: $sheet) { PlanSheet(plan: $0, model: model) }
+        .sheet(item: $sheet, onDismiss: {
+            if model.presentedTrashResidual != nil && !model.working {
+                model.dismissPresentedTrashResidual()
+            }
+        }) { PlanSheet(plan: $0, model: model) }
+        .onChange(of: model.presentedTrashResidual, initial: true) { _, residual in
+            if let residual, sheet == nil, !model.working {
+                sheet = .trashResiduals(residual)
+            }
+        }
         .alert(tr("上次废纸篓清理中断", "Trash cleanup was interrupted"), isPresented: $model.recoveredTrash) {
             Button(tr("查看清理记录", "View History")) { model.page = .history }
             Button(tr("好", "OK"), role: .cancel) {}

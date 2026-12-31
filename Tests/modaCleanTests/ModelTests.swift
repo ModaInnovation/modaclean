@@ -538,6 +538,64 @@ final class ModelTests: XCTestCase {
                 let feedback = ModaFeedbackView(config: AppController.feedback)
                 try await render(feedback, dark, "\(directory)/feedback-\(name).png", CGSize(width: 580, height: 620))
             }
+
+            // Render Dev & AI Overview with Docker/APFS strip, SystemInventorySheet (Docker & APFS tabs),
+            // General page with Trash Monitor enabled, and Trash Residuals confirmation sheet.
+            let sampleInventory = SystemInventory(
+                docker: DockerInventory(
+                    status: .available,
+                    entries: [
+                        DockerDFEntry(category: .images, totalCount: 14, activeCount: 5, sizeBytes: 18_400_000_000, reclaimableBytes: 9_200_000_000, reclaimablePercent: 50),
+                        DockerDFEntry(category: .containers, totalCount: 6, activeCount: 2, sizeBytes: 840_000_000, reclaimableBytes: 420_000_000, reclaimablePercent: 50),
+                        DockerDFEntry(category: .volumes, totalCount: 9, activeCount: 3, sizeBytes: 4_100_000_000, reclaimableBytes: 1_900_000_000, reclaimablePercent: 46),
+                        DockerDFEntry(category: .buildCache, totalCount: 42, activeCount: 0, sizeBytes: 12_700_000_000, reclaimableBytes: 12_700_000_000, reclaimablePercent: 100),
+                    ],
+                    vmDisks: [
+                        DockerVMDisk(runtime: .dockerDesktop, label: "Docker Desktop", path: "/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", allocatedBytes: 36_100_000_000, logicalBytes: 64_000_000_000),
+                        DockerVMDisk(runtime: .orbStack, label: "OrbStack", path: "/Users/demo/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img", allocatedBytes: 8_200_000_000, logicalBytes: 64_000_000_000),
+                    ]
+                ),
+                apfs: APFSSnapshotsInventory(
+                    status: .available,
+                    snapshots: [
+                        APFSSnapshot(name: "com.apple.TimeMachine.2026-12-30-142530.local", dateToken: "2026-12-30-142530", date: now.addingTimeInterval(-3600), isTimeMachine: true),
+                        APFSSnapshot(name: "com.apple.TimeMachine.2026-12-28-091500.local", dateToken: "2026-12-28-091500", date: now.addingTimeInterval(-2 * 86400), isTimeMachine: true),
+                        APFSSnapshot(name: "com.apple.os.update-MSUPrepareUpdate", isTimeMachine: false),
+                    ]
+                ),
+                scannedAt: now
+            )
+            let sampleResiduals = TrashedAppResiduals(
+                appPath: "/Applications/Notes.app",
+                appName: "SampleApp",
+                bundleID: "com.acme.sample",
+                version: "2.4",
+                inode: 123,
+                detectedAt: now,
+                items: [
+                    Item(id: 0, path: "/Users/demo/Library/Application Support/com.acme.sample", kind: .appData, label: "com.acme.sample", freed: 480_000_000, size: 480_000_000, verdict: .review),
+                    Item(id: 1, path: "/Users/demo/Library/Caches/com.acme.sample", kind: .appData, label: "com.acme.sample", freed: 210_000_000, size: 210_000_000, verdict: .review),
+                    Item(id: 2, path: "/Users/demo/Library/Application Support/SampleApp", kind: .appData, label: "SampleApp", freed: 64_000_000, size: 64_000_000, verdict: .review),
+                ],
+                guessed: ["/Users/demo/Library/Application Support/SampleApp"],
+                skippedSharedCount: 1,
+                uncountedCount: 1
+            )
+            for (name, dark, english) in [("en-light", false, true), ("zh-dark", true, false)] {
+                ModaLocale.shared.preference = english ? .english : .chinese
+                let invModel = CleanModel(store: ScanStore(url: nil), access: access(Switch(), nil))
+                invModel.inventory.show(sampleInventory)
+                invModel.mode = .devAI
+                invModel.page = .overview
+                try await render(MainView(model: invModel), dark, "\(directory)/dev-inventory-overview-\(name).png", AppController.windowSize)
+                try await render(MainView(model: invModel), dark, "\(directory)/dev-inventory-smallest-\(name).png", CGSize(width: 940, height: 580))
+                try await render(SystemInventorySheet(model: invModel, initialTab: .docker), dark, "\(directory)/inventory-docker-\(name).png", nil)
+                try await render(SystemInventorySheet(model: invModel, initialTab: .apfs), dark, "\(directory)/inventory-apfs-\(name).png", nil)
+                invModel.setTrashMonitorEnabled(true)
+                invModel.page = .general
+                try await render(MainView(model: invModel), dark, "\(directory)/general-trash-monitor-\(name).png", AppController.windowSize)
+                try await render(PlanSheet(plan: .trashResiduals(sampleResiduals), model: invModel), dark, "\(directory)/trash-residuals-sheet-\(name).png", nil)
+            }
         }
 
         ModaLocale.shared.preference = .system
@@ -1727,6 +1785,263 @@ final class ModelTests: XCTestCase {
         model.set([kept], true)
         XCTAssertFalse(model.isSelected(kept))
         XCTAssertTrue(model.selection.isEmpty)
+    }
+
+    func testTrashMonitorDefaultOffPersistenceAndFDAAutoStart() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let trash = options.home + "/.Trash"
+        try FileManager.default.createDirectory(atPath: trash, withIntermediateDirectories: true)
+
+        let state = Switch()
+        state.on = false
+
+        final class StartCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [Bool?] = []
+            func record(_ fda: Bool?) { lock.withLock { calls.append(fda) } }
+            func all() -> [Bool?] { lock.withLock { calls } }
+        }
+        let counter = StartCounter()
+
+        let model = CleanModel(
+            store: ScanStore(url: nil),
+            options: options,
+            support: support,
+            defaults: defaults,
+            access: access(state, defaults),
+            allowLiveHostSubsystems: false,
+            trashMonitorFactory: { opts, sup, fda, onDetected, onStateChange in
+                counter.record(fda)
+                return TrashAppMonitor(
+                    options: opts,
+                    support: sup,
+                    debounceInterval: 0.08,
+                    fullDiskAccess: fda,
+                    onDetected: onDetected,
+                    onStateChange: onStateChange
+                )
+            }
+        )
+        XCTAssertFalse(model.trashMonitorEnabled, "Conservative default must be OFF")
+        XCTAssertEqual(model.trashMonitorState, .stopped)
+        model.start()
+        XCTAssertTrue(counter.all().isEmpty)
+
+        // Enabling without FDA enters .accessDenied cleanly.
+        model.setTrashMonitorEnabled(true)
+        XCTAssertTrue(defaults.bool(forKey: CleanModel.trashMonitorKey))
+        XCTAssertEqual(model.trashMonitorState, .accessDenied)
+        XCTAssertEqual(counter.all(), [false])
+
+        // Once FDA turns on, monitor auto-starts and enters .watching.
+        state.on = true
+        XCTAssertTrue(model.access.check())
+        XCTAssertEqual(model.trashMonitorState, .watching)
+        XCTAssertEqual(counter.all(), [false, true])
+
+        // Disabling stops monitoring and persists preference.
+        model.setTrashMonitorEnabled(false)
+        XCTAssertFalse(defaults.bool(forKey: CleanModel.trashMonitorKey))
+        XCTAssertEqual(model.trashMonitorState, .stopped)
+        model.stopTrashMonitor()
+    }
+
+    func testCleanTrashedAppResidualsRecordsPerItemRestorableHistory() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let root = URL(fileURLWithPath: options.home).deletingLastPathComponent()
+        let trash = root.appendingPathComponent("home/.Trash")
+        let bin = root.appendingPathComponent("bin")
+
+        func write(_ rel: String, _ bytes: Int = 16_384) throws {
+            let file = root.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0x33, count: bytes).write(to: file)
+        }
+        try write("home/.Trash/Demo.app/Contents/MacOS/main", 4096)
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.acme.demo", "CFBundleDisplayName": "Demo"],
+            format: .xml,
+            options: 0
+        )
+        try plist.write(to: trash.appendingPathComponent("Demo.app/Contents/Info.plist"))
+        try write("home/Library/Application Support/com.acme.demo/db")
+        try write("home/Library/Caches/com.acme.demo/cache.bin")
+        try write("home/Library/Application Support/Demo/name-match.db")
+
+        var quiet = options
+        quiet.runningAppsOverride = []
+        let cleaner = Cleaner(options: quiet, support: support) { file in
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let dest = bin.appendingPathComponent(UUID().uuidString + "-" + file.lastPathComponent)
+            try FileManager.default.moveItem(at: file, to: dest)
+            return dest
+        }
+
+        let residuals = try XCTUnwrap(TrashResidualFinder.findResiduals(
+            forTrashedAppAt: trash.appendingPathComponent("Demo.app").path,
+            options: quiet,
+            support: support,
+            fullDiskAccess: true
+        ))
+        XCTAssertEqual(residuals.preselectedPaths.count, 2)
+        XCTAssertEqual(residuals.guessed.count, 1)
+
+        let model = CleanModel(
+            store: ScanStore(url: nil),
+            options: quiet,
+            support: support,
+            cleaner: cleaner,
+            defaults: defaults,
+            allowLiveHostSubsystems: false
+        )
+        model.enqueueTrashResidual(residuals)
+        XCTAssertEqual(model.pendingTrashResiduals.count, 1)
+        XCTAssertEqual(model.presentedTrashResidual?.id, residuals.id)
+
+        await model.cleanTrashedAppResiduals(residuals, picked: Set(residuals.preselectedPaths))
+        XCTAssertTrue(model.pendingTrashResiduals.isEmpty)
+        XCTAssertNil(model.presentedTrashResidual)
+        XCTAssertEqual(model.report?.done.count, 2)
+
+        // Because there is no .app history row for the Finder-trashed app, each residual shows individually.
+        let rows = HistoryView.rows(model.history)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows.allSatisfy { $0.source == .apps && $0.kind == .appData && $0.method == .trashed })
+
+        for record in rows {
+            let err = await model.restore(record)
+            XCTAssertNil(err)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("home/Library/Application Support/Demo/name-match.db").path))
+    }
+
+    func testUninstallSuppressesTrashMonitorDuplicatePrompt() async throws {
+        let (options, support, defaults) = try emptySandbox()
+        let root = URL(fileURLWithPath: options.home).deletingLastPathComponent()
+        let trash = root.appendingPathComponent("home/.Trash")
+        try FileManager.default.createDirectory(at: trash, withIntermediateDirectories: true)
+
+        func write(_ rel: String, _ bytes: Int = 16_384) throws {
+            let file = root.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 0x44, count: bytes).write(to: file)
+        }
+        try write("apps/SelfRemoved.app/Contents/MacOS/main", 4096)
+        let plist = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.acme.selfremoved", "CFBundleDisplayName": "SelfRemoved"],
+            format: .xml,
+            options: 0
+        )
+        try plist.write(to: root.appendingPathComponent("apps/SelfRemoved.app/Contents/Info.plist"))
+        try write("home/Library/Application Support/com.acme.selfremoved/db")
+
+        var quiet = options
+        quiet.applicationFolders = [root.appendingPathComponent("apps").path]
+        quiet.runningAppsOverride = []
+
+        // Move trashed apps into the sandbox ~/.Trash so TrashAppMonitor observes the real event.
+        let cleaner = Cleaner(options: quiet, support: support) { file in
+            let dest = trash.appendingPathComponent(file.lastPathComponent)
+            try FileManager.default.moveItem(at: file, to: dest)
+            return dest
+        }
+
+        let state = Switch()
+        state.on = true
+        let unexpected = expectation(description: "Must not trigger duplicate residual prompt")
+        unexpected.isInverted = true
+
+        let model = CleanModel(
+            store: ScanStore(url: nil),
+            options: quiet,
+            support: support,
+            cleaner: cleaner,
+            defaults: defaults,
+            access: access(state, defaults),
+            allowLiveHostSubsystems: false,
+            trashMonitorFactory: { opts, sup, fda, onDetected, onStateChange in
+                TrashAppMonitor(
+                    options: opts,
+                    support: sup,
+                    debounceInterval: 0.08,
+                    fullDiskAccess: fda,
+                    onDetected: { res in
+                        onDetected(res)
+                        unexpected.fulfill()
+                    },
+                    onStateChange: onStateChange
+                )
+            }
+        )
+        model.setTrashMonitorEnabled(true)
+        XCTAssertEqual(model.trashMonitorState, .watching)
+        defer { model.stopTrashMonitor() }
+
+        let scanResult = try XCTUnwrap(AppsScanner(options: quiet, support: support, fullDiskAccess: true).run())
+        let installedApp = try XCTUnwrap(scanResult.apps.first { $0.bundleID == "com.acme.selfremoved" })
+        // Leave residual behind while uninstalling just the app body to verify suppression.
+        await model.uninstall(installedApp, picked: [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trash.appendingPathComponent("SelfRemoved.app").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("home/Library/Application Support/com.acme.selfremoved/db").path))
+        await fulfillment(of: [unexpected], timeout: 0.5)
+        XCTAssertTrue(model.pendingTrashResiduals.isEmpty)
+    }
+
+    func testSystemInventoryModelUsesInjectedScannerAndUpdatesState() async {
+        let model = SystemInventoryModel(autoInspectEnabled: true) { fda in
+            SystemInventoryScanner(
+                home: "/nonexistent/sandbox-home",
+                fullDiskAccess: fda,
+                tmutilPath: "/fake/tmutil",
+                dockerBinaryLookup: { "/fake/docker" },
+                commandRunner: { exe, _, _ in
+                    if exe == "/fake/docker" {
+                        return CommandOutput(
+                            exitCode: 0,
+                            stdout: "{\"Active\":\"1\",\"Reclaimable\":\"2GB (50%)\",\"Size\":\"4GB\",\"TotalCount\":\"2\",\"Type\":\"Images\"}\n"
+                        )
+                    }
+                    return CommandOutput(exitCode: 0, stdout: "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-30-100000.local\n")
+                }
+            )
+        }
+        XCTAssertNil(model.inventory)
+        model.refreshIfNeeded(fullDiskAccess: false)
+        while model.loading { try? await Task.sleep(for: .milliseconds(10)) }
+        let inv = try? XCTUnwrap(model.inventory)
+        XCTAssertEqual(inv?.docker.status, .available)
+        XCTAssertEqual(inv?.docker.totalReclaimableBytes, 2_000_000_000)
+        XCTAssertEqual(inv?.apfs.count, 1)
+    }
+
+    func testEnqueueSecondTrashResidualPresentsNewAppAfterFirstDismissed() {
+        let model = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        let first = TrashedAppResiduals(
+            appPath: "/tmp/home/.Trash/AppA.app",
+            appName: "AppA",
+            bundleID: "com.acme.a",
+            inode: 101,
+            items: [Item(id: 0, path: "/tmp/home/Library/Application Support/com.acme.a", kind: .appData, label: "com.acme.a", verdict: .review)]
+        )
+        let second = TrashedAppResiduals(
+            appPath: "/tmp/home/.Trash/AppB.app",
+            appName: "AppB",
+            bundleID: "com.acme.b",
+            inode: 202,
+            items: [Item(id: 1, path: "/tmp/home/Library/Application Support/com.acme.b", kind: .appData, label: "com.acme.b", verdict: .review)]
+        )
+
+        model.enqueueTrashResidual(first)
+        XCTAssertEqual(model.presentedTrashResidual?.id, first.id)
+
+        model.dismissPresentedTrashResidual()
+        XCTAssertNil(model.presentedTrashResidual)
+        XCTAssertEqual(model.pendingTrashResiduals.map(\.id), [first.id])
+
+        model.enqueueTrashResidual(second)
+        XCTAssertEqual(model.presentedTrashResidual?.id, second.id)
+        XCTAssertEqual(model.pendingTrashResiduals.map(\.id), [first.id, second.id])
     }
 
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
