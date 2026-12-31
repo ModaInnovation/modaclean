@@ -638,7 +638,8 @@ public struct SystemInventoryScanner: Sendable {
         }
 
         // Colima stores Lima disks directly inside ~/.colima (no Full Disk Access needed).
-        let colimaDisksRoot = home + "/.colima/_lima/_disks"
+        let colimaLimaRoot = home + "/.colima/_lima"
+        let colimaDisksRoot = colimaLimaRoot + "/_disks"
         let reader = DirectoryReader()
         var profiles: [String] = []
         _ = reader.read(colimaDisksRoot) { namePtr, entry in
@@ -652,6 +653,17 @@ public struct SystemInventoryScanner: Sendable {
             for image in ["datadisk", "diffdisk"] {
                 addIfPresent(path: "\(colimaDisksRoot)/\(profile)/\(image)", runtime: .colima, label: label)
             }
+        }
+        var vmProfiles: [String] = []
+        _ = reader.read(colimaLimaRoot) { namePtr, entry in
+            guard entry.kind == .directory else { return }
+            let name = String(cString: namePtr)
+            guard name != ".", name != "..", !name.hasPrefix("."), !name.hasPrefix("_") else { return }
+            vmProfiles.append(name)
+        }
+        for profile in vmProfiles.sorted() {
+            let label = (profile == "colima" || profile == "default") ? "Colima" : "Colima (\(profile))"
+            addIfPresent(path: "\(colimaLimaRoot)/\(profile)/diffdisk", runtime: .colima, label: label)
         }
 
         disks.sort { ($0.allocatedBytes, $1.path) > ($1.allocatedBytes, $0.path) }

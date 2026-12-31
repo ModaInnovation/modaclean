@@ -79,6 +79,8 @@ final class SystemInventoryTests: Fixture {
         _ = try createSparseFile("home/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img", bytes: 32_768)
         _ = try createSparseFile("home/.colima/_lima/_disks/colima/diffdisk", bytes: 16_384)
         _ = try createSparseFile("home/.colima/_lima/_disks/work/datadisk", bytes: 8_192)
+        _ = try createSparseFile("home/.colima/_lima/colima/diffdisk", bytes: 12_288)
+        _ = try createSparseFile("home/.colima/_lima/dev/diffdisk", bytes: 4_096)
 
         let scanner = SystemInventoryScanner(
             home: home.path,
@@ -92,8 +94,10 @@ final class SystemInventoryTests: Fixture {
         XCTAssertEqual(docker.status, .daemonStopped)
         XCTAssertTrue(docker.entries.isEmpty)
         XCTAssertFalse(docker.vmDisksNeedFullDiskAccess)
-        XCTAssertEqual(docker.vmDisks.count, 4)
-        XCTAssertEqual(Set(docker.vmDisks.map(\.label)), ["Docker Desktop", "OrbStack", "Colima", "Colima (work)"])
+        XCTAssertEqual(docker.vmDisks.count, 6)
+        XCTAssertEqual(Set(docker.vmDisks.map(\.label)), ["Docker Desktop", "OrbStack", "Colima", "Colima (work)", "Colima (dev)"])
+        XCTAssertTrue(docker.vmDisks.contains { $0.path.hasSuffix("/.colima/_lima/colima/diffdisk") && $0.runtime == .colima })
+        XCTAssertTrue(docker.vmDisks.contains { $0.path.hasSuffix("/.colima/_lima/dev/diffdisk") && $0.runtime == .colima })
         XCTAssertGreaterThan(docker.totalVMDiskBytes, 0)
     }
 

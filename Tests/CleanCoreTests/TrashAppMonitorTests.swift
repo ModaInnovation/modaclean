@@ -291,9 +291,10 @@ final class TrashAppMonitorTests: Fixture {
         XCTAssertEqual(firefox.items.map(\.label), ["org.mozilla.firefox"])
         XCTAssertGreaterThanOrEqual(firefox.skippedSharedCount, 1)
 
-        // Shared ownership with another installed app is skipped.
+        // Shared ownership with another installed app is skipped, while unrelated app data is ignored.
         try writeApp("apps/Other.app", bundleID: "com.acme.other", displayName: "SharedName")
         try writeApp("home/.Trash/Trashed.app", bundleID: "com.acme.trashed", displayName: "SharedName")
+        try fill("home/Library/Application Support/com.acme.other/only-other.db")
         try fill("home/Library/Application Support/SharedName/shared.db")
         try fill("home/Library/Application Support/com.acme.trashed/mine.db")
         try fill("home/Library/Preferences/com.apple.shared.plist", 512)

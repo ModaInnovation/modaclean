@@ -2015,6 +2015,35 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(inv?.apfs.count, 1)
     }
 
+    func testEnqueueSecondTrashResidualPresentsNewAppAfterFirstDismissed() {
+        let model = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        let first = TrashedAppResiduals(
+            appPath: "/tmp/home/.Trash/AppA.app",
+            appName: "AppA",
+            bundleID: "com.acme.a",
+            inode: 101,
+            items: [Item(id: 0, path: "/tmp/home/Library/Application Support/com.acme.a", kind: .appData, label: "com.acme.a", verdict: .review)]
+        )
+        let second = TrashedAppResiduals(
+            appPath: "/tmp/home/.Trash/AppB.app",
+            appName: "AppB",
+            bundleID: "com.acme.b",
+            inode: 202,
+            items: [Item(id: 1, path: "/tmp/home/Library/Application Support/com.acme.b", kind: .appData, label: "com.acme.b", verdict: .review)]
+        )
+
+        model.enqueueTrashResidual(first)
+        XCTAssertEqual(model.presentedTrashResidual?.id, first.id)
+
+        model.dismissPresentedTrashResidual()
+        XCTAssertNil(model.presentedTrashResidual)
+        XCTAssertEqual(model.pendingTrashResiduals.map(\.id), [first.id])
+
+        model.enqueueTrashResidual(second)
+        XCTAssertEqual(model.presentedTrashResidual?.id, second.id)
+        XCTAssertEqual(model.pendingTrashResiduals.map(\.id), [first.id, second.id])
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

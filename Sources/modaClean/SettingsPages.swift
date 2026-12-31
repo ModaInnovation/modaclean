@@ -144,7 +144,15 @@ struct GeneralPage: View {
                     Button(tr("检查", "Check")) {
                         if model.access.check() {
                             model.refreshTrashMonitor()
-                            ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已开始监测废纸篓", "Now monitoring Trash"), tone: .success)
+                            if model.trashMonitorState == .watching {
+                                ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已开始监测废纸篓", "Now monitoring Trash"), tone: .success)
+                            } else {
+                                ModaHUD.shared.show(
+                                    symbol: "exclamationmark.triangle",
+                                    message: tr("权限已打开，但暂时无法读取废纸篓", "Access is on, but Trash couldn’t be watched yet"),
+                                    tone: .warning
+                                )
+                            }
                         } else {
                             ModaHUD.shared.show(
                                 symbol: "lock",

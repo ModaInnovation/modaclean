@@ -437,7 +437,7 @@ final class CleanModel {
             pendingTrashResiduals.append(residual)
         }
         if presentedTrashResidual == nil && !working {
-            presentedTrashResidual = pendingTrashResiduals.first
+            presentedTrashResidual = residual
         }
         if !Self.isTestOrSandboxProcess, let app = NSApp, !app.isActive {
             app.requestUserAttention(.informationalRequest)

@@ -68,7 +68,7 @@ extension Cleaner {
         stopped.store(false, ordering: .sequentiallyConsistent)
 
         let trashRoot = home + "/.Trash"
-        let canonicalApp = Scanner.canonical(trashedApp.appPath)
+        let canonicalApp = Scanner.canonicalFresh(trashedApp.appPath)
         guard canonicalApp == trashedApp.appPath,
               Self.verifyNoSymlinkAncestors(of: canonicalApp) == 0,
               (canonicalApp as NSString).deletingLastPathComponent == trashRoot,
@@ -162,7 +162,7 @@ extension Cleaner {
               matcher.owners(of: entry.name) == [target],
               let identity = Identity(item.path), !identity.isSymlink, identity.isDirectory || identity.isRegularFile,
               identity.owner == getuid(), identity.device == Identity(home)?.device,
-              Scanner.canonical(item.path) == item.path, !isOurs(item.path), !Self.hasMount(inside: item.path) else { return nil }
+              Scanner.canonicalFresh(item.path) == item.path, !isOurs(item.path), !Self.hasMount(inside: item.path) else { return nil }
         var fresh = item
         fresh.inode = identity.inode
         fresh.device = Int32(identity.device)

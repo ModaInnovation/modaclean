@@ -84,7 +84,7 @@ public enum TrashResidualFinder {
         let home = Scanner.canonical(options.home)
         let trashRoot = home + "/.Trash"
         let library = home + "/Library"
-        let canonicalApp = Scanner.canonical(appPath)
+        let canonicalApp = Scanner.canonicalFresh(appPath)
 
         guard canonicalApp == appPath,
               Cleaner.verifyNoSymlinkAncestors(of: canonicalApp) == 0,
@@ -136,7 +136,7 @@ public enum TrashResidualFinder {
             }
 
             let (owners, certain) = matcher.match(entryName)
-            guard !owners.isEmpty else { return }
+            guard owners.contains(0) else { return }
             guard owners == [0] else {
                 skippedSharedCount += 1
                 return
@@ -147,7 +147,7 @@ public enum TrashResidualFinder {
                   entryID.isDirectory || entryID.isRegularFile,
                   entryID.owner == getuid(),
                   entryID.device == homeDevice,
-                  Scanner.canonical(fullPath) == fullPath,
+                  Scanner.canonicalFresh(fullPath) == fullPath,
                   !isOurs(fullPath),
                   !Cleaner.hasMount(inside: fullPath) else {
                 return
