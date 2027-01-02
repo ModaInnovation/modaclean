@@ -504,6 +504,8 @@ public final class AppsScanner: @unchecked Sendable {
         .sorted { ($0.totalBytes, $1.displayName) > ($1.totalBytes, $0.displayName) }
     }
 
+    private static let sharedAppContainers: Set<String> = ["utilities", "setapp"]
+
     /// Detects Adobe Creative Cloud managed apps or official sibling `Uninstall*.app` / `Uninstaller.app` helpers.
     public static func detectOfficialUninstaller(
         forAppAt appPath: String,
@@ -518,6 +520,7 @@ public final class AppsScanner: @unchecked Sendable {
         let parentDir = (appPath as NSString).deletingLastPathComponent
         let parentName = (parentDir as NSString).lastPathComponent
         let inRootFolder = applicationRoots.contains(parentDir)
+        let isSharedContainer = inRootFolder || sharedAppContainers.contains(parentName.lowercased())
         let normalizedAppBase = compactToken(appFileBase)
         let normalizedFamilyBase = compactToken(normalizedProductFamily(name: displayName).key)
 
@@ -532,16 +535,17 @@ public final class AppsScanner: @unchecked Sendable {
                     && (lower.hasSuffix(".app") || lower == "uninstall \(appFileBase.lowercased())")
                 guard isUninstallerEntry else { continue }
 
-                if inRootFolder {
-                    let entryBase = lower.hasSuffix(".app") ? String(entry.dropLast(4)) : entry
-                    let stripped = compactToken(
-                        entryBase
-                            .replacingOccurrences(of: "uninstaller", with: "", options: .caseInsensitive)
-                            .replacingOccurrences(of: "uninstall", with: "", options: .caseInsensitive)
-                    )
-                    guard !stripped.isEmpty,
-                          (normalizedAppBase.count >= 3 && stripped.contains(normalizedAppBase))
-                          || (normalizedFamilyBase.count >= 3 && stripped.contains(normalizedFamilyBase)) else {
+                let entryBase = lower.hasSuffix(".app") ? String(entry.dropLast(4)) : entry
+                let stripped = compactToken(
+                    entryBase
+                        .replacingOccurrences(of: "uninstaller", with: "", options: .caseInsensitive)
+                        .replacingOccurrences(of: "uninstall", with: "", options: .caseInsensitive)
+                )
+                if stripped.isEmpty {
+                    guard !isSharedContainer else { continue }
+                } else {
+                    guard (normalizedAppBase.count >= 3 && stripped.contains(normalizedAppBase))
+                        || (normalizedFamilyBase.count >= 3 && stripped.contains(normalizedFamilyBase)) else {
                         continue
                     }
                 }

@@ -264,7 +264,7 @@ final class SpaceAdvisorTests: Fixture {
         let outcomes = cleaner.clean(forgedItems)
         for (item, outcome) in zip(forgedItems, outcomes) {
             if item.path == "/System/Volumes/VM/swapfile0", item.inode == 0 {
-                XCTAssertEqual(outcome, .skipped(.changed), item.path)
+                XCTAssertEqual(outcome, .skipped(.missing), item.path)
             } else {
                 XCTAssertEqual(outcome, .skipped(.notAllowed), item.path)
             }
@@ -293,5 +293,44 @@ final class SpaceAdvisorTests: Fixture {
         """
         let decoded = try JSONDecoder().decode(SystemInventory.self, from: Data(json.utf8))
         XCTAssertNil(decoded.advisor)
+    }
+
+    func testTartDeleteCommandAndHardLinkedCloneAccounting() {
+        XCTAssertEqual(SpaceAdvisorScanner.tartDeleteCommand(for: "macos-test-vm"), "tart delete macos-test-vm")
+        XCTAssertEqual(SpaceAdvisorScanner.tartDeleteCommand(for: "-flag-vm"), "tart delete -- -flag-vm")
+        XCTAssertEqual(SpaceAdvisorScanner.tartDeleteCommand(for: "--weird vm"), "tart delete -- '--weird vm'")
+
+        var linked: Set<UInt64> = []
+        var clones: Set<UInt64> = []
+        let first = SpaceAdvisorScanner.accountedBytes(
+            allocated: 65_536,
+            fileID: 10,
+            links: 2,
+            cloneID: 99,
+            cloneRefs: 2,
+            linked: &linked,
+            clones: &clones
+        )
+        let secondHardLink = SpaceAdvisorScanner.accountedBytes(
+            allocated: 65_536,
+            fileID: 10,
+            links: 2,
+            cloneID: 99,
+            cloneRefs: 2,
+            linked: &linked,
+            clones: &clones
+        )
+        let secondClone = SpaceAdvisorScanner.accountedBytes(
+            allocated: 65_536,
+            fileID: 11,
+            links: 2,
+            cloneID: 99,
+            cloneRefs: 2,
+            linked: &linked,
+            clones: &clones
+        )
+        XCTAssertEqual(first, 65_536)
+        XCTAssertEqual(secondHardLink, 0)
+        XCTAssertEqual(secondClone, 0)
     }
 }

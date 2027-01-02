@@ -238,6 +238,9 @@ final class AppsScannerTests: Fixture {
         try install("apps/Adobe Photoshop 2027/Uninstall Adobe Photoshop 2027.app", "com.adobe.uninstall")
         try install("apps/Audio Suite/SynthApp.app", "com.acme.synth")
         try install("apps/Audio Suite/Uninstaller.app", "com.acme.synth.uninstaller")
+        try install("apps/Utilities/HelperTool.app", "com.acme.helper")
+        try install("apps/Utilities/Uninstall Unrelated.app", "com.acme.unrelated.uninstaller")
+        try install("apps/Utilities/Uninstaller.app", "com.acme.utilities.uninstaller")
         try install("apps/Uninstall OtherTool.app", "com.acme.other.uninstaller")
         try install("apps/PlainApp.app", "com.acme.plain")
 
@@ -253,6 +256,9 @@ final class AppsScannerTests: Fixture {
         let synth = try app(result, "com.acme.synth")
         XCTAssertEqual(synth.officialUninstaller?.kind, .bundledUninstaller)
         XCTAssertTrue(synth.officialUninstaller?.uninstallerPath?.hasSuffix("Uninstaller.app") == true)
+
+        let helper = try app(result, "com.acme.helper")
+        XCTAssertNil(helper.officialUninstaller, "Unrelated or generic uninstallers in shared Utilities folder must not attach")
 
         let plain = try app(result, "com.acme.plain")
         XCTAssertNil(plain.officialUninstaller, "Unrelated root uninstaller must not attach to ordinary apps")

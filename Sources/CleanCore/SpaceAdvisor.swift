@@ -448,6 +448,12 @@ public struct SpaceAdvisorScanner: Sendable {
         return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    /// Formats a safe copyable `tart delete` command, guarding VM names that start with `-`.
+    public static func tartDeleteCommand(for name: String) -> String {
+        let quoted = shellQuoteIfNeeded(name)
+        return name.hasPrefix("-") ? "tart delete -- \(quoted)" : "tart delete \(quoted)"
+    }
+
     public func inspect() -> SpaceAdvisorInventory {
         SpaceAdvisorInventory(
             icloudDrive: inspectICloudDrive(),
@@ -733,7 +739,7 @@ public struct SpaceAdvisorScanner: Sendable {
                 sharesBlocks: sharesBlocks,
                 lastModified: lastModified,
                 idleDays: idleDays,
-                deleteCommand: "tart delete \(Self.shellQuoteIfNeeded(vmDir.name))"
+                deleteCommand: Self.tartDeleteCommand(for: vmDir.name)
             ))
         }
 
@@ -882,7 +888,7 @@ public struct SpaceAdvisorScanner: Sendable {
         return result
     }
 
-    private static func accountedBytes(
+    static func accountedBytes(
         allocated: Int64,
         fileID: UInt64,
         links: UInt32,
@@ -894,7 +900,10 @@ public struct SpaceAdvisorScanner: Sendable {
         let clamped = max(0, allocated)
         if links > 1 {
             guard linked.insert(fileID).inserted else { return 0 }
-            return cloneRefs > 1 ? 0 : clamped
+            if cloneRefs > 1 {
+                return clones.insert(cloneID).inserted ? clamped : 0
+            }
+            return clamped
         }
         if cloneRefs > 1 {
             guard clones.insert(cloneID).inserted else { return 0 }
