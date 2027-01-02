@@ -543,6 +543,7 @@ final class CleanModel {
     // MARK: - Selection
 
     func isSelected(_ item: Item) -> Bool {
+        if item.isReadOnlyAdvisory { return false }
         // Same caches as System Junk, but nothing here is picked for you.
         if page == .apps { return canSelect(item) && appsIncluded.contains(item.path) }
         // Custom Folder items are never auto-selected (including nested safe artifacts/worktrees).
@@ -565,6 +566,7 @@ final class CleanModel {
     func isSelected(_ tile: MapTile) -> Bool { tile.items.allSatisfy(isSelected) }
 
     func canSelect(_ item: Item) -> Bool {
+        if item.isReadOnlyAdvisory { return false }
         if item.kind == .trashItem {
             return item.isPermanentTrashDelete && macJunkItems[item.path] == item
         }
@@ -605,6 +607,8 @@ final class CleanModel {
         switch item.kind {
         case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
             return macIncluded
+        case .agentJunk, .updaterResidual:
+            return mode == .mac ? macIncluded : devIncluded
         default:
             return devIncluded
         }
@@ -618,6 +622,8 @@ final class CleanModel {
         switch item.kind {
         case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
             macIncluded.insert(item.path)
+        case .agentJunk, .updaterResidual:
+            if mode == .mac { macIncluded.insert(item.path) } else { devIncluded.insert(item.path) }
         default:
             devIncluded.insert(item.path)
         }
@@ -631,6 +637,8 @@ final class CleanModel {
         switch item.kind {
         case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile:
             macIncluded.remove(item.path)
+        case .agentJunk, .updaterResidual:
+            if mode == .mac { macIncluded.remove(item.path) } else { devIncluded.remove(item.path) }
         default:
             devIncluded.remove(item.path)
         }

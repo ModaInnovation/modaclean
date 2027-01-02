@@ -81,9 +81,11 @@ struct DetailView: View {
 
     private func conclusion(_ item: Item, _ verdict: Verdict) -> some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
-        let title = item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title
+        let title = item.isReadOnlyAdvisory
+            ? tr("仅只读提醒", "Read-only advisory")
+            : (item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title)
         return VStack(alignment: .leading, spacing: 9) {
-            Label(title, systemImage: verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
+            Label(title, systemImage: item.isReadOnlyAdvisory ? "info.circle" : verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
             unsaved(item)
             ForEach(item.reasons.filter { !Self.counted($0) }, id: \.self) { reason in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -137,11 +139,15 @@ struct DetailView: View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                Text(item.kind == .largeFile ? tr("占用空间", "Size") : tr("能腾出", "Frees")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+                Text(
+                    item.isReadOnlyAdvisory
+                        ? tr("占用空间（含 WAL/SHM）", "Footprint (incl. WAL/SHM)")
+                        : (item.kind == .largeFile ? tr("占用空间", "Size") : tr("能腾出", "Frees"))
+                ).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
                 Spacer()
-                Text(Wording.size(item.kind == .largeFile ? item.size : item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                Text(Wording.size((item.kind == .largeFile || item.isReadOnlyAdvisory) ? item.size : item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
             }
-            if item.size - item.freed > 10_000_000 {
+            if !item.isReadOnlyAdvisory, item.size - item.freed > 10_000_000 {
                 GeometryReader { space in
                     HStack(spacing: 2) {
                         Rectangle().fill(color).frame(width: max(3, space.size.width * CGFloat(item.freed) / CGFloat(max(1, item.size))))

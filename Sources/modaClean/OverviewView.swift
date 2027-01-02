@@ -69,7 +69,7 @@ struct OverviewView: View {
             }
 
             if model.disk.total > 0 {
-                DiskBar(disk: model.disk, found: 0, freeing: 0)
+                DiskBar(disk: model.disk, found: 0, freeing: 0, showPurgeableCaption: true)
                     .padding(.top, 18)
             }
 
@@ -121,7 +121,7 @@ struct OverviewView: View {
     private var scanningLanding: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.disk.total > 0 {
-                DiskBar(disk: model.disk, found: 0, freeing: 0)
+                DiskBar(disk: model.disk, found: 0, freeing: 0, showPurgeableCaption: true)
             }
             Spacer()
             ModaSettingsCard(paddingHorizontal: 28, paddingVertical: 28) {
@@ -149,7 +149,7 @@ struct OverviewView: View {
         VStack(alignment: .leading, spacing: 0) {
             headline
             if model.disk.total > 0 {
-                DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed).padding(.top, 16)
+                DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed, showPurgeableCaption: true).padding(.top, 16)
             }
             SystemInventoryStrip(model: model) { inventoryTab = $0 }
                 .padding(.top, 12)
@@ -171,7 +171,7 @@ struct OverviewView: View {
         VStack(alignment: .leading, spacing: 0) {
             headline
             if model.disk.total > 0 {
-                DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed).padding(.top, 14)
+                DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed, showPurgeableCaption: true).padding(.top, 14)
             }
 
             HStack(spacing: 12) {

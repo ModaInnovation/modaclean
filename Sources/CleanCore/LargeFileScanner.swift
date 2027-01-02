@@ -137,6 +137,10 @@ public final class LargeFileScanner: @unchecked Sendable {
                     if SafetyPolicy.isPackageName(name) { return }
                     let childPath = current.path + "/" + name
                     if childPath == support || childPath == rescuedPath { return }
+                    if childPath == home + "/.codex/archived_sessions"
+                        || childPath == home + "/.codex/packages/app-server-daemon/releases" {
+                        return
+                    }
                     if SafetyPolicy.isDeniedPath(childPath, home: home, support: support) { return }
                     nextDirs.append((childPath, false, entry.children))
                 case .file:
@@ -149,6 +153,11 @@ public final class LargeFileScanner: @unchecked Sendable {
                         }
                     }
                     guard entry.allocated >= floor else { return }
+                    let codexRoot = home + "/.codex"
+                    if (current.path == codexRoot || SafetyPolicy.isInsideRoot(current.path, root: codexRoot)),
+                       SafetyPolicy.hasDeniedAgentExtension(name, allowArchivedJSONL: false) {
+                        return
+                    }
                     let filePath = current.path + "/" + name
                     guard let id = Identity(filePath), !id.isSymlink, id.isRegularFile, id.device == homeDevice else { return }
                     // Home is canonical and the walk never follows symlinks, so the joined path is already canonical.

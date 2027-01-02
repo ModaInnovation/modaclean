@@ -31,7 +31,7 @@ struct MacJunkView: View {
                         .foregroundStyle(Verdict.safe.color)
                         .contentTransition(reducedMotion ? .identity : .numericText())
                 }
-                Text(tr("缓存、日志、旧安装包和废纸篓。自动跳过运行中的应用。", "Caches, logs, old installers, and Trash. Running apps are skipped."))
+                Text(tr("AI 代理垃圾、更新残留、缓存、日志、旧安装包和废纸篓。", "Agent junk, updater residuals, caches, logs, old installers, and Trash."))
                     .font(ModaTypography.body)
                     .foregroundStyle(ModaTheme.quiet)
             }
@@ -119,13 +119,15 @@ struct MacJunkView: View {
     }
 
     private func row(_ item: Item, _ group: Group) -> some View {
-        ItemRow(
+        let topBytes = group.main.first.map { $0.isReadOnlyAdvisory ? $0.size : $0.freed } ?? 1
+        let rowBytes = item.isReadOnlyAdvisory ? item.size : item.freed
+        return ItemRow(
             item: item,
-            share: Double(item.freed) / Double(max(1, group.main.first?.freed ?? 1)),
+            share: Double(rowBytes) / Double(max(1, topBytes)),
             selected: model.isSelected(item),
             selectable: model.canSelect(item),
             focused: model.focused == item.path,
-            showQuickLook: item.kind == .oldInstaller || item.kind == .appLog,
+            showQuickLook: item.kind == .oldInstaller || item.kind == .appLog || (item.kind == .agentJunk && !item.isReadOnlyAdvisory && item.reasons.contains(.agentOversizedLog)),
             toggle: { model.toggle(item) },
             focus: { model.focused = item.path; focus = .list }
         )

@@ -350,6 +350,7 @@ struct DiskBar: View {
     let found: Int64
     let freeing: Int64
     var height: CGFloat = 16
+    var showPurgeableCaption = false
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private struct Part: Identifiable {
@@ -395,6 +396,18 @@ struct DiskBar: View {
             .font(.system(size: 11.5))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
+            if showPurgeableCaption, let caption = Wording.diskPurgeableCaption(disk) {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11, weight: .medium))
+                        .accessibilityHidden(true)
+                    Text(caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(ModaTheme.quiet)
+            }
         }
         .accessibilityElement(children: .combine)
     }

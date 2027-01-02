@@ -190,7 +190,7 @@ extension Reason {
     public var canBeRescued: Bool {
         switch self {
         // 别的工作树依赖它的 .git，搬走就都坏了；读不全的内容也无从保全。
-        case .usedBy, .hasWorktrees, .unchecked, .unreadable, .lendsObjects, .borrowsObjects: false
+        case .usedBy, .hasWorktrees, .unchecked, .unreadable, .lendsObjects, .borrowsObjects, .agentDatabaseAdvisory, .recentlyModifiedAgent, .recentlyModifiedUpdater: false
         default: true
         }
     }

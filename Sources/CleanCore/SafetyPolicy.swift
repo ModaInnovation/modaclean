@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Centralized non-negotiable safety denylist shared by all scanners and Cleaner.
@@ -261,5 +262,414 @@ public enum SafetyPolicy {
             if parts.count == 2, parts[1] == "cache2" { return true }
         }
         return false
+    }
+
+    // MARK: - Hard Agent Extension Denylist & Controlled Subpath Whitelist
+
+    /// Database extensions that are 100% forbidden in ALL Agent and Updater cleanup paths.
+    public static let deniedAgentDatabaseExtensions: Set<String> = [
+        ".db",
+        ".sqlite",
+        ".sqlite-wal",
+        ".sqlite-shm",
+    ]
+
+    /// Extensions forbidden in all standard Agent and Updater cleanup paths (case-insensitive).
+    /// Only the opt-in Trash-only `~/.codex/archived_sessions` rule allows `.jsonl`.
+    public static let deniedAgentExtensions: Set<String> = deniedAgentDatabaseExtensions.union([".jsonl"])
+
+    /// Files inside Lark updater directories that must never be deleted.
+    public static let protectedLarkUpdateNames: Set<String> = [
+        "darwin-updater",
+        "update.task",
+    ]
+
+    /// Returns true if `pathOrName` ends with a hard-denied Agent extension (case-insensitive).
+    /// `.db`, `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` are always denied everywhere; `.jsonl`
+    /// is denied unless `allowArchivedJSONL` is explicitly true for `~/.codex/archived_sessions`.
+    public static func hasDeniedAgentExtension(_ pathOrName: String, allowArchivedJSONL: Bool = false) -> Bool {
+        let leaf = (pathOrName as NSString).lastPathComponent.lowercased()
+        if deniedAgentDatabaseExtensions.contains(where: { leaf.hasSuffix($0) }) {
+            return true
+        }
+        if !allowArchivedJSONL && leaf.hasSuffix(".jsonl") {
+            return true
+        }
+        return false
+    }
+
+    /// True for a 4-digit directory name representing a calendar year strictly before `now`'s year.
+    public static func isPastYearDirectory(_ name: String, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard name.count == 4, name.allSatisfy({ $0.isASCII && $0.isNumber }), let year = Int(name) else {
+            return false
+        }
+        let currentYear = calendar.component(.year, from: now)
+        return year >= 1970 && year < currentYear
+    }
+
+    /// Root anchor for a controlled subpath whitelist entry.
+    public enum ControlledSubpathAnchor: String, Sendable, CaseIterable {
+        case applicationSupport
+        case home
+        case libraryLogs
+        case libraryCaches
+
+        public func rootPath(home cleanHome: String) -> String {
+            switch self {
+            case .applicationSupport: cleanHome + "/Library/Application Support"
+            case .home: cleanHome
+            case .libraryLogs: cleanHome + "/Library/Logs"
+            case .libraryCaches: cleanHome + "/Library/Caches"
+            }
+        }
+    }
+
+    /// Explicitly approved controlled subpath targets.
+    /// `Library/Application Support` itself remains permanently protected in `protectedHomeRelativePaths`.
+    public enum ControlledSubpathTarget: String, Sendable, CaseIterable {
+        case orcaScratch
+        case orcaTaskLog
+        case orcaStepOutput
+        case codexPastYearLog
+        case codexSparkleCache
+        case codexDaemonRelease
+        case codexArchivedSessions
+        case larkShellUpdateNoindex
+        case larkShellUpdateDownloading
+        case larkInternationalUpdateNoindex
+        case larkInternationalUpdateDownloading
+        case dockerInstallInProgress
+
+        public var isAgentTarget: Bool {
+            switch self {
+            case .orcaScratch, .orcaTaskLog, .orcaStepOutput,
+                 .codexPastYearLog, .codexSparkleCache, .codexDaemonRelease, .codexArchivedSessions:
+                true
+            case .larkShellUpdateNoindex, .larkShellUpdateDownloading,
+                 .larkInternationalUpdateNoindex, .larkInternationalUpdateDownloading,
+                 .dockerInstallInProgress:
+                false
+            }
+        }
+
+        public var isUpdaterTarget: Bool { !isAgentTarget }
+
+        public var isLarkShell: Bool {
+            self == .larkShellUpdateNoindex || self == .larkShellUpdateDownloading
+        }
+
+        public var isLarkInternational: Bool {
+            self == .larkInternationalUpdateNoindex || self == .larkInternationalUpdateDownloading
+        }
+
+        public var isDockerInstaller: Bool {
+            self == .dockerInstallInProgress
+        }
+    }
+
+    public struct ControlledSubpathRule: Sendable, Equatable {
+        public let target: ControlledSubpathTarget
+        public let anchor: ControlledSubpathAnchor
+        public let allowsDirectory: Bool
+        public let allowsRegularFile: Bool
+        public let trashOnly: Bool
+        /// True ONLY for `.codexArchivedSessions` (opt-in, default unchecked, Trash-only).
+        public let allowsArchivedJSONL: Bool
+        public let minimumAgeSeconds: TimeInterval
+    }
+
+    public enum ControlledSubpathRejection: Error, Equatable, Sendable {
+        case notWhitelisted
+        case invalidPath
+        case symlinkEscape
+        case crossDevice
+        case targetTypeMismatch
+        case deniedExtension
+        case insideProtectedSupport
+        case missing
+    }
+
+    public static let controlledSubpathRules: [ControlledSubpathRule] = [
+        ControlledSubpathRule(target: .orcaScratch, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .orcaTaskLog, anchor: .applicationSupport, allowsDirectory: false, allowsRegularFile: true, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .orcaStepOutput, anchor: .applicationSupport, allowsDirectory: false, allowsRegularFile: true, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .codexPastYearLog, anchor: .libraryLogs, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .codexSparkleCache, anchor: .libraryCaches, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .codexDaemonRelease, anchor: .home, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        // Sole opt-in exception allowing `.jsonl` session archives (Trash-only, default unchecked, 48h recursive mtime guard).
+        // `.db`, `.sqlite`, `.sqlite-wal`, and `.sqlite-shm` remain 100% forbidden even here.
+        ControlledSubpathRule(target: .codexArchivedSessions, anchor: .home, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: true, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .larkShellUpdateNoindex, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .larkShellUpdateDownloading, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .larkInternationalUpdateNoindex, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .larkInternationalUpdateDownloading, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 48 * 3600),
+        ControlledSubpathRule(target: .dockerInstallInProgress, anchor: .applicationSupport, allowsDirectory: true, allowsRegularFile: false, trashOnly: true, allowsArchivedJSONL: false, minimumAgeSeconds: 24 * 3600),
+    ]
+
+    private static let rulesByTarget: [ControlledSubpathTarget: ControlledSubpathRule] = Dictionary(
+        uniqueKeysWithValues: controlledSubpathRules.map { ($0.target, $0) }
+    )
+
+    /// Matches a path purely against the controlled subpath grammar without opening the target.
+    public static func matchingControlledRule(
+        for rawPath: String,
+        home: String,
+        support: String,
+        now: Date = Date()
+    ) -> ControlledSubpathRule? {
+        let cleanHome = Scanner.canonicalFresh(home)
+        let cleanSupport = Scanner.canonicalFresh(support)
+        guard let normalized = normalizeControlledPath(rawPath, home: home, cleanHome: cleanHome) else {
+            return nil
+        }
+        if normalized == cleanSupport || isInsideRoot(normalized, root: cleanSupport) || isInsideRoot(cleanSupport, root: normalized) {
+            return nil
+        }
+        return matchRule(normalizedPath: normalized, cleanHome: cleanHome, now: now)
+    }
+
+    /// Validates a controlled subpath candidate against the whitelist, extension hard-deny,
+    /// `O_NOFOLLOW` symlink ancestor walk from `home`, and same-device checks.
+    public static func validateControlledSubpath(
+        _ rawPath: String,
+        home: String,
+        support: String,
+        expectedTarget: ControlledSubpathTarget? = nil,
+        now: Date = Date()
+    ) -> Result<ControlledSubpathRule, ControlledSubpathRejection> {
+        validateControlledSubpath(
+            rawPath,
+            home: home,
+            support: support,
+            expectedTarget: expectedTarget,
+            now: now,
+            deviceComparator: ==
+        )
+    }
+
+    static func validateControlledSubpath(
+        _ rawPath: String,
+        home: String,
+        support: String,
+        expectedTarget: ControlledSubpathTarget? = nil,
+        now: Date = Date(),
+        deviceComparator: (dev_t, dev_t) -> Bool
+    ) -> Result<ControlledSubpathRule, ControlledSubpathRejection> {
+        let cleanHome = Scanner.canonicalFresh(home)
+        let cleanSupport = Scanner.canonicalFresh(support)
+        guard !cleanHome.isEmpty,
+              let normalized = normalizeControlledPath(rawPath, home: home, cleanHome: cleanHome) else {
+            return .failure(.invalidPath)
+        }
+        if normalized == cleanSupport || isInsideRoot(normalized, root: cleanSupport) || isInsideRoot(cleanSupport, root: normalized) {
+            return .failure(.insideProtectedSupport)
+        }
+        guard let rule = matchRule(normalizedPath: normalized, cleanHome: cleanHome, now: now) else {
+            return .failure(.notWhitelisted)
+        }
+        if let expectedTarget, rule.target != expectedTarget {
+            return .failure(.notWhitelisted)
+        }
+        if hasDeniedAgentExtension(normalized, allowArchivedJSONL: rule.allowsArchivedJSONL) {
+            return .failure(.deniedExtension)
+        }
+        guard isInsideRoot(normalized, root: cleanHome) else {
+            return .failure(.notWhitelisted)
+        }
+        // Reject any symlink in `cleanHome` itself or its ancestors (without stripping `/private`).
+        let homeAncestorCode = Cleaner.verifyNoSymlinkAncestors(of: cleanHome)
+        guard homeAncestorCode == 0 else {
+            return .failure(homeAncestorCode == ENOENT ? .missing : .symlinkEscape)
+        }
+        let homeFD = open(cleanHome, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard homeFD >= 0 else {
+            let code = errno
+            return .failure(code == ENOENT ? .missing : (code == ELOOP || code == ENOTDIR ? .symlinkEscape : .invalidPath))
+        }
+        defer { close(homeFD) }
+        var homeSt = stat()
+        guard fstat(homeFD, &homeSt) == 0 else {
+            return .failure(.invalidPath)
+        }
+        let homeDevice = homeSt.st_dev
+
+        let relative = String(normalized.dropFirst(cleanHome.count + 1))
+        let components = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard let leaf = components.last, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            return .failure(.invalidPath)
+        }
+
+        let anchorRoot = rule.anchor.rootPath(home: cleanHome)
+        let anchorDepth = anchorRoot == cleanHome ? 0 : String(anchorRoot.dropFirst(cleanHome.count + 1)).split(separator: "/").count
+        var anchorDevice = homeDevice
+
+        var dirFD = dup(homeFD)
+        guard dirFD >= 0 else { return .failure(.invalidPath) }
+        defer { close(dirFD) }
+
+        for (index, comp) in components.dropLast().enumerated() {
+            let nextFD = openat(dirFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let code = errno
+                if code == ENOENT { return .failure(.missing) }
+                if code == ELOOP || code == ENOTDIR { return .failure(.symlinkEscape) }
+                return .failure(.invalidPath)
+            }
+            var stepSt = stat()
+            guard fstat(nextFD, &stepSt) == 0 else {
+                close(nextFD)
+                return .failure(.invalidPath)
+            }
+            guard deviceComparator(homeDevice, stepSt.st_dev) else {
+                close(nextFD)
+                return .failure(.crossDevice)
+            }
+            if index + 1 == anchorDepth {
+                anchorDevice = stepSt.st_dev
+            }
+            close(dirFD)
+            dirFD = nextFD
+        }
+
+        var leafSt = stat()
+        if fstatat(dirFD, leaf, &leafSt, AT_SYMLINK_NOFOLLOW) != 0 {
+            let code = errno
+            if code == ENOENT { return .failure(.missing) }
+            if code == ELOOP || code == ENOTDIR { return .failure(.symlinkEscape) }
+            return .failure(.invalidPath)
+        }
+        let fileType = leafSt.st_mode & S_IFMT
+        guard fileType != S_IFLNK else {
+            return .failure(.symlinkEscape)
+        }
+        guard deviceComparator(anchorDevice, leafSt.st_dev), deviceComparator(homeDevice, leafSt.st_dev) else {
+            return .failure(.crossDevice)
+        }
+        let isDir = fileType == S_IFDIR
+        let isReg = fileType == S_IFREG
+        guard (isDir && rule.allowsDirectory) || (isReg && rule.allowsRegularFile) else {
+            return .failure(.targetTypeMismatch)
+        }
+        guard Scanner.canonicalFresh(normalized) == normalized else {
+            return .failure(.symlinkEscape)
+        }
+        return .success(rule)
+    }
+
+    /// Normalizes `/tmp/...` or uncanonicalized `home/...` prefixes to `cleanHome/...` while keeping
+    /// `/private` intact (never stripping `/private` with `URL.standardizedFileURL`).
+    private static func normalizeControlledPath(_ rawPath: String, home: String, cleanHome: String) -> String? {
+        guard !rawPath.isEmpty, rawPath.hasPrefix("/"), !rawPath.hasSuffix("/") else { return nil }
+        let candidate: String
+        if rawPath.hasPrefix(cleanHome + "/") {
+            candidate = rawPath
+        } else if !home.isEmpty, rawPath.hasPrefix(home + "/") {
+            candidate = cleanHome + String(rawPath.dropFirst(home.count))
+        } else if cleanHome.hasPrefix("/private/tmp/") || cleanHome.hasPrefix("/private/var/") {
+            let macOSAliasHome = String(cleanHome.dropFirst("/private".count))
+            if rawPath.hasPrefix(macOSAliasHome + "/") {
+                candidate = cleanHome + String(rawPath.dropFirst(macOSAliasHome.count))
+            } else {
+                return nil
+            }
+        } else {
+            return nil
+        }
+        let parts = candidate.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        guard !parts.isEmpty, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private static func matchRule(normalizedPath: String, cleanHome: String, now: Date) -> ControlledSubpathRule? {
+        let appSupport = ControlledSubpathAnchor.applicationSupport.rootPath(home: cleanHome)
+        if isInsideRoot(normalizedPath, root: appSupport) {
+            let parts = String(normalizedPath.dropFirst(appSupport.count + 1)).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if parts == ["LarkShell", "update", "update.noindex"] { return rulesByTarget[.larkShellUpdateNoindex] }
+            if parts == ["LarkShell", "update", "update_downloading"] { return rulesByTarget[.larkShellUpdateDownloading] }
+            if parts == ["LarkInternational", "update", "update.noindex"] { return rulesByTarget[.larkInternationalUpdateNoindex] }
+            if parts == ["LarkInternational", "update", "update_downloading"] { return rulesByTarget[.larkInternationalUpdateDownloading] }
+            if parts == ["com.docker.install", "in_progress"] { return rulesByTarget[.dockerInstallInProgress] }
+            if parts.count >= 6,
+               parts[0] == "orca",
+               parts[1] == "agy-sessions",
+               isSafeWildcardSegment(parts[2]),
+               parts[3] == "brain",
+               isSafeWildcardSegment(parts[4]) {
+                if parts.count == 6, parts[5] == "scratch" {
+                    return rulesByTarget[.orcaScratch]
+                }
+                if parts.count == 8,
+                   parts[5] == ".system_generated",
+                   parts[6] == "tasks",
+                   isSafeWildcardSegment(parts[7]),
+                   parts[7].lowercased().hasSuffix(".log") {
+                    return rulesByTarget[.orcaTaskLog]
+                }
+                if parts.count == 7,
+                   parts[5] == "tasks",
+                   isSafeWildcardSegment(parts[6]),
+                   parts[6].lowercased().hasSuffix(".log") {
+                    return rulesByTarget[.orcaTaskLog]
+                }
+                if parts.count == 9,
+                   parts[5] == ".system_generated",
+                   parts[6] == "steps",
+                   isSafeWildcardSegment(parts[7]),
+                   parts[8] == "output.txt" {
+                    return rulesByTarget[.orcaStepOutput]
+                }
+                if parts.count == 8,
+                   parts[5] == "steps",
+                   isSafeWildcardSegment(parts[6]),
+                   parts[7] == "output.txt" {
+                    return rulesByTarget[.orcaStepOutput]
+                }
+            }
+            return nil
+        }
+
+        let logsRoot = ControlledSubpathAnchor.libraryLogs.rootPath(home: cleanHome)
+        if isInsideRoot(normalizedPath, root: logsRoot) {
+            let parts = String(normalizedPath.dropFirst(logsRoot.count + 1)).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2,
+               parts[0].lowercased() == "com.openai.codex",
+               isPastYearDirectory(parts[1], now: now) {
+                return rulesByTarget[.codexPastYearLog]
+            }
+            return nil
+        }
+
+        let cachesRoot = ControlledSubpathAnchor.libraryCaches.rootPath(home: cleanHome)
+        if isInsideRoot(normalizedPath, root: cachesRoot) {
+            let parts = String(normalizedPath.dropFirst(cachesRoot.count + 1)).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2,
+               parts[0].lowercased() == "com.openai.codex",
+               parts[1].lowercased() == "org.sparkle-project.sparkle" {
+                return rulesByTarget[.codexSparkleCache]
+            }
+            return nil
+        }
+
+        if isInsideRoot(normalizedPath, root: cleanHome) {
+            let parts = String(normalizedPath.dropFirst(cleanHome.count + 1)).split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if parts == [".codex", "archived_sessions"] {
+                return rulesByTarget[.codexArchivedSessions]
+            }
+            if parts.count == 5,
+               parts[0] == ".codex",
+               parts[1] == "packages",
+               parts[2] == "app-server-daemon",
+               parts[3] == "releases",
+               isSafeWildcardSegment(parts[4]) {
+                return rulesByTarget[.codexDaemonRelease]
+            }
+        }
+        return nil
+    }
+
+    private static func isSafeWildcardSegment(_ segment: String) -> Bool {
+        !segment.isEmpty && !segment.hasPrefix(".") && segment != ".." && !segment.contains("/")
     }
 }

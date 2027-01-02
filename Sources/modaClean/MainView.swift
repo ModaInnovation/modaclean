@@ -267,12 +267,15 @@ struct MainView: View {
     }
 
     private func row(_ item: Item, _ group: Group) -> some View {
-        ItemRow(
+        let topBytes = group.main.first.map { $0.isReadOnlyAdvisory ? $0.size : $0.freed } ?? 1
+        let rowBytes = item.isReadOnlyAdvisory ? item.size : item.freed
+        return ItemRow(
             item: item,
-            share: Double(item.freed) / Double(max(1, group.main.first?.freed ?? 1)),
+            share: Double(rowBytes) / Double(max(1, topBytes)),
             selected: model.isSelected(item),
             selectable: model.canSelect(item),
             focused: model.focused == item.path,
+            showQuickLook: item.kind == .agentJunk && !item.isReadOnlyAdvisory && item.reasons.contains(.agentOversizedLog),
             toggle: { model.toggle(item) },
             focus: { model.focused = item.path; focus = .list }
         )
@@ -923,7 +926,7 @@ struct ItemRow: View, Equatable {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
-        let bytes = useTotalSize ? item.size : item.freed
+        let bytes = (useTotalSize || item.isReadOnlyAdvisory) ? item.size : item.freed
         let displayTitle = titleOverride ?? Wording.title(item)
         let uncounted = item.reasons == [.notCounted]
         HStack(spacing: 8) {
@@ -932,7 +935,7 @@ struct ItemRow: View, Equatable {
             } else if selectable {
                 CheckMark(state: selected ? .on : .off, label: displayTitle, action: toggle)
             } else {
-                Image(systemName: item.verdict == .inUse ? "play.circle" : "lock")
+                Image(systemName: item.isReadOnlyAdvisory ? "info.circle" : (item.verdict == .inUse ? "play.circle" : "lock"))
                     .font(.system(size: 12))
                     .foregroundStyle(ModaTheme.quiet)
                     .frame(width: 16)

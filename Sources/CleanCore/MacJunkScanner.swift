@@ -24,6 +24,8 @@ public final class MacJunkScanner: @unchecked Sendable {
     private let support: String
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let cancelled = Atomic(false)
+    private let agentLock = NSLock()
+    private var activeAgentScanner: AgentJunkScanner?
     private var nextID = 0
     private var stats = ScanStats()
     private var scanActivity: Activity?
@@ -41,6 +43,7 @@ public final class MacJunkScanner: @unchecked Sendable {
 
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
+        agentLock.withLock { activeAgentScanner?.cancel() }
     }
 
     public func run() -> (result: ScanResult, trashUnreadable: Bool)? {
@@ -115,6 +118,37 @@ public final class MacJunkScanner: @unchecked Sendable {
         // 5. Report actual Trash access independently of the app-wide permission probe.
         let trashIssue = scanTrash(home: home, reader: reader, into: &items)
         guard !isCancelled else { return nil }
+
+        // 6. Controlled updater residuals (Lark dual-client + Docker installer) and AI Agent junk.
+        var existingPaths = Set(items.map(\.path))
+        let updaterItems = AgentJunkScanner.scanUpdaterResiduals(
+            home: home,
+            support: support,
+            now: now,
+            activity: activity,
+            reader: reader,
+            isCancelled: { self.isCancelled },
+            allocID: { self.allocID() },
+            stats: &stats,
+            onEvent: onEvent
+        )
+        for item in updaterItems where existingPaths.insert(item.path).inserted {
+            items.append(item)
+        }
+        guard !isCancelled else { return nil }
+
+        let agentScanner = AgentJunkScanner(options: options, support: URL(fileURLWithPath: support), now: now)
+        agentLock.withLock { activeAgentScanner = agentScanner }
+        defer { agentLock.withLock { if activeAgentScanner === agentScanner { activeAgentScanner = nil } } }
+        guard let agentResult = agentScanner.run(activity: activity), !isCancelled else { return nil }
+        stats.files += agentResult.stats.files
+        stats.directories += agentResult.stats.directories
+        stats.unreadable += agentResult.stats.unreadable
+        for var item in agentResult.items where existingPaths.insert(item.path).inserted {
+            item.id = allocID()
+            items.append(item)
+            onEvent(.item(item))
+        }
 
         let finalStats = snapshot()
         onEvent(.progress(finalStats))
@@ -200,6 +234,20 @@ public final class MacJunkScanner: @unchecked Sendable {
             let canonical = Scanner.canonical(childPath)
             guard SafetyPolicy.isInsideRoot(canonical, root: cachesRoot) else { continue }
             if SafetyPolicy.isDeniedCacheName(name) || SafetyPolicy.isDeniedPath(canonical, home: home, support: support) {
+                continue
+            }
+
+            if name.lowercased() == "com.openai.codex" {
+                scanCodexCacheContainer(
+                    path: canonical,
+                    cachesRoot: cachesRoot,
+                    rootDevice: rootDevice,
+                    home: home,
+                    activity: activity,
+                    reader: reader,
+                    seenPaths: &seenPaths,
+                    into: &items
+                )
                 continue
             }
 
@@ -361,6 +409,50 @@ public final class MacJunkScanner: @unchecked Sendable {
         }
     }
 
+    /// Splits `~/Library/Caches/com.openai.codex` so `org.sparkle-project.Sparkle` is owned exclusively by `AgentJunkScanner`.
+    private func scanCodexCacheContainer(
+        path containerPath: String,
+        cachesRoot: String,
+        rootDevice: dev_t,
+        home: String,
+        activity: Activity,
+        reader: DirectoryReader,
+        seenPaths: inout Set<String>,
+        into items: inout [Item]
+    ) {
+        var subNames: [String] = []
+        _ = reader.read(containerPath) { ptr, entry in
+            guard entry.kind == .directory else { return }
+            let sub = String(cString: ptr)
+            if sub != "." && sub != ".." { subNames.append(sub) }
+        }
+        for sub in subNames.sorted() {
+            if isCancelled { return }
+            // Sparkle updater cache is exclusively scanned & deduplicated by AgentJunkScanner.
+            if sub.lowercased() == "org.sparkle-project.sparkle" { continue }
+            let subPath = containerPath + "/" + sub
+            guard let id = Identity(subPath), !id.isSymlink, id.isDirectory, id.device == rootDevice else { continue }
+            let canonical = Scanner.canonical(subPath)
+            guard SafetyPolicy.isInsideRoot(canonical, root: cachesRoot),
+                  !SafetyPolicy.isDeniedCacheName(sub),
+                  !SafetyPolicy.isDeniedPath(canonical, home: home, support: support),
+                  seenPaths.insert(canonical).inserted else { continue }
+            if let item = buildCacheItem(
+                path: canonical,
+                label: "com.openai.codex/\(sub)",
+                kind: .appCache,
+                identity: id,
+                rootDevice: rootDevice,
+                activity: activity,
+                reader: reader,
+                appLookupName: "com.openai.codex"
+            ) {
+                items.append(item)
+                onEvent(.item(item))
+            }
+        }
+    }
+
     private func buildCacheItem(
         path: String,
         label: String,
@@ -371,7 +463,8 @@ public final class MacJunkScanner: @unchecked Sendable {
         reader: DirectoryReader,
         browserBundleIDs: [String] = [],
         browserNames: [String] = [],
-        costly: Bool = false
+        costly: Bool = false,
+        appLookupName: String? = nil
     ) -> Item? {
         let measured = Self.measureTree(path, rootDevice: rootDevice, reader: reader) { isCancelled }
         stats.files += measured.files
@@ -380,7 +473,7 @@ public final class MacJunkScanner: @unchecked Sendable {
         guard !isCancelled, measured.size > 0 || measured.unreadable > 0 else { return nil }
 
         let modified = measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : identity.modified
-        let cacheName = (path as NSString).lastPathComponent
+        let cacheName = appLookupName ?? (path as NSString).lastPathComponent
         var reasons: [Reason] = []
         let verdict: Verdict
         if let app = activity.runningApp(forCacheName: cacheName, path: path, browserBundleIDs: browserBundleIDs, browserNames: browserNames) {
@@ -439,6 +532,20 @@ public final class MacJunkScanner: @unchecked Sendable {
             guard SafetyPolicy.isInsideRoot(canonical, root: logsRoot),
                   !SafetyPolicy.isDeniedPath(canonical, home: home, support: support) else { continue }
 
+            if entry.isDir, entry.name.lowercased() == "com.openai.codex" {
+                scanCodexLogContainer(
+                    path: canonical,
+                    logsRoot: logsRoot,
+                    rootDevice: rootDevice,
+                    home: home,
+                    now: now,
+                    activity: activity,
+                    reader: reader,
+                    into: &items
+                )
+                continue
+            }
+
             let measured: MeasuredTree
             if entry.isDir {
                 guard id.isDirectory else { continue }
@@ -478,6 +585,83 @@ public final class MacJunkScanner: @unchecked Sendable {
                 path: canonical,
                 kind: .appLog,
                 label: entry.name,
+                freed: measured.freed,
+                size: measured.size,
+                files: measured.files,
+                inode: id.inode,
+                device: Int32(id.device),
+                modified: modifiedDate,
+                verdict: verdict,
+                reasons: reasons
+            )
+            items.append(item)
+            onEvent(.item(item))
+        }
+    }
+
+    /// Splits `~/Library/Logs/com.openai.codex` by child entry so past-year folders belong exclusively to `AgentJunkScanner`.
+    private func scanCodexLogContainer(
+        path containerPath: String,
+        logsRoot: String,
+        rootDevice: dev_t,
+        home: String,
+        now: Date,
+        activity: Activity,
+        reader: DirectoryReader,
+        into items: inout [Item]
+    ) {
+        var entries: [(name: String, isDir: Bool, allocated: Int64, modified: Int)] = []
+        _ = reader.read(containerPath) { ptr, entry in
+            guard entry.kind == .file || entry.kind == .directory else { return }
+            let name = String(cString: ptr)
+            if name == "." || name == ".." || name == ".DS_Store" { return }
+            entries.append((name, entry.kind == .directory, entry.allocated, entry.modified))
+        }
+
+        for entry in entries.sorted(by: { $0.name < $1.name }) {
+            if isCancelled { return }
+            // Past-year logs are owned exclusively by AgentJunkScanner and remain cleanable while Codex runs.
+            if entry.isDir, SafetyPolicy.isPastYearDirectory(entry.name, now: now) { continue }
+            let childPath = containerPath + "/" + entry.name
+            guard let id = Identity(childPath), !id.isSymlink, !id.isLocked, id.device == rootDevice else { continue }
+            let canonical = Scanner.canonical(childPath)
+            guard SafetyPolicy.isInsideRoot(canonical, root: logsRoot),
+                  !SafetyPolicy.isDeniedPath(canonical, home: home, support: support) else { continue }
+
+            let measured: MeasuredTree
+            if entry.isDir {
+                guard id.isDirectory else { continue }
+                measured = Self.measureTree(canonical, rootDevice: rootDevice, reader: reader) { isCancelled }
+                stats.files += measured.files
+                stats.directories += measured.directories
+                stats.unreadable += measured.unreadable
+                if measured.unreadable > 0 || measured.hasLocked { continue }
+            } else {
+                guard id.isRegularFile, access(canonical, R_OK) == 0 else { continue }
+                let alloc = DirectoryReader.allocatedSize(canonical) ?? entry.allocated
+                measured = MeasuredTree(size: alloc, freed: alloc, files: 1, directories: 0, newest: max(entry.modified, Int(id.modified.timeIntervalSince1970)))
+                stats.files += 1
+            }
+
+            guard !isCancelled, measured.size > 0 else { continue }
+            let modifiedDate = measured.newest > 0 ? Date(timeIntervalSince1970: TimeInterval(measured.newest)) : id.modified
+            if now.timeIntervalSince(modifiedDate) < Self.logFreshnessWindow { continue }
+
+            let reasons: [Reason]
+            let verdict: Verdict
+            if let proc = activity.runningApp(forCacheName: "com.openai.codex", path: canonical) {
+                reasons = [.appRunning(proc)]
+                verdict = .inUse
+            } else {
+                reasons = [.appLog]
+                verdict = .safe
+            }
+
+            let item = Item(
+                id: allocID(),
+                path: canonical,
+                kind: .appLog,
+                label: "com.openai.codex/\(entry.name)",
                 freed: measured.freed,
                 size: measured.size,
                 files: measured.files,
@@ -672,11 +856,7 @@ public final class MacJunkScanner: @unchecked Sendable {
     // MARK: - Helpers
 
     static func isCostlyCache(path: String, home: String) -> Bool {
-        let canonical = Scanner.canonical(path)
-        let cleanHome = Scanner.canonical(home)
-        let caches = Dictionary(uniqueKeysWithValues: Places.caches(home: cleanHome).map { (Scanner.canonical($0.path), $0) })
-        guard let cache = caches[canonical] else { return false }
-        return cache.costly || access(canonical + "/fuzz", F_OK) == 0 || Identity(canonical + "/fuzz") != nil
+        Places.isCostlyCache(path: path, home: home)
     }
 
     private static func isSafeChildDirectory(_ path: String, expectedParent: String, home: String) -> Bool {

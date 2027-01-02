@@ -79,6 +79,10 @@ public enum Kind: String, Codable, Sendable, CaseIterable {
     case app
     /// Something an app keeps in the user’s Library. Only `Cleaner.uninstall` may move it.
     case appData
+    /// Controlled AI / Coding Agent runtime junk (Orca scratch/logs, Codex logs/Sparkle/daemon/archived sessions, read-only SQLite advisory).
+    case agentJunk
+    /// Controlled app updater residuals under Application Support (Lark dual-client, Docker installer).
+    case updaterResidual
 }
 
 public enum Verdict: String, Codable, Sendable, CaseIterable {
@@ -91,6 +95,8 @@ public enum Reason: Codable, Hashable, Sendable {
     // In use
     case usedBy(String)
     case appRunning(String)
+    case recentlyModifiedAgent(Int)
+    case recentlyModifiedUpdater(Int)
     // Unsaved work / held back
     case uncommitted(Int)
     case untracked(Int)
@@ -105,6 +111,8 @@ public enum Reason: Codable, Hashable, Sendable {
     case hasWorktrees(Int)
     /// Git failed to report status, so unsaved work cannot be ruled out.
     case unchecked
+    /// Read-only advisory for large Codex SQLite databases (never deletable).
+    case agentDatabaseAdvisory
     // Needs review
     case ignoredFiles([String])
     case notGit
@@ -124,6 +132,8 @@ public enum Reason: Codable, Hashable, Sendable {
     case inTrash
     case largeFile
     case customFolderEntry
+    /// Opt-in Trash-only cleanup for `~/.codex/archived_sessions` (sole `.jsonl` exception, default unchecked).
+    case codexArchivedSessions
     /// Left out of Folder Sizes because macOS doesn’t allow reading it yet.
     case notCounted
     // Safe to clean
@@ -137,6 +147,12 @@ public enum Reason: Codable, Hashable, Sendable {
     case browserCache
     case appLog
     case oldInstaller(Int)
+    case agentScratch
+    case agentOversizedLog
+    case codexPastYearLog
+    case agentUpdaterCache
+    case codexOldDaemonRelease
+    case updaterResidual
 
     /// Dependency reasons that must propagate to the enclosing folder.
     var mattersOutside: Bool {
@@ -148,13 +164,13 @@ public enum Reason: Codable, Hashable, Sendable {
 
     var verdict: Verdict {
         switch self {
-        case .usedBy, .appRunning:
+        case .usedBy, .appRunning, .recentlyModifiedAgent, .recentlyModifiedUpdater:
             .inUse
-        case .uncommitted, .untracked, .localCommits, .stashes, .hiddenChanges, .lendsObjects, .noRemote, .originMissing, .hasWorktrees, .unchecked:
+        case .uncommitted, .untracked, .localCommits, .stashes, .hiddenChanges, .lendsObjects, .noRemote, .originMissing, .hasWorktrees, .unchecked, .agentDatabaseAdvisory:
             .keep
-        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .xcodeData, .sharedModelBlobs, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry, .notCounted:
+        case .ignoredFiles, .notGit, .looseFiles, .recentlyChanged, .costly, .tracked, .xcodeData, .sharedModelBlobs, .unreadable, .locked, .recentInstaller, .inTrash, .largeFile, .customFolderEntry, .codexArchivedSessions, .notCounted:
             .review
-        case .regenerable, .everythingPushed, .merged, .leftover, .borrowsObjects, .appCache, .browserCache, .appLog, .oldInstaller:
+        case .regenerable, .everythingPushed, .merged, .leftover, .borrowsObjects, .appCache, .browserCache, .appLog, .oldInstaller, .agentScratch, .agentOversizedLog, .codexPastYearLog, .agentUpdaterCache, .codexOldDaemonRelease, .updaterResidual:
             .safe
         }
     }
@@ -220,6 +236,11 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     public var reasons: [Reason] = []
     /// The app this belongs to, for `.app` and `.appData`.
     public var bundleID: String? = nil
+
+    /// True when this item is strictly a read-only advisory and must never be selected or deleted.
+    public var isReadOnlyAdvisory: Bool {
+        reasons.contains(.agentDatabaseAdvisory)
+    }
 
     public init(
         id: Int,
