@@ -213,4 +213,230 @@ final class SystemInventoryTests: Fixture {
         ).inspectAPFSSnapshots()
         XCTAssertEqual(timedOut.status, .timedOut)
     }
+
+    func testAnonymousVolumeRegexBoundaries() {
+        let valid64 = String(repeating: "a", count: 32) + "0123456789abcdef0123456789abcdef"
+        XCTAssertEqual(valid64.count, 64)
+        XCTAssertTrue(DockerVolumeBreakdown.isAnonymousVolumeName(valid64))
+
+        let allZeros = String(repeating: "0", count: 64)
+        XCTAssertTrue(DockerVolumeBreakdown.isAnonymousVolumeName(allZeros))
+
+        // Length boundaries
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(String(valid64.dropLast()))) // 63 chars
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(valid64 + "0")) // 65 chars
+
+        // Uppercase hex rejected
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(valid64.uppercased()))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(String(repeating: "a", count: 63) + "F"))
+
+        // Non-hex, trailing newline, whitespace, named volumes
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(String(repeating: "a", count: 63) + "g"))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(valid64 + "\n"))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName(" " + valid64))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName("demo_postgres_data"))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName("api_redis_data"))
+        XCTAssertFalse(DockerVolumeBreakdown.isAnonymousVolumeName("vol-deadbeef" + String(repeating: "0", count: 52)))
+
+        let breakdown = DockerVolumeBreakdown.classify(danglingVolumeNames: [
+            valid64,
+            String(valid64.dropLast()),
+            valid64 + "0",
+            valid64.uppercased(),
+            "demo_postgres_data",
+            "api_redis_data",
+            "vol-deadbeef" + String(repeating: "0", count: 52),
+            valid64, // duplicate ignored
+        ])
+        XCTAssertEqual(breakdown.anonymous.map(\.name), [valid64])
+        XCTAssertEqual(breakdown.anonymousCount, 1)
+        XCTAssertEqual(breakdown.namedProtectedCount, 6)
+        XCTAssertTrue(breakdown.namedProtected.contains { $0.name == "demo_postgres_data" })
+        XCTAssertTrue(breakdown.namedProtected.contains { $0.name == "api_redis_data" })
+    }
+
+    func testSafeAnonymousVolumeCleanupCommandAndZeroCountHandling() {
+        let empty = DockerVolumeBreakdown.classify(danglingVolumeNames: [])
+        XCTAssertEqual(empty.anonymousCount, 0)
+        XCTAssertNil(empty.safeAnonymousCleanupCommand)
+        XCTAssertEqual(empty.anonymousKnownSizeBytes, 0)
+
+        let namedOnly = DockerVolumeBreakdown.classify(
+            danglingVolumeNames: ["demo_postgres_data", "api_redis_data"],
+            sizesByName: ["demo_postgres_data": 420_000_000, "api_redis_data": 90_000_000]
+        )
+        XCTAssertEqual(namedOnly.anonymousCount, 0)
+        XCTAssertEqual(namedOnly.namedProtectedCount, 2)
+        XCTAssertEqual(namedOnly.namedProtectedKnownSizeBytes, 510_000_000)
+        XCTAssertNil(namedOnly.safeAnonymousCleanupCommand, "Must not offer deletion command when 0 anonymous volumes exist")
+
+        let anon = String(repeating: "f", count: 64)
+        let mixed = DockerVolumeBreakdown.classify(
+            danglingVolumeNames: [anon, "demo_postgres_data"],
+            sizesByName: [anon: 120_000_000, "demo_postgres_data": 420_000_000]
+        )
+        XCTAssertEqual(mixed.anonymousCount, 1)
+        XCTAssertEqual(mixed.namedProtectedCount, 1)
+        let expected = #"docker volume ls -qf dangling=true | grep -E '^[0-9a-f]{64}$' | while IFS= read -r v; do docker volume rm "$v"; done"#
+        XCTAssertEqual(mixed.safeAnonymousCleanupCommand, expected)
+        XCTAssertFalse(expected.contains("docker volume prune"))
+        XCTAssertFalse(expected.contains("xargs -r"))
+    }
+
+    func testParseDanglingVolumeNamesFormatsAndIgnoresUnrelatedJSON() {
+        let anon = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        XCTAssertEqual(
+            DockerVolumeBreakdown.parseDanglingVolumeNames("\(anon)\ndemo_postgres_data\n"),
+            [anon, "demo_postgres_data"]
+        )
+        let tabular = """
+        DRIVER    VOLUME NAME
+        local     \(anon)
+        local     api_redis_data
+        """
+        XCTAssertEqual(
+            DockerVolumeBreakdown.parseDanglingVolumeNames(tabular),
+            [anon, "api_redis_data"]
+        )
+        let jsonLines = """
+        {"Name":"\(anon)"}
+        {"Type":"Images","TotalCount":"2","Active":"1","Size":"1GB","Reclaimable":"500MB (50%)"}
+        {"Name":"demo_postgres_data"}
+        """
+        XCTAssertEqual(
+            DockerVolumeBreakdown.parseDanglingVolumeNames(jsonLines),
+            [anon, "demo_postgres_data"]
+        )
+    }
+
+    func testDockerVerboseDFImageAndVolumeBreakdownParsing() {
+        let anonA = String(repeating: "a", count: 64)
+        let anonB = String(repeating: "b", count: 64)
+        let verbose = """
+        Images space usage:
+
+        REPOSITORY      TAG           IMAGE ID       CREATED        SIZE      SHARED SIZE   UNIQUE SIZE   CONTAINERS
+        postgres        16-alpine     111111111111   2 weeks ago    240MB     40MB          200MB         1
+        <none>          <none>        222222222222   4 days ago     180MB     20MB          160MB         0
+        redis           7-alpine      333333333333   3 weeks ago    60MB      10MB          50MB          0
+        node            22-bookworm   444444444444   5 weeks ago    1.1GB     100MB         1.0GB         0
+        nginx           1.27          555555555555   1 week ago     190MB     30MB          160MB         2
+
+        Containers space usage:
+
+        CONTAINER ID    IMAGE              COMMAND      LOCAL VOLUMES   SIZE      CREATED       STATUS     NAMES
+        aaaa1111bbbb    postgres:16-alpine "postgres"   1               2MB       2 weeks ago   Up 2 days  demo-db
+
+        Local Volumes space usage:
+
+        VOLUME NAME                                                        LINKS     SIZE
+        demo_postgres_data                                                 0         480MB
+        \(anonA)   0         310MB
+        \(anonB)   1         120MB
+        api_redis_data                                                     0         95MB
+
+        Build cache usage: 0B
+        """
+
+        let parsed = DockerInventory.parseVerboseDF(verbose)
+        XCTAssertTrue(parsed.hasImagesSection)
+        XCTAssertTrue(parsed.hasVolumesSection)
+        XCTAssertEqual(parsed.images.count, 5)
+        XCTAssertEqual(parsed.volumeSizesByName[anonA], 310_000_000)
+        XCTAssertEqual(parsed.volumeSizesByName["demo_postgres_data"], 480_000_000)
+        XCTAssertEqual(Set(parsed.unlinkedVolumeNames), [anonA, "demo_postgres_data", "api_redis_data"])
+
+        let images = DockerImageBreakdown.from(entries: parsed.images)
+        XCTAssertEqual(images.activeCount, 2)
+        XCTAssertEqual(images.activeSizeBytes, 430_000_000)
+        XCTAssertEqual(images.danglingCount, 1)
+        XCTAssertEqual(images.danglingSizeBytes, 180_000_000)
+        XCTAssertEqual(images.danglingUniqueSizeBytes, 160_000_000)
+        XCTAssertEqual(images.unusedTaggedCount, 2)
+        XCTAssertEqual(images.unusedTaggedSizeBytes, 1_160_000_000)
+        XCTAssertEqual(images.unusedTaggedUniqueSizeBytes, 1_050_000_000)
+        XCTAssertEqual(images.unusedTaggedSamples, ["node:22-bookworm", "redis:7-alpine"])
+
+        let scanner = SystemInventoryScanner(
+            home: home.path,
+            fullDiskAccess: true,
+            dockerBinaryLookup: { "/fake/docker" },
+            commandRunner: { _, args, _ in
+                if args == ["system", "df", "--format", "{{json .}}"] {
+                    return CommandOutput(exitCode: 0, stdout: "{\"Active\":\"2\",\"Reclaimable\":\"1.34GB (80%)\",\"Size\":\"1.77GB\",\"TotalCount\":\"5\",\"Type\":\"Images\"}\n")
+                }
+                if args == ["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"] {
+                    return CommandOutput(exitCode: 0, stdout: "\(anonA)\ndemo_postgres_data\napi_redis_data\n")
+                }
+                if args == ["system", "df", "-v"] {
+                    return CommandOutput(exitCode: 0, stdout: verbose)
+                }
+                return CommandOutput(exitCode: 1, stderr: "unexpected args")
+            }
+        )
+        let docker = scanner.inspectDocker()
+        XCTAssertEqual(docker.status, .available)
+        XCTAssertEqual(docker.volumeBreakdown?.anonymousCount, 1)
+        XCTAssertEqual(docker.volumeBreakdown?.anonymousKnownSizeBytes, 310_000_000)
+        XCTAssertEqual(docker.volumeBreakdown?.namedProtectedCount, 2)
+        XCTAssertEqual(docker.volumeBreakdown?.namedProtectedKnownSizeBytes, 575_000_000)
+        XCTAssertEqual(docker.imageBreakdown?.unusedTaggedCount, 2)
+
+        // Partial timeout: df -v times out, volume ls succeeds -> volumes still classified with nil size.
+        let partialScanner = SystemInventoryScanner(
+            home: home.path,
+            fullDiskAccess: true,
+            dockerBinaryLookup: { "/fake/docker" },
+            commandRunner: { _, args, _ in
+                if args == ["system", "df", "--format", "{{json .}}"] {
+                    return CommandOutput(exitCode: 0, stdout: "{\"Active\":\"1\",\"Reclaimable\":\"0B (0%)\",\"Size\":\"100MB\",\"TotalCount\":\"1\",\"Type\":\"Images\"}\n")
+                }
+                if args == ["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"] {
+                    return CommandOutput(exitCode: 0, stdout: "\(anonA)\ndemo_postgres_data\n")
+                }
+                return CommandOutput(exitCode: -1, timedOut: true)
+            }
+        )
+        let partial = partialScanner.inspectDocker()
+        XCTAssertEqual(partial.status, .available)
+        XCTAssertNil(partial.imageBreakdown)
+        XCTAssertEqual(partial.volumeBreakdown?.anonymousCount, 1)
+        XCTAssertNil(partial.volumeBreakdown?.anonymous.first?.sizeBytes)
+        XCTAssertNil(partial.volumeBreakdown?.anonymousKnownSizeBytes)
+        XCTAssertEqual(partial.volumeBreakdown?.namedProtectedCount, 1)
+
+        // Fallback: volume ls fails, df -v succeeds -> unlinked volumes classified from df -v.
+        let fallbackScanner = SystemInventoryScanner(
+            home: home.path,
+            fullDiskAccess: true,
+            dockerBinaryLookup: { "/fake/docker" },
+            commandRunner: { _, args, _ in
+                if args == ["system", "df", "--format", "{{json .}}"] {
+                    return CommandOutput(exitCode: 0, stdout: "{\"Active\":\"2\",\"Reclaimable\":\"1.34GB (80%)\",\"Size\":\"1.77GB\",\"TotalCount\":\"5\",\"Type\":\"Images\"}\n")
+                }
+                if args == ["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"] {
+                    return CommandOutput(exitCode: 1, stderr: "error")
+                }
+                return CommandOutput(exitCode: 0, stdout: verbose)
+            }
+        )
+        let fallback = fallbackScanner.inspectDocker()
+        XCTAssertEqual(fallback.volumeBreakdown?.anonymousCount, 1)
+        XCTAssertEqual(fallback.volumeBreakdown?.namedProtectedCount, 2)
+    }
+
+    func testDockerInventoryBackwardCompatibleDecoding() throws {
+        let legacyJSON = """
+        {
+          "status": { "available": {} },
+          "entries": [],
+          "vmDisks": [],
+          "vmDisksNeedFullDiskAccess": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(DockerInventory.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.status, .available)
+        XCTAssertNil(decoded.volumeBreakdown)
+        XCTAssertNil(decoded.imageBreakdown)
+    }
 }

@@ -75,7 +75,7 @@ extension CleanModel {
         if streaming, !itemsFound.isEmpty {
             await devIndex.merge(itemsFound)
             guard generation == devScanGeneration, devScanning else { return }
-            pendingDevSnapshot = await devIndex.snapshot(result: devResult, query: query, section: section)
+            pendingDevSnapshot = await devIndex.snapshot(result: devResult, query: query, section: section, filter: devFilter, sort: devSort)
         }
         commitPendingDevSnapshot(force: false, generation: generation)
     }
@@ -85,6 +85,9 @@ extension CleanModel {
         if replaceItems { devItems = snapshot.items }
         devCovered = snapshot.covered
         summaries = snapshot.summaries
+        devZombieCount = snapshot.sectionZombieCount
+        devTotalZombieCount = snapshot.totalZombieCount
+        devTotalZombieFreed = snapshot.totalZombieFreed
         if snapshot.groups != groups { groups = snapshot.groups }
         overview = snapshot.overview
         map = snapshot.map
@@ -93,7 +96,7 @@ extension CleanModel {
     }
 
     func rebuildDev() {
-        let snapshot = ScanSnapshot.dev(items: devItems, result: devResult, query: query, section: section, includeItems: false)
+        let snapshot = ScanSnapshot.dev(items: devItems, result: devResult, query: query, section: section, filter: devFilter, sort: devSort, includeItems: false)
         commitDevSnapshot(snapshot, replaceItems: false)
     }
 

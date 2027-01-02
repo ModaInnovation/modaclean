@@ -413,6 +413,8 @@ struct GitInspector {
         var originURL: String?
         var worktree: String?
         var bare = false
+        var branchRemotes: Set<String> = []
+        var branchMerges: Set<String> = []
     }
 
     func loadConfig(_ path: String) -> ConfigDump? {
@@ -446,6 +448,14 @@ struct GitInspector {
             if name.hasPrefix("remote."), name.hasSuffix(".url") {
                 dump.remoteURLs.append(value)
                 if name == "remote.origin.url" { dump.originURL = value }
+            }
+            if name.hasPrefix("branch."), !value.isEmpty {
+                let rest = name.dropFirst("branch.".count)
+                if rest.hasSuffix(".remote"), rest.count > ".remote".count {
+                    dump.branchRemotes.insert(String(rest.dropLast(".remote".count)))
+                } else if rest.hasSuffix(".merge"), rest.count > ".merge".count {
+                    dump.branchMerges.insert(String(rest.dropLast(".merge".count)))
+                }
             }
             if name == "core.worktree" { dump.worktree = value }
             if name == "core.bare" { dump.bare = Self.isTruthy(value) }
@@ -618,11 +628,26 @@ struct GitInspector {
             return Inspection(repository: repository, snapshot: snapshot)
         }
         var hasCommits = true
-        Self.parse(status, into: &repository, hasCommits: &hasCommits)
+        let headerMeta = Self.parseWithMeta(status, into: &repository, hasCommits: &hasCommits)
         snapshot = Self.snapshot(fromStatus: status, lsFiles: lsData)
         repository.hidden = snapshot.failed ? 1 : Self.hiddenChanges(in: lsData, repository: path)
+        let observedStashes = repository.stashes
         // 工作树的暂存记录存在原仓库里，不会随目录丢失。
-        if linked { repository.stashes = 0 }
+        if linked {
+            repository.stashes = 0
+            repository.hasObservedStashes = observedStashes > 0
+            repository.detachedHead = headerMeta.detachedHead
+            repository.headModified = Identity(gitDir + "/HEAD")?.modified
+            if !headerMeta.detachedHead,
+               let branch = repository.branch,
+               !headerMeta.hasUpstreamAB,
+               headerMeta.hasUpstreamHeader || (config.branchRemotes.contains(branch) && config.branchMerges.contains(branch)) {
+                let track = lines(path, ["for-each-ref", "--format=%(upstream:track)", "refs/heads/" + branch])
+                repository.upstreamGone = (track?.first?.trimmingCharacters(in: .whitespacesAndNewlines) == "[gone]")
+            } else {
+                repository.upstreamGone = false
+            }
+        }
 
         let origin = config.remoteURLs
         if let local = origin.compactMap(Self.localPath).first(where: { !FileManager.default.fileExists(atPath: $0) }), origin.count == 1 {
@@ -649,6 +674,23 @@ struct GitInspector {
         }
         repository.localCommits += local.count
         if repository.localCommits == local.count, !local.isEmpty, local.count <= 200 { repository.merged = isMerged(path, local) }
+        if linked, hasCommits, !repository.failed, (repository.upstreamGone == true || repository.detachedHead == true) {
+            if repository.localCommits > 0 && !repository.merged {
+                repository.hasUnpushedCommits = true
+            } else if repository.remote == nil || repository.missingOrigin != nil {
+                repository.hasUnpushedCommits = true
+            } else if let unpushed = lines(path, ["rev-list", "HEAD", "--not", "--remotes"]) {
+                if unpushed.isEmpty {
+                    repository.hasUnpushedCommits = false
+                } else if unpushed.count <= 200 && isMerged(path, unpushed) {
+                    repository.hasUnpushedCommits = false
+                } else {
+                    repository.hasUnpushedCommits = true
+                }
+            } else {
+                repository.hasUnpushedCommits = true
+            }
+        }
         return Inspection(repository: repository, snapshot: snapshot)
     }
 
@@ -693,7 +735,18 @@ struct GitInspector {
         return lines(folder, ["--git-dir=" + folder, "rev-list", "HEAD", "--exclude=refs/prefetch/*", "--all", "--not", "--remotes"])?.count
     }
 
+    struct StatusHeaderMeta: Equatable, Sendable {
+        var detachedHead = false
+        var hasUpstreamHeader = false
+        var hasUpstreamAB = false
+    }
+
     static func parse(_ status: Data, into repository: inout Repository, hasCommits: inout Bool) {
+        _ = parseWithMeta(status, into: &repository, hasCommits: &hasCommits)
+    }
+
+    static func parseWithMeta(_ status: Data, into repository: inout Repository, hasCommits: inout Bool) -> StatusHeaderMeta {
+        var meta = StatusHeaderMeta()
         var fields = status.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }[...]
         while let field = fields.popFirst() {
             switch field.first {
@@ -707,11 +760,20 @@ struct GitInspector {
                 if !isRegenerable(name) { repository.ignored.append(name) }
             case "#":
                 if field == "# branch.oid (initial)" { hasCommits = false }
-                if field.hasPrefix("# branch.head "), !field.hasSuffix("(detached)") { repository.branch = String(field.dropFirst(14)) }
+                if field.hasPrefix("# branch.head ") {
+                    if field.hasSuffix("(detached)") {
+                        meta.detachedHead = true
+                    } else {
+                        repository.branch = String(field.dropFirst(14))
+                    }
+                }
+                if field.hasPrefix("# branch.upstream ") { meta.hasUpstreamHeader = true }
+                if field.hasPrefix("# branch.ab ") { meta.hasUpstreamAB = true }
                 if field.hasPrefix("# stash ") { repository.stashes = Int(field.dropFirst(8)) ?? 0 }
             default: break
             }
         }
+        return meta
     }
 
     /// 被忽略的文件里，除了这些都可能是密钥、数据库或本地配置，交给用户判断。

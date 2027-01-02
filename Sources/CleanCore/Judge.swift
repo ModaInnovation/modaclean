@@ -19,6 +19,47 @@ enum Judge {
     }
 
     static let recent: TimeInterval = 24 * 3600
+    static let staleDetachedHeadThreshold: TimeInterval = 14 * 86_400
+
+    static func zombieWorktree(_ facts: Facts, modified: Date?, now: Date = Date()) -> ZombieWorktreeReason? {
+        guard facts.kind == .worktree,
+              facts.usedBy == nil,
+              facts.unreadable == 0,
+              facts.loose == 0,
+              let primary = facts.repositories.first,
+              primary.linked else { return nil }
+
+        let allSafe = facts.repositories.allSatisfy { repo in
+            !repo.failed
+                && repo.modified == 0
+                && repo.untracked == 0
+                && repo.stashes == 0
+                && repo.hasObservedStashes != true
+                && repo.hidden == 0
+                && !repo.locked
+                && repo.worktrees == 0
+                && repo.missingOrigin == nil
+                && repo.remote != nil
+                && repo.ignored.isEmpty
+                && repo.hasUnpushedCommits != true
+                && (repo.localCommits == 0 || repo.merged)
+        }
+        guard allSafe else { return nil }
+
+        if primary.upstreamGone == true {
+            return .upstreamGone
+        }
+        if primary.detachedHead == true {
+            guard let latestActivity = [modified, primary.headModified].compactMap({ $0 }).max() else {
+                return nil
+            }
+            let staleAge = now.timeIntervalSince(latestActivity)
+            if staleAge > staleDetachedHeadThreshold {
+                return .staleDetachedHead(days: max(15, Int(staleAge / 86_400)))
+            }
+        }
+        return nil
+    }
 
     static func reasons(_ facts: Facts) -> [Reason] {
         var reasons: [Reason] = []

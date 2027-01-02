@@ -176,6 +176,11 @@ public enum Reason: Codable, Hashable, Sendable {
     }
 }
 
+public enum ZombieWorktreeReason: Codable, Hashable, Sendable {
+    case upstreamGone
+    case staleDetachedHead(days: Int)
+}
+
 public struct Repository: Codable, Hashable, Sendable {
     enum Style { case standalone, linked, bare }
 
@@ -201,6 +206,16 @@ public struct Repository: Codable, Hashable, Sendable {
     public var missingOrigin: String?
     /// True whenever Git could not produce a complete verdict.
     public var failed = false
+    /// True when a linked worktree branch tracks a remote branch marked `[gone]`.
+    public var upstreamGone: Bool? = nil
+    /// True when a linked worktree is on a detached HEAD.
+    public var detachedHead: Bool? = nil
+    /// Last modification timestamp of the linked worktree gitdir `HEAD` file.
+    public var headModified: Date? = nil
+    /// True when `git status --show-stash` observed at least one stash in the repository.
+    public var hasObservedStashes: Bool? = nil
+    /// True when `HEAD` has unpushed commits that are not merged into upstream.
+    public var hasUnpushedCommits: Bool? = nil
 
     public init(path: String) { self.path = path }
 }
@@ -234,8 +249,14 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     /// Nil while scanning is still inspecting this item.
     public var verdict: Verdict?
     public var reasons: [Reason] = []
+    /// Non-nil when a clean linked worktree has a `[gone]` upstream or detached HEAD untouched for > 14 days.
+    public var zombieWorktree: ZombieWorktreeReason? = nil
     /// The app this belongs to, for `.app` and `.appData`.
     public var bundleID: String? = nil
+
+    public var isZombieWorktree: Bool {
+        zombieWorktree != nil
+    }
 
     /// True when this item is strictly a read-only advisory and must never be selected or deleted.
     public var isReadOnlyAdvisory: Bool {
@@ -260,7 +281,8 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
         agent: Agent? = nil,
         repositories: [Repository] = [],
         verdict: Verdict? = nil,
-        reasons: [Reason] = []
+        reasons: [Reason] = [],
+        zombieWorktree: ZombieWorktreeReason? = nil
     ) {
         self.id = id
         self.path = path
@@ -280,6 +302,7 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
         self.repositories = repositories
         self.verdict = verdict
         self.reasons = reasons
+        self.zombieWorktree = zombieWorktree
     }
 }
 
