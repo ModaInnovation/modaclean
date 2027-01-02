@@ -292,7 +292,7 @@ public final class Cleaner: @unchecked Sendable {
 
     private static func inferSource(for item: Item) -> CleanSource {
         switch item.kind {
-        case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem: .macJunk
+        case .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .updaterResidual: .macJunk
         case .largeFile: .largeFiles
         case .folderItem: .customFolder
         case .app, .appData: .apps
@@ -361,7 +361,8 @@ public final class Cleaner: @unchecked Sendable {
         case .appCache, .browserCache:
             let spec = SafetyPolicy.browserCaches.first { $0.relativePath == (item.path as NSString).lastPathComponent || item.path.hasSuffix("/" + $0.relativePath) }
             let isFirefox = item.path.contains("/Firefox/Profiles/") && item.path.hasSuffix("/cache2")
-            let name = (item.path as NSString).lastPathComponent
+            let codexCachesPrefix = Scanner.canonical(home + "/Library/Caches/com.openai.codex") + "/"
+            let name = item.path.hasPrefix(codexCachesPrefix) ? "com.openai.codex" : (item.path as NSString).lastPathComponent
             let active = Activity.recent(runningAppsOverride: options.runningAppsOverride).runningApp(
                 forCacheName: name,
                 path: item.path,
@@ -383,9 +384,11 @@ public final class Cleaner: @unchecked Sendable {
             if item.verdict == .review, !hadUnreadable, !hadCostly { return .changed }
             return nil
         case .appLog:
-            let activeLog: String? = identity.isDirectory
+            let codexLogsPrefix = Scanner.canonical(home + "/Library/Logs/com.openai.codex") + "/"
+            let logLookupName = item.path.hasPrefix(codexLogsPrefix) ? "com.openai.codex" : (item.path as NSString).lastPathComponent
+            let activeLog: String? = (identity.isDirectory || item.path.hasPrefix(codexLogsPrefix))
                 ? Activity.recent(runningAppsOverride: options.runningAppsOverride).runningApp(
-                    forCacheName: (item.path as NSString).lastPathComponent,
+                    forCacheName: logLookupName,
                     path: item.path
                 )
                 : Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path)
@@ -483,6 +486,76 @@ public final class Cleaner: @unchecked Sendable {
                     return .changed
                 }
             }
+            return nil
+        case .agentJunk:
+            guard !item.isReadOnlyAdvisory else { return .notAllowed }
+            guard case .success(let rule) = SafetyPolicy.validateControlledSubpath(item.path, home: home, support: support.path),
+                  rule.target.isAgentTarget else {
+                return .notAllowed
+            }
+            if SafetyPolicy.hasDeniedAgentExtension(item.path, allowArchivedJSONL: rule.allowsArchivedJSONL) {
+                return .notAllowed
+            }
+            if rule.target == .codexArchivedSessions, item.verdict != .review {
+                return .notAllowed
+            }
+            if let proc = Activity.recent(runningAppsOverride: options.runningAppsOverride).user(of: item.path) {
+                return .usedBy(proc)
+            }
+            if rule.target == .codexDaemonRelease {
+                let releasesRoot = (item.path as NSString).deletingLastPathComponent
+                guard let newest = AgentJunkScanner.newestDaemonReleasePath(in: releasesRoot, homeDevice: identity.device, reader: reader),
+                      newest != item.path else {
+                    return .changed
+                }
+            }
+            if identity.isLocked { return .changed }
+            let now = Date()
+            if identity.isDirectory {
+                let fresh = AgentJunkScanner.inspectDirectory(item.path, rootDevice: identity.device, reader: reader, allowArchivedJSONL: rule.allowsArchivedJSONL)
+                if fresh.hasSymlinkEscape || fresh.containsDeniedExtension { return .notAllowed }
+                guard !fresh.hasLocked, fresh.unreadable == 0 else { return .changed }
+                guard now.timeIntervalSince(fresh.maxModified) >= rule.minimumAgeSeconds else { return .changed }
+                if let prevMod = item.modified, fresh.maxModified.timeIntervalSince(prevMod) > 1 { return .changed }
+                if fresh.files != item.files || fresh.size != item.size { return .changed }
+            } else {
+                guard identity.isRegularFile else { return .notAllowed }
+                guard now.timeIntervalSince(identity.modified) >= rule.minimumAgeSeconds else { return .changed }
+                if let prevMod = item.modified, abs(identity.modified.timeIntervalSince(prevMod)) > 1 { return .changed }
+                let size = DirectoryReader.allocatedSize(item.path) ?? -1
+                if size != item.size { return .changed }
+            }
+            return nil
+        case .updaterResidual:
+            guard case .success(let rule) = SafetyPolicy.validateControlledSubpath(item.path, home: home, support: support.path),
+                  rule.target.isUpdaterTarget else {
+                return .notAllowed
+            }
+            guard identity.isDirectory, !identity.isLocked else { return .changed }
+            let activity = Activity.recent(runningAppsOverride: options.runningAppsOverride)
+            if rule.target.isLarkShell, let proc = activity.runningLark(shell: true, path: item.path) {
+                return .usedBy(proc)
+            }
+            if rule.target.isLarkInternational, let proc = activity.runningLark(shell: false, path: item.path) {
+                return .usedBy(proc)
+            }
+            if rule.target.isDockerInstaller, let proc = activity.runningDockerInstaller(path: item.path) {
+                return .usedBy(proc)
+            }
+            let fresh = AgentJunkScanner.inspectDirectory(
+                item.path,
+                rootDevice: identity.device,
+                reader: reader,
+                allowArchivedJSONL: false,
+                checkProtectedLarkNames: rule.target.isLarkShell || rule.target.isLarkInternational
+            )
+            if fresh.hasSymlinkEscape || fresh.containsDeniedExtension || fresh.containsProtectedLarkFile {
+                return .notAllowed
+            }
+            guard !fresh.hasLocked, fresh.unreadable == 0 else { return .changed }
+            guard Date().timeIntervalSince(fresh.maxModified) >= rule.minimumAgeSeconds else { return .changed }
+            if let prevMod = item.modified, fresh.maxModified.timeIntervalSince(prevMod) > 1 { return .changed }
+            if fresh.files != item.files || fresh.size != item.size { return .changed }
             return nil
         case .app, .appData:
             // Only `uninstall` may move these. It knows which app is leaving and who else is installed.
@@ -596,12 +669,16 @@ public final class Cleaner: @unchecked Sendable {
     /// Independent authorization gate guarding against forged or stale scan results.
     func isAllowed(_ item: Item, _ identity: Identity, customRoots: [String] = []) -> Bool {
         let path = item.path, name = (path as NSString).lastPathComponent, folder = (path as NSString).deletingLastPathComponent
+        let controlledRule: SafetyPolicy.ControlledSubpathRule? = {
+            guard item.kind == .agentJunk || item.kind == .updaterResidual else { return nil }
+            return try? SafetyPolicy.validateControlledSubpath(path, home: home, support: support.path).get()
+        }()
         guard !identity.isSymlink,
               identity.owner == getuid(),
               Scanner.canonicalFresh(path) == path,
               path != home,
               !home.hasPrefix(path + "/"),
-              item.kind == .cache || !SafetyPolicy.isDeniedPath(path, home: home, support: support.path),
+              item.kind == .cache || controlledRule != nil || !SafetyPolicy.isDeniedPath(path, home: home, support: support.path),
               let outer = Identity(folder), outer.device == identity.device else {
             return false
         }
@@ -647,6 +724,10 @@ public final class Cleaner: @unchecked Sendable {
             if top.lowercased() == "firefox" { return false }
             if components.count == 1, SafetyPolicy.browserContainerNames.contains(top) { return false }
             if SafetyPolicy.isAllowedBrowserCachePath(path, cachesRoot: cachesRoot) { return false }
+            let codexCacheRoot = cachesRoot + "/com.openai.codex"
+            if path == codexCacheRoot || path.lowercased() == (codexCacheRoot + "/org.sparkle-project.sparkle").lowercased() {
+                return false
+            }
             guard !SafetyPolicy.isDeniedCacheName(top), !SafetyPolicy.isDeniedCacheName(relative) else { return false }
             return !SafetyPolicy.isDeniedCacheName(name)
         case .browserCache:
@@ -656,7 +737,32 @@ public final class Cleaner: @unchecked Sendable {
         case .appLog:
             let logsRoot = Scanner.canonical(home + "/Library/Logs")
             guard sameDeviceAsHome, (identity.isDirectory || identity.isRegularFile), SafetyPolicy.isInsideRoot(path, root: logsRoot) else { return false }
+            let codexLogsRoot = logsRoot + "/com.openai.codex"
+            if path == codexLogsRoot { return false }
+            if SafetyPolicy.isInsideRoot(path, root: codexLogsRoot),
+               SafetyPolicy.isPastYearDirectory(String(path.dropFirst(codexLogsRoot.count + 1))) {
+                return false
+            }
             return true
+        case .agentJunk:
+            guard !item.isReadOnlyAdvisory,
+                  let rule = controlledRule,
+                  rule.target.isAgentTarget,
+                  !SafetyPolicy.hasDeniedAgentExtension(path, allowArchivedJSONL: rule.allowsArchivedJSONL) else {
+                return false
+            }
+            if rule.target == .codexArchivedSessions, item.verdict != .review {
+                return false
+            }
+            return sameDeviceAsHome
+        case .updaterResidual:
+            guard let rule = controlledRule,
+                  rule.target.isUpdaterTarget,
+                  identity.isDirectory,
+                  !SafetyPolicy.hasDeniedAgentExtension(path, allowArchivedJSONL: false) else {
+                return false
+            }
+            return sameDeviceAsHome
         case .oldInstaller:
             let downloadsRoot = Scanner.canonical(home + "/Downloads")
             let ext = (name as NSString).pathExtension.lowercased()
@@ -1118,7 +1224,7 @@ extension Item {
             false
         case .temporary:
             reasons == [.leftover]
-        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem, .xcodeData, .aiModel, .app, .appData:
+        case .worktree, .oldInstaller, .trashItem, .largeFile, .folderItem, .xcodeData, .aiModel, .app, .appData, .agentJunk, .updaterResidual:
             false
         }
     }

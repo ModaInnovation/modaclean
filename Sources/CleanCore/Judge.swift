@@ -66,6 +66,8 @@ enum Judge {
         case .folderItem:
             for repository in facts.repositories { reasons += self.reasons(repository) }
             reasons.append(.customFolderEntry)
+        case .agentJunk, .updaterResidual:
+            break
         }
         return merge(reasons)
     }

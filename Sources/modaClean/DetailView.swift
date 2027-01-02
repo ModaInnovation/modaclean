@@ -15,6 +15,10 @@ struct DetailView: View {
                         heading(item)
                         if item.isPermanentTrashDelete {
                             permanentTrashWarning
+                        } else if item.isReadOnlyAdvisory {
+                            readOnlyAdvisoryBanner
+                        } else if item.reasons.contains(.codexArchivedSessions) {
+                            archivedSessionsBanner
                         }
                         if let verdict = item.verdict { conclusion(item, verdict) }
                         space(item)
@@ -70,6 +74,42 @@ struct DetailView: View {
         .overlay(shape.strokeBorder(ModaTheme.danger.opacity(0.32), lineWidth: 0.75))
     }
 
+    private var readOnlyAdvisoryBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Verdict.keep.color)
+                .accessibilityHidden(true)
+            Text(tr("此数据库仅作只读体积提醒（含 -wal 与 -shm 文件），不可勾选且永远不会进入清理计划。", "Read-only size advisory (includes sibling -wal and -shm files). Cannot be selected and is never added to cleanup plans."))
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Verdict.keep.glow.opacity(0.10), in: shape)
+        .overlay(shape.strokeBorder(Verdict.keep.color.opacity(0.28), lineWidth: 0.75))
+    }
+
+    private var archivedSessionsBanner: some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "archivebox.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Verdict.review.color)
+                .accessibilityHidden(true)
+            Text(tr("仅此处允许手动确认清理已归档 .jsonl 会话（默认不选、移至废纸篓可恢复，且受 48 小时写入保护）。.db/.sqlite 永远禁止清理。", "Sole opt-in location allowing archived .jsonl sessions (default unchecked, Trash-only & recoverable, 48h write guard). .db/.sqlite files remain forbidden everywhere."))
+                .font(ModaTypography.caption)
+                .foregroundStyle(ModaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Verdict.review.glow.opacity(0.10), in: shape)
+        .overlay(shape.strokeBorder(Verdict.review.color.opacity(0.28), lineWidth: 0.75))
+    }
+
     private func heading(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 44).padding(.bottom, 5)
@@ -81,7 +121,9 @@ struct DetailView: View {
 
     private func conclusion(_ item: Item, _ verdict: Verdict) -> some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
-        let title = item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title
+        let title = item.isReadOnlyAdvisory
+            ? tr("仅只读提醒", "Read-only advisory")
+            : (item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title)
         return VStack(alignment: .leading, spacing: 9) {
             Label(title, systemImage: verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
             unsaved(item)
@@ -137,11 +179,15 @@ struct DetailView: View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                Text(item.kind == .largeFile ? tr("占用空间", "Size") : tr("能腾出", "Frees")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+                Text(
+                    item.isReadOnlyAdvisory
+                        ? tr("占用空间（含 WAL/SHM）", "Footprint (incl. WAL/SHM)")
+                        : (item.kind == .largeFile ? tr("占用空间", "Size") : tr("能腾出", "Frees"))
+                ).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
                 Spacer()
-                Text(Wording.size(item.kind == .largeFile ? item.size : item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                Text(Wording.size((item.kind == .largeFile || item.isReadOnlyAdvisory) ? item.size : item.freed)).font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
             }
-            if item.size - item.freed > 10_000_000 {
+            if !item.isReadOnlyAdvisory, item.size - item.freed > 10_000_000 {
                 GeometryReader { space in
                     HStack(spacing: 2) {
                         Rectangle().fill(color).frame(width: max(3, space.size.width * CGFloat(item.freed) / CGFloat(max(1, item.size))))

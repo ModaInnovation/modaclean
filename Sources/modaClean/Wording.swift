@@ -8,6 +8,14 @@ import SwiftUI
 enum Wording {
     static func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file) }
 
+    static func diskPurgeableCaption(_ disk: Disk) -> String? {
+        guard disk.showsPurgeableCaption, let importantFree = disk.importantFree else { return nil }
+        return tr(
+            "立即可用 \(size(disk.free)) · 含系统可清除空间约 \(size(importantFree))",
+            "\(size(disk.free)) immediately available · \(size(importantFree)) incl. purgeable"
+        )
+    }
+
     static func count(_ number: Int) -> String {
         number.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)).locale(ModaLocale.shared.locale))
     }
@@ -140,7 +148,7 @@ enum Wording {
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
-        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem, .app, .appData:
+        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem, .app, .appData, .agentJunk, .updaterResidual:
             return label
         case .browserClone:
             return label.split(separator: ".").last.map(String.init) ?? label
@@ -194,6 +202,18 @@ enum Wording {
                     item.modified.map { ago($0) }].compactMap { $0 }.joined(separator: " · ")
         case .app, .appData:
             return path(item.path)
+        case .agentJunk:
+            if item.isReadOnlyAdvisory {
+                return tr("只读提醒（含 WAL/SHM），不可删除", "Read-only advisory (incl. WAL/SHM) — never deleted")
+            }
+            if item.reasons.contains(.codexArchivedSessions) {
+                return tr("默认不选 · 移至废纸篓可恢复（含历史 .jsonl）", "Unchecked by default · Trash-only (archived .jsonl)")
+            }
+            if let why = item.reasons.first { return reason(why) }
+            return path(item.path)
+        case .updaterResidual:
+            if let why = item.reasons.first { return reason(why) }
+            return path(item.path)
         case .temporary where item.reasons == [.notGit]:
             return [item.mainType.map { tr("主要是\(fileType($0))", "Mostly \(fileType($0))") },
                     tr("\(item.files.formatted()) 个文件", "\(item.files.formatted()) file\(s(item.files))"),
@@ -223,6 +243,8 @@ enum Wording {
         case .folderItem: tr("文件夹与文件", "Folders & Files")
         case .app: tr("应用", "Apps")
         case .appData: tr("应用的关联文件", "App files")
+        case .agentJunk: tr("AI 与编程代理垃圾", "AI Agent Junk")
+        case .updaterResidual: tr("更新残留", "Updater Residuals")
         }
     }
 
@@ -244,6 +266,8 @@ enum Wording {
         case .folderItem: "folder"
         case .app: "macwindow"
         case .appData: "folder"
+        case .agentJunk: "terminal"
+        case .updaterResidual: "arrow.triangle.2.circlepath"
         }
     }
 
@@ -279,6 +303,13 @@ enum Wording {
             if let cat = item.fileKind { return categorySymbol(cat) }
             if item.path.hasSuffix(".app") { return "macwindow" }
             return "folder"
+        case .agentJunk:
+            if item.isReadOnlyAdvisory { return "cylinder.split.1x2" }
+            if item.reasons.contains(.codexArchivedSessions) { return "archivebox" }
+            if item.reasons.contains(.agentOversizedLog) { return "doc.text" }
+            if item.reasons.contains(.agentUpdaterCache) { return "arrow.triangle.2.circlepath" }
+            if item.reasons.contains(.codexOldDaemonRelease) { return "shippingbox" }
+            return "terminal"
         case .temporary:
             guard let type = item.mainType else { return item.repositories.isEmpty ? "folder" : "externaldrive" }
             if video.contains(type) { return "film" }
@@ -326,6 +357,14 @@ enum Wording {
         case .largeFile: "doc.badge.clock"
         case .customFolderEntry: "folder"
         case .notCounted: "lock"
+        case .recentlyModifiedAgent, .recentlyModifiedUpdater: "clock"
+        case .agentDatabaseAdvisory: "cylinder.split.1x2"
+        case .codexArchivedSessions: "archivebox"
+        case .agentScratch: "folder.badge.minus"
+        case .agentOversizedLog: "doc.text"
+        case .codexPastYearLog: "calendar"
+        case .agentUpdaterCache, .updaterResidual: "arrow.triangle.2.circlepath"
+        case .codexOldDaemonRelease: "shippingbox"
         }
     }
 
@@ -453,6 +492,16 @@ enum Wording {
         case .largeFile: tr("大文件，请确认后再移至废纸篓", "Large file — review carefully before moving to Trash")
         case .notCounted: tr("没有读取权限", "No permission to read")
         case .customFolderEntry: tr("所选目录中的文件或文件夹，将移至废纸篓", "Folder or file inside selected directory — moves to Trash")
+        case .recentlyModifiedAgent(let hours): tr("近 \(hours) 小时内有写入，已暂缓清理", "Modified within the last \(hours) hours — deferred for safety")
+        case .recentlyModifiedUpdater(let hours): tr("近 \(hours) 小时内有更新写入，已暂缓清理", "Updated within the last \(hours) hours — deferred for safety")
+        case .agentDatabaseAdvisory: tr("Codex 历史数据库体积较大（含 WAL/SHM），仅只读提醒，永远不会进入清理计划", "Large Codex SQLite database (incl. WAL/SHM). Read-only advisory; never added to cleanup plans")
+        case .codexArchivedSessions: tr("已归档会话目录（默认不选，唯一允许 .jsonl 的手动确认项，仅移至废纸篓可恢复）", "Archived sessions folder (unchecked by default; sole opt-in .jsonl exception, Trash-only & recoverable)")
+        case .agentScratch: tr("代理会话临时目录（超过 48 小时无写入，且不含数据库或会话日志），移至废纸篓", "Agent scratch directory (idle > 48h, no database or session files) — moves to Trash")
+        case .agentOversizedLog: tr("超过 50 MB 且 48 小时未写入的工具输出日志，移至废纸篓", "Oversized tool output log (> 50 MB, idle > 48h) — moves to Trash")
+        case .codexPastYearLog: tr("往年 Codex 日志目录（即使 Codex 运行中也可移至废纸篓）", "Past-year Codex log directory (moves to Trash even while Codex is running)")
+        case .agentUpdaterCache: tr("过期 Sparkle 更新包缓存（超过 48 小时无写入），移至废纸篓", "Stale Sparkle updater cache (idle > 48h) — moves to Trash")
+        case .codexOldDaemonRelease: tr("旧版 Codex daemon 目录（始终保留最新 1 版），移至废纸篓", "Old Codex daemon release (always keeps the latest 1 release) — moves to Trash")
+        case .updaterResidual: tr("应用更新临时残留（保留更新器与任务文件，仅移至废纸篓）", "App updater residual (keeps updater binary & task metadata; moves to Trash)")
         }
     }
 

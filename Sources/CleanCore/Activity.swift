@@ -186,6 +186,67 @@ struct Activity {
         return user(of: path)
     }
 
+    /// Matches running Lark/Feishu client (separating `LarkShell` vs `LarkInternational`) or `darwin-updater`.
+    func runningLark(shell: Bool, path: String) -> String? {
+        if let proc = user(of: path) { return proc }
+        for info in runningAppInfos {
+            let bid = info.bundleIdentifier?.lowercased() ?? ""
+            let normName = Self.normalize(info.name)
+            let normExec = info.executableName.map(Self.normalize) ?? ""
+            if bid.contains("darwin-updater") || normName.contains("darwinupdater") || normExec.contains("darwinupdater") {
+                return info.name.isEmpty ? (info.executableName ?? "darwin-updater") : info.name
+            }
+        }
+        for exec in runningExecutables where exec.lowercased().contains("darwin-updater") {
+            return exec
+        }
+        let targetBundle = shell ? "com.electron.lark" : "com.larksuite.larkapp"
+        let targetNames: Set<String> = shell ? ["feishu", "larkshell"] : ["lark", "larkinternational"]
+        for info in runningAppInfos {
+            if let bid = info.bundleIdentifier?.lowercased(), bid == targetBundle || bid.hasPrefix(targetBundle + ".") {
+                return info.name.isEmpty ? targetBundle : info.name
+            }
+            if targetNames.contains(Self.normalize(info.name)) {
+                return info.name
+            }
+            if let exec = info.executableName, targetNames.contains(Self.normalize(exec)) {
+                return info.name.isEmpty ? exec : info.name
+            }
+        }
+        for app in runningApps {
+            let stripped = app.hasSuffix(".app") ? String(app.dropLast(4)) : app
+            if targetNames.contains(Self.normalize(stripped)) { return stripped }
+        }
+        return nil
+    }
+
+    /// Matches a running Docker Desktop installer process without blocking on an idle Docker daemon.
+    func runningDockerInstaller(path: String) -> String? {
+        if let proc = user(of: path) { return proc }
+        let names: Set<String> = ["dockerinstaller", "dockerdesktopinstaller", "comdockerinstall"]
+        for info in runningAppInfos {
+            if let bid = info.bundleIdentifier?.lowercased(),
+               bid == "com.docker.install" || bid.hasPrefix("com.docker.install.") {
+                return info.name.isEmpty ? "com.docker.install" : info.name
+            }
+            if names.contains(Self.normalize(info.name)) {
+                return info.name
+            }
+            if let exec = info.executableName, names.contains(Self.normalize(exec)) {
+                return info.name.isEmpty ? exec : info.name
+            }
+        }
+        for app in runningApps {
+            let stripped = app.hasSuffix(".app") ? String(app.dropLast(4)) : app
+            if names.contains(Self.normalize(stripped)) { return stripped }
+        }
+        let execNames: Set<String> = ["com.docker.install", "docker-install", "dockerinstaller"]
+        for exec in runningExecutables where execNames.contains(exec.lowercased()) {
+            return exec
+        }
+        return nil
+    }
+
     private static func normalize(_ raw: String) -> String {
         raw.lowercased().filter { $0.isLetter || $0.isNumber }
     }

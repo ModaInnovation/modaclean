@@ -112,9 +112,14 @@ enum ScanSnapshot {
         let groups = byKind.map { kind, list in
             let order = list.indices.sorted { left, right in
                 let a = list[left], b = list[right]
-                return a.freed == b.freed ? a.path > b.path : a.freed > b.freed
+                let am = a.isReadOnlyAdvisory ? a.size : a.freed
+                let bm = b.isReadOnlyAdvisory ? b.size : b.freed
+                return am == bm ? a.path > b.path : am > bm
             }
-            let small = order.firstIndex { list[$0].freed < smallSize } ?? order.count
+            let small = order.firstIndex {
+                let item = list[$0]
+                return (item.isReadOnlyAdvisory ? item.size : item.freed) < smallSize
+            } ?? order.count
             let cut = order.count - max(small, 3) < 3 || !text.isEmpty ? order.count : max(small, 3)
             var main: [Item] = []
             var smallItems: [Item] = []
@@ -128,7 +133,12 @@ enum ScanSnapshot {
                 small: smallItems,
                 freed: reclaimableDev(list, result: result, simple: simple)
             )
-        }.sorted { $0.freed > $1.freed }
+        }.sorted { lhs, rhs in
+            if lhs.freed != rhs.freed { return lhs.freed > rhs.freed }
+            let lSize = (lhs.main + lhs.small).reduce(Int64(0)) { $0 + ($1.isReadOnlyAdvisory ? $1.size : $1.freed) }
+            let rSize = (rhs.main + rhs.small).reduce(Int64(0)) { $0 + ($1.isReadOnlyAdvisory ? $1.size : $1.freed) }
+            return lSize > rSize
+        }
 
         let overview = Verdict.allCases.map { MapBlock(id: $0.rawValue, verdict: $0, items: byVerdict[$0] ?? [], limit: 64) }
             .filter { $0.bytes > 0 }
@@ -156,11 +166,15 @@ enum ScanSnapshot {
         let text = query.trimmingCharacters(in: .whitespaces)
         let filtered = junkList.filter { text.isEmpty || $0.path.localizedCaseInsensitiveContains(text) || $0.label.localizedCaseInsensitiveContains(text) }
         let grouped = Dictionary(grouping: filtered, by: \.kind)
-        let kindOrder: [Kind] = [.appCache, .browserCache, .appLog, .oldInstaller, .trashItem]
+        let kindOrder: [Kind] = [.agentJunk, .updaterResidual, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem]
         let groups = kindOrder.compactMap { kind -> Group? in
             guard let unsorted = grouped[kind], !unsorted.isEmpty else { return nil }
-            let list = unsorted.sorted { ($0.freed, $1.path) > ($1.freed, $0.path) }
-            let small = list.firstIndex { $0.freed < smallSize } ?? list.count
+            let list = unsorted.sorted {
+                let a = $0.isReadOnlyAdvisory ? $0.size : $0.freed
+                let b = $1.isReadOnlyAdvisory ? $1.size : $1.freed
+                return (a, $1.path) > (b, $0.path)
+            }
+            let small = list.firstIndex { ($0.isReadOnlyAdvisory ? $0.size : $0.freed) < smallSize } ?? list.count
             let cut = list.count - max(small, 5) < 3 || !text.isEmpty ? list.count : max(small, 5)
             return Group(kind: kind, main: Array(list[..<cut]), small: Array(list[cut...]), freed: list.reduce(0) { $0 + $1.freed })
         }

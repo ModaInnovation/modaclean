@@ -358,6 +358,9 @@ struct PlanSheet: View {
         if review > 0 {
             Text(tr("其中 \(review) 项是你手动勾选的，请确认不再需要。", "You picked \(review) of these by hand. Make sure you don’t need them.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.warning)
         }
+        if normalChosen.contains(where: { $0.reasons.contains(.codexArchivedSessions) }) {
+            Text(tr("已归档会话仅移至废纸篓，不会永久删除，可随时放回原处。", "Archived sessions move to Trash only — never permanently deleted — and can be restored.")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+        }
     }
 
     private var isUninstall: Bool { if case .uninstall = plan { true } else { false } }

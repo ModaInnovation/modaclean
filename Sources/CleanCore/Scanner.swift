@@ -99,11 +99,14 @@ public final class Scanner: @unchecked Sendable {
     private static let preciseSize: Int64 = 1 << 20
 
     private let options: ScanOptions
+    private let support: URL
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let condition = NSCondition()
     private var stack: [Job] = []
     private let idle = Atomic(0)
     private let cancelled = Atomic(false)
+    private let agentLock = NSLock()
+    private var activeAgentScanner: AgentJunkScanner?
     private let gitSession = GitSession()
     private let gitLookup = GitLookup()
     private var nodes: [Node] = []
@@ -119,8 +122,13 @@ public final class Scanner: @unchecked Sendable {
     /// 被借用数据的仓库，和借用它的仓库。
     private var loans: [(lender: String, borrower: String)] = []
 
-    public init(options: ScanOptions = ScanOptions(), onEvent: @escaping @Sendable (ScanEvent) -> Void = { _ in }) {
+    public init(
+        options: ScanOptions = ScanOptions(),
+        support: URL = Cleaner.defaultSupport,
+        onEvent: @escaping @Sendable (ScanEvent) -> Void = { _ in }
+    ) {
         self.options = options
+        self.support = support
         self.onEvent = onEvent
         checks.maxConcurrentOperationCount = 6
         checks.qualityOfService = .userInitiated
@@ -129,6 +137,7 @@ public final class Scanner: @unchecked Sendable {
     public func cancel() {
         cancelled.store(true, ordering: .relaxed)
         gitSession.cancel()
+        agentLock.withLock { activeAgentScanner?.cancel() }
         condition.withLock { condition.broadcast() }
         checks.cancelAllOperations()
     }
@@ -142,7 +151,11 @@ public final class Scanner: @unchecked Sendable {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         let home = Self.canonical(options.home)
         let queue = DispatchQueue.global(qos: .userInitiated)
-        queue.async(group: context) { self.activity = self.options.targets == nil ? Activity.current() : Activity.recent() }
+        queue.async(group: context) {
+            self.activity = self.options.targets == nil
+                ? Activity.current(runningAppsOverride: self.options.runningAppsOverride)
+                : Activity.recent(runningAppsOverride: self.options.runningAppsOverride)
+        }
         if let targets = options.targets {
             seed(targets)
         } else {
@@ -171,12 +184,51 @@ public final class Scanner: @unchecked Sendable {
         holdParents()
         holdLenders()
         let bundles = shareOut()
-        let items = nodes.compactMap(\.item).filter { $0.size > 0 }
+        var items = nodes.compactMap(\.item).filter { $0.size > 0 }
         let kept = Set(items.map(\.id))
+        var finalStats = snapshot()
+        if options.targets == nil {
+            context.wait()
+            let now = Date()
+            var seen = Set(items.map(\.path))
+            var nextID = nodes.count
+            let allocID = { () -> Int in
+                defer { nextID += 1 }
+                return nextID
+            }
+            let agentScanner = AgentJunkScanner(options: options, support: support, now: now)
+            agentLock.withLock { activeAgentScanner = agentScanner }
+            defer { agentLock.withLock { if activeAgentScanner === agentScanner { activeAgentScanner = nil } } }
+            if let agentResult = agentScanner.run(activity: activity), !cancelled.load(ordering: .relaxed) {
+                finalStats.files += agentResult.stats.files
+                finalStats.directories += agentResult.stats.directories
+                finalStats.unreadable += agentResult.stats.unreadable
+                for var item in agentResult.items where seen.insert(item.path).inserted {
+                    item.id = allocID()
+                    items.append(item)
+                    onEvent(.item(item))
+                }
+            }
+            guard !cancelled.load(ordering: .relaxed) else { return nil }
+            let updaterItems = AgentJunkScanner.scanUpdaterResiduals(
+                home: home,
+                support: support.path,
+                now: now,
+                activity: activity,
+                reader: DirectoryReader(),
+                isCancelled: { self.cancelled.load(ordering: .relaxed) },
+                allocID: allocID,
+                stats: &finalStats,
+                onEvent: onEvent
+            )
+            for item in updaterItems where seen.insert(item.path).inserted {
+                items.append(item)
+            }
+        }
         return ScanResult(
             items: items,
             bundles: bundles.filter { $0.items.allSatisfy(kept.contains) },
-            stats: snapshot(),
+            stats: finalStats,
             skippedFolders: options.includeProtected ? [] : Places.protected.map { home + "/" + $0 }
         )
     }
@@ -254,8 +306,7 @@ public final class Scanner: @unchecked Sendable {
             node.leftover = target.reasons.contains(.leftover)
             let canonicalPath = Self.canonical(target.path)
             if target.kind == .cache {
-                let placeCostly = Places.caches(home: home).first { $0.path == canonicalPath }?.costly ?? false
-                node.costly = placeCostly || access(canonicalPath + "/fuzz", F_OK) == 0 || Identity(canonicalPath + "/fuzz") != nil
+                node.costly = Places.isCostlyCache(path: canonicalPath, home: home)
             } else if target.kind == .xcodeData {
                 node.costly = true
             } else if target.kind == .aiModel {
@@ -509,7 +560,11 @@ public final class Scanner: @unchecked Sendable {
         case .home:
             if name.hasPrefix(".") ? !Places.agentFolders.contains(name) : Places.skippedInHome.contains(name) { return nil }
             if Places.protected.contains(name), !options.includeProtected { return nil }
-        case .normal: break
+        case .normal:
+            let home = Self.canonical(options.home)
+            if path == home + "/.codex/archived_sessions" || path == home + "/.codex/packages/app-server-daemon/releases" {
+                return nil
+            }
         }
         if name == ".git" { return node == nil ? nil : Job(path: path, node: node, mode: .opaque, repository: repository) }
         if Places.isArtifact(name, markers: markers) {

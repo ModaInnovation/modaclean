@@ -2044,6 +2044,190 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(model.pendingTrashResiduals.map(\.id), [first.id, second.id])
     }
 
+    func testDiskDualMetricThresholdAndLocalization() {
+        defer { ModaLocale.shared.preference = .system }
+        let below = Disk(total: 1_000_000_000_000, free: 120_000_000_000, importantFree: 125_000_000_000)
+        XCTAssertEqual(below.purgeableDelta, 5_000_000_000)
+        XCTAssertFalse(below.showsPurgeableCaption)
+        XCTAssertNil(Wording.diskPurgeableCaption(below))
+
+        let above = Disk(total: 1_000_000_000_000, free: 120_000_000_000, importantFree: 138_000_000_000)
+        XCTAssertEqual(above.purgeableDelta, 18_000_000_000)
+        XCTAssertTrue(above.showsPurgeableCaption)
+        ModaLocale.shared.preference = .english
+        XCTAssertTrue(Wording.diskPurgeableCaption(above)?.contains("purgeable") == true)
+        ModaLocale.shared.preference = .chinese
+        XCTAssertTrue(Wording.diskPurgeableCaption(above)?.contains("可清除") == true)
+    }
+
+    func testAgentArchivedSessionsDefaultUncheckedAndSQLiteAdvisoryUnselectable() {
+        let m = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        let archived = Item(
+            id: 1,
+            path: "/Users/demo/.codex/archived_sessions",
+            kind: .agentJunk,
+            label: "Codex Archived Sessions",
+            freed: 920_000_000,
+            size: 920_000_000,
+            files: 48,
+            agent: .codex,
+            verdict: .review,
+            reasons: [.codexArchivedSessions]
+        )
+        let advisory = Item(
+            id: 2,
+            path: "/Users/demo/.codex/thread_history_1.sqlite",
+            kind: .agentJunk,
+            label: "thread_history_1.sqlite",
+            freed: 0,
+            size: 1_450_000_000,
+            files: 3,
+            agent: .codex,
+            verdict: .keep,
+            reasons: [.agentDatabaseAdvisory]
+        )
+        let scratch = Item(
+            id: 3,
+            path: "/Users/demo/Library/Application Support/orca/agy-sessions/demo/brain/conv-01/scratch",
+            kind: .agentJunk,
+            label: "Orca Scratch (conv-01)",
+            freed: 640_000_000,
+            size: 640_000_000,
+            files: 120,
+            agent: .orca,
+            verdict: .safe,
+            reasons: [.agentScratch]
+        )
+
+        m.mode = .devAI
+        m.show(ScanResult(items: [archived, advisory, scratch], bundles: [], stats: ScanStats(), skippedFolders: []), date: Date())
+        XCTAssertFalse(m.isSelected(archived))
+        XCTAssertFalse(m.canSelect(advisory))
+        XCTAssertFalse(m.isSelected(advisory))
+        XCTAssertTrue(m.isSelected(scratch))
+        m.toggle(advisory)
+        XCTAssertFalse(m.isSelected(advisory))
+        m.toggle(archived)
+        XCTAssertTrue(m.isSelected(archived))
+
+        m.mode = .mac
+        m.showMac(MacScanResult(
+            junk: ScanResult(items: [archived, advisory, scratch], bundles: [], stats: ScanStats(), skippedFolders: []),
+            large: ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: ScanStats(),
+            skippedFolders: []
+        ), date: Date())
+        XCTAssertFalse(m.isSelected(archived))
+        XCTAssertFalse(m.canSelect(advisory))
+        XCTAssertFalse(m.isSelected(advisory))
+        XCTAssertTrue(m.isSelected(scratch))
+        XCTAssertEqual(m.selection.map(\.path), [scratch.path])
+    }
+
+    /// Renders 4 sanitized Batch A acceptance screenshots when `MODACLEAN_BATCH_A_RENDER=<dir>` is set.
+    func testRenderBatchAShots() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_BATCH_A_RENDER"] else {
+            throw XCTSkip("MODACLEAN_BATCH_A_RENDER not set")
+        }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        let previousIcon = NSApplication.shared.applicationIconImage
+        defer { NSApplication.shared.applicationIconImage = previousIcon }
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            let iconURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/modaClean.png")
+            if let icon = NSImage(contentsOf: iconURL) {
+                NSApplication.shared.applicationIconImage = icon
+            }
+        }
+        ModaTheme.registerBrandFont()
+        defer { ModaLocale.shared.preference = .system }
+
+        let now = Date()
+        let pastYear = String(Calendar.current.component(.year, from: now) - 1)
+        let devItems: [Item] = [
+            Item(id: 0, path: "/Users/demo/Library/Application Support/orca/agy-sessions/demo/brain/conv-01/scratch", kind: .agentJunk, label: "Orca Scratch (conv-01)", freed: 3_420_000_000, size: 3_420_000_000, files: 840, modified: now.addingTimeInterval(-96 * 3600), agent: .orca, verdict: .safe, reasons: [.agentScratch]),
+            Item(id: 1, path: "/Users/demo/Library/Application Support/orca/agy-sessions/demo/brain/conv-02/.system_generated/tasks/build-trace.log", kind: .agentJunk, label: "Orca Task Log (build-trace.log)", freed: 640_000_000, size: 640_000_000, files: 1, modified: now.addingTimeInterval(-72 * 3600), mainType: "log", agent: .orca, verdict: .safe, reasons: [.agentOversizedLog]),
+            Item(id: 2, path: "/Users/demo/Library/Logs/com.openai.codex/\(pastYear)", kind: .agentJunk, label: "Codex Logs (\(pastYear))", freed: 1_280_000_000, size: 1_280_000_000, files: 215, modified: now.addingTimeInterval(-120 * 3600), agent: .codex, verdict: .safe, reasons: [.codexPastYearLog]),
+            Item(id: 3, path: "/Users/demo/Library/Caches/com.openai.codex/org.sparkle-project.Sparkle", kind: .agentJunk, label: "Codex Sparkle Updater Cache", freed: 490_000_000, size: 490_000_000, files: 14, modified: now.addingTimeInterval(-168 * 3600), agent: .codex, verdict: .safe, reasons: [.agentUpdaterCache]),
+            Item(id: 4, path: "/Users/demo/.codex/packages/app-server-daemon/releases/0.9.9", kind: .agentJunk, label: "Codex Daemon (0.9.9)", freed: 310_000_000, size: 310_000_000, files: 42, modified: now.addingTimeInterval(-240 * 3600), agent: .codex, verdict: .safe, reasons: [.codexOldDaemonRelease]),
+            Item(id: 5, path: "/Users/demo/.codex/archived_sessions", kind: .agentJunk, label: "Codex Archived Sessions", freed: 2_150_000_000, size: 2_150_000_000, files: 186, modified: now.addingTimeInterval(-192 * 3600), agent: .codex, verdict: .review, reasons: [.codexArchivedSessions]),
+            Item(id: 6, path: "/Users/demo/.codex/thread_history_1.sqlite", kind: .agentJunk, label: "thread_history_1.sqlite", freed: 0, size: 1_840_000_000, files: 3, modified: now.addingTimeInterval(-12 * 3600), agent: .codex, verdict: .keep, reasons: [.agentDatabaseAdvisory]),
+            Item(id: 7, path: "/Users/demo/Library/Caches/golangci-lint", kind: .cache, label: "golangci-lint", freed: 890_000_000, size: 890_000_000, files: 3240, modified: now.addingTimeInterval(-72 * 3600), verdict: .safe, reasons: [.regenerable]),
+            Item(id: 8, path: "/Users/demo/Library/Caches/node-gyp", kind: .cache, label: "node-gyp", freed: 540_000_000, size: 540_000_000, files: 1120, modified: now.addingTimeInterval(-72 * 3600), verdict: .safe, reasons: [.regenerable]),
+            Item(id: 9, path: "/Users/demo/.cache/go-mod", kind: .cache, label: "Go modules (.cache)", freed: 2_600_000_000, size: 2_600_000_000, files: 9420, modified: now.addingTimeInterval(-144 * 3600), verdict: .review, reasons: [.costly, .regenerable]),
+            Item(id: 10, path: "/Users/demo/Library/Caches/ms-playwright-go", kind: .cache, label: "Playwright (ms-playwright-go)", freed: 1_120_000_000, size: 1_120_000_000, files: 680, modified: now.addingTimeInterval(-200 * 3600), verdict: .review, reasons: [.costly, .regenerable]),
+        ]
+        let updaterAndMacItems: [Item] = [
+            Item(id: 20, path: "/Users/demo/Library/Application Support/LarkShell/update/update.noindex", kind: .updaterResidual, label: "Feishu / LarkShell Update Cache", freed: 1_420_000_000, size: 1_420_000_000, files: 38, modified: now.addingTimeInterval(-96 * 3600), verdict: .safe, reasons: [.updaterResidual]),
+            Item(id: 21, path: "/Users/demo/Library/Application Support/LarkInternational/update/update_downloading", kind: .updaterResidual, label: "Lark International Downloading Update", freed: 980_000_000, size: 980_000_000, files: 12, modified: now.addingTimeInterval(-120 * 3600), verdict: .safe, reasons: [.updaterResidual]),
+            Item(id: 22, path: "/Users/demo/Library/Application Support/com.docker.install/in_progress", kind: .updaterResidual, label: "Docker Installer Residual", freed: 2_240_000_000, size: 2_240_000_000, files: 4, modified: now.addingTimeInterval(-48 * 3600), verdict: .safe, reasons: [.updaterResidual]),
+            Item(id: 23, path: "/Users/demo/Library/Caches/golangci-lint", kind: .appCache, label: "golangci-lint", freed: 890_000_000, size: 890_000_000, files: 3240, modified: now.addingTimeInterval(-72 * 3600), verdict: .safe, reasons: [.appCache]),
+            Item(id: 24, path: "/Users/demo/Library/Caches/node-gyp", kind: .appCache, label: "node-gyp", freed: 540_000_000, size: 540_000_000, files: 1120, modified: now.addingTimeInterval(-72 * 3600), verdict: .safe, reasons: [.appCache]),
+            Item(id: 25, path: "/Users/demo/Library/Caches/ms-playwright-go", kind: .appCache, label: "ms-playwright-go", freed: 1_120_000_000, size: 1_120_000_000, files: 680, modified: now.addingTimeInterval(-200 * 3600), verdict: .review, reasons: [.costly, .appCache]),
+            Item(id: 26, path: "/Users/demo/.cache/go-mod", kind: .appCache, label: "go-mod (.cache)", freed: 2_600_000_000, size: 2_600_000_000, files: 9420, modified: now.addingTimeInterval(-144 * 3600), verdict: .review, reasons: [.costly, .appCache]),
+        ]
+
+        var stats = ScanStats()
+        stats.files = 18_420
+        stats.directories = 940
+        stats.seconds = 2.4
+
+        let demo = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        let dualDisk = Disk(total: 1_000_000_000_000, free: 184_000_000_000, importantFree: 226_000_000_000)
+
+        // 1. Overview with dual-metric available space caption (EN Light)
+        ModaLocale.shared.preference = .english
+        demo.mode = .devAI
+        demo.page = .overview
+        demo.show(ScanResult(items: devItems, bundles: [], stats: stats, skippedFolders: []), date: now)
+        demo.disk = dualDisk
+        try await render(MainView(model: demo), false, "\(directory)/01-overview-dual-metric-en-light.png", AppController.windowSize)
+
+        // 2. AI / Coding Agent junk section (EN Dark) with read-only SQLite advisory selected for inspection
+        demo.mode = .mac
+        demo.page = .macJunk
+        demo.showMac(MacScanResult(
+            junk: ScanResult(items: Array(devItems.prefix(7)), bundles: [], stats: stats, skippedFolders: []),
+            large: ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: stats,
+            skippedFolders: []
+        ), date: now)
+        demo.disk = dualDisk
+        demo.focused = devItems[6].path
+        try await render(MainView(model: demo), true, "\(directory)/02-agent-junk-section-en-dark.png", AppController.windowSize)
+
+        // 3. Lark / Docker updater residuals + new developer caches (ZH Light)
+        ModaLocale.shared.preference = .chinese
+        demo.mode = .mac
+        demo.page = .macJunk
+        demo.showMac(MacScanResult(
+            junk: ScanResult(items: updaterAndMacItems, bundles: [], stats: stats, skippedFolders: []),
+            large: ScanResult(items: [], bundles: [], stats: ScanStats(), skippedFolders: []),
+            trashUnreadable: false,
+            stats: stats,
+            skippedFolders: []
+        ), date: now)
+        demo.disk = dualDisk
+        demo.focused = updaterAndMacItems[0].path
+        try await render(MainView(model: demo), false, "\(directory)/03-updater-residuals-dev-caches-zh-light.png", AppController.windowSize)
+
+        // 4. Plan confirmation sheet showing opt-in archived_sessions Trash-only handling + .cache/go-mod (EN Light)
+        ModaLocale.shared.preference = .english
+        demo.mode = .devAI
+        demo.page = .verdict(.safe)
+        demo.show(ScanResult(items: devItems + Array(updaterAndMacItems.prefix(3)), bundles: [], stats: stats, skippedFolders: []), date: now)
+        demo.disk = dualDisk
+        demo.toggle(devItems[5]) // opt-in archived_sessions
+        demo.toggle(devItems[9]) // opt-in .cache/go-mod
+        try await render(PlanSheet(plan: .clean, model: demo), false, "\(directory)/04-plan-confirmation-en-light.png", nil)
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

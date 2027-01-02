@@ -42,11 +42,14 @@ enum Places {
     private static let lmStudioRoots = [".lmstudio/models", ".cache/lm-studio/models"]
     private static let ollamaModelsRoot = ".ollama/models"
     private static let pytorchHubRoot = ".cache/torch/hub"
+    static let playwrightRoots = ["Library/Caches", ".cache"]
+    static let playwrightPrefix = "ms-playwright"
 
     static func caches(home: String) -> [Cache] {
         [
             Cache(path: "Library/Caches/go-build", label: "Go"),
             Cache(path: "go/pkg/mod", label: "Go modules", costly: true),
+            Cache(path: ".cache/go-mod", label: "Go modules (.cache)", costly: true),
             Cache(path: ".bun/install/cache", label: "Bun"),
             Cache(path: ".npm/_cacache", label: "npm"),
             Cache(path: "Library/pnpm/store", label: "pnpm", costly: true),
@@ -61,9 +64,33 @@ enum Places {
             Cache(path: "Library/Caches/Homebrew", label: "Homebrew"),
             Cache(path: "Library/Caches/CocoaPods", label: "CocoaPods"),
             Cache(path: "Library/Caches/org.swift.swiftpm", label: "Swift packages"),
+            Cache(path: "Library/Caches/golangci-lint", label: "golangci-lint"),
+            Cache(path: "Library/Caches/node-gyp", label: "node-gyp"),
             Cache(path: "Library/Developer/Xcode/DerivedData", label: "Xcode DerivedData"),
             Cache(path: "Library/Caches/ms-playwright", label: "Playwright browsers", costly: true),
         ].map { Cache(path: home + "/" + $0.path, label: $0.label, costly: $0.costly) }
+    }
+
+    static func isPlaywrightCache(path: String, home: String) -> Bool {
+        let cleanHome = Scanner.canonical(home)
+        for relative in playwrightRoots {
+            let root = cleanHome + "/" + relative
+            if let parts = relativeComponents(of: path, under: root),
+               parts.count == 1,
+               parts[0].hasPrefix(playwrightPrefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isCostlyCache(path: String, home: String) -> Bool {
+        let canonical = Scanner.canonical(path)
+        let cleanHome = Scanner.canonical(home)
+        if isPlaywrightCache(path: canonical, home: cleanHome) { return true }
+        let matched = caches(home: cleanHome).first { Scanner.canonical($0.path) == canonical }
+        guard let cache = matched else { return false }
+        return cache.costly || access(canonical + "/fuzz", F_OK) == 0 || Identity(canonical + "/fuzz") != nil
     }
 
     static func huggingFaceDisplayName(_ name: String) -> String? {
@@ -122,6 +149,16 @@ enum Places {
                   let id = Identity(path), !id.isSymlink, id.isDirectory, id.device == homeDevice,
                   Scanner.canonical(path) == path else { continue }
             append(Entry(path: path, label: cache.label, kind: .cache, costly: cache.costly))
+        }
+
+        // Discover `ms-playwright*` siblings (e.g. `ms-playwright-go`) under Library/Caches and .cache.
+        // `seen` prevents double-counting `Library/Caches/ms-playwright`.
+        for relative in playwrightRoots {
+            guard let root = safeDir(relative) else { continue }
+            for child in childEntries(in: root) where child.isDir && child.name.hasPrefix(playwrightPrefix) {
+                let label = child.name == playwrightPrefix ? "Playwright browsers" : "Playwright (\(child.name))"
+                append(Entry(path: child.path, label: label, kind: .cache, costly: true))
+            }
         }
 
         for spec in xcodeSingleRoots {
@@ -195,7 +232,7 @@ enum Places {
         let cleanHome = Scanner.canonical(home)
         switch kind {
         case .cache:
-            return isDirectory && caches(home: cleanHome).contains { $0.path == path }
+            return isDirectory && (caches(home: cleanHome).contains { $0.path == path } || isPlaywrightCache(path: path, home: cleanHome))
         case .xcodeData:
             guard isDirectory else { return false }
             if xcodeSingleRoots.contains(where: { cleanHome + "/" + $0.relative == path }) { return true }

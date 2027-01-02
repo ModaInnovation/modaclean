@@ -17,7 +17,7 @@ extension CleanModel {
         var scanOptions = options
         scanOptions.includeProtected = includesProtected
         let inbox = devInbox
-        let scanner = CleanCore.Scanner(options: scanOptions) { inbox.add($0) }
+        let scanner = CleanCore.Scanner(options: scanOptions, support: support) { inbox.add($0) }
         devScanner = scanner
         Task { [weak self] in
             if streaming { await self?.devIndex.replace([:]) }

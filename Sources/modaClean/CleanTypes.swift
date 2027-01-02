@@ -221,13 +221,35 @@ struct MapBlock: Identifiable, Sendable {
 }
 
 struct Disk: Equatable, Sendable {
-    var total: Int64 = 0
-    var free: Int64 = 0
+    static let purgeableNoticeThreshold: Int64 = 5_000_000_000
 
-    static func current() -> Disk {
-        let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]
-        guard let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: keys) else { return Disk() }
-        return Disk(total: Int64(values.volumeTotalCapacity ?? 0), free: Int64(values.volumeAvailableCapacity ?? 0))
+    var total: Int64 = 0
+    /// Immediately available capacity (`volumeAvailableCapacityKey`).
+    var free: Int64 = 0
+    /// Available capacity including system-purgeable space (`volumeAvailableCapacityForImportantUsageKey`).
+    var importantFree: Int64? = nil
+
+    var purgeableDelta: Int64 {
+        guard let importantFree else { return 0 }
+        return max(0, importantFree - free)
+    }
+
+    var showsPurgeableCaption: Bool {
+        purgeableDelta > Self.purgeableNoticeThreshold
+    }
+
+    static func current(at url: URL = URL(fileURLWithPath: NSHomeDirectory())) -> Disk {
+        let keys: Set<URLResourceKey> = [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+        ]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return Disk() }
+        return Disk(
+            total: Int64(values.volumeTotalCapacity ?? 0),
+            free: Int64(values.volumeAvailableCapacity ?? 0),
+            importantFree: values.volumeAvailableCapacityForImportantUsage
+        )
     }
 }
 
