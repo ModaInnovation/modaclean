@@ -826,10 +826,9 @@ public final class AgentJunkScanner: @unchecked Sendable {
                         result.freed += entry.allocated
                     }
                 case .other:
-                    let otherPath = current.path + "/" + name
-                    if Identity(otherPath)?.isSymlink == true {
-                        result.hasSymlinkEscape = true
-                    }
+                    // Benign intra-tree relative symlinks (e.g. Apple .framework Versions/Current -> A,
+                    // scratch node_modules/.bin/*) are never followed by DirectoryReader and move atomically
+                    // at the root via trashItem. Ancestor/root/subdir symlinks remain strictly rejected.
                     if SafetyPolicy.hasDeniedAgentExtension(name, allowArchivedJSONL: allowArchivedJSONL) {
                         result.containsDeniedExtension = true
                     }

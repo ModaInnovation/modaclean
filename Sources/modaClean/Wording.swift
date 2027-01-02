@@ -148,7 +148,28 @@ enum Wording {
 
     private static func title(_ kind: Kind, _ path: String, _ label: String) -> String {
         switch kind {
-        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem, .app, .appData, .agentJunk, .updaterResidual:
+        case .temporary, .worktree, .cache, .xcodeData, .aiModel, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem, .largeFile, .folderItem, .app, .appData:
+            return label
+        case .updaterResidual:
+            if path.hasSuffix("/LarkShell/update/update.noindex") { return tr("飞书更新缓存", "Feishu / LarkShell Update Cache") }
+            if path.hasSuffix("/LarkShell/update/update_downloading") { return tr("飞书下载中更新", "Feishu / LarkShell Downloading Update") }
+            if path.hasSuffix("/LarkInternational/update/update.noindex") { return tr("Lark 国际版更新缓存", "Lark International Update Cache") }
+            if path.hasSuffix("/LarkInternational/update/update_downloading") { return tr("Lark 国际版下载中更新", "Lark International Downloading Update") }
+            if path.hasSuffix("/com.docker.install/in_progress") { return tr("Docker 安装器残留", "Docker Installer Residual") }
+            return label
+        case .agentJunk:
+            if label == "Codex Archived Sessions" { return tr("Codex 已归档会话", "Codex Archived Sessions") }
+            if label == "Codex Sparkle Updater Cache" { return tr("Codex Sparkle 更新缓存", "Codex Sparkle Updater Cache") }
+            let prefixMap: [(String, String)] = [
+                ("Codex Logs (", "Codex 日志 ("),
+                ("Codex Daemon (", "Codex 守护进程 ("),
+                ("Orca Scratch (", "Orca 临时目录 ("),
+                ("Orca Task Log (", "Orca 任务日志 ("),
+                ("Orca Step Output (", "Orca 步骤输出 ("),
+            ]
+            for (enPrefix, zhPrefix) in prefixMap where label.hasPrefix(enPrefix) {
+                return tr(zhPrefix + label.dropFirst(enPrefix.count), label)
+            }
             return label
         case .browserClone:
             return label.split(separator: ".").last.map(String.init) ?? label
@@ -495,7 +516,7 @@ enum Wording {
         case .recentlyModifiedAgent(let hours): tr("近 \(hours) 小时内有写入，已暂缓清理", "Modified within the last \(hours) hours — deferred for safety")
         case .recentlyModifiedUpdater(let hours): tr("近 \(hours) 小时内有更新写入，已暂缓清理", "Updated within the last \(hours) hours — deferred for safety")
         case .agentDatabaseAdvisory: tr("Codex 历史数据库体积较大（含 WAL/SHM），仅只读提醒，永远不会进入清理计划", "Large Codex SQLite database (incl. WAL/SHM). Read-only advisory; never added to cleanup plans")
-        case .codexArchivedSessions: tr("已归档会话目录（默认不选，唯一允许 .jsonl 的手动确认项，仅移至废纸篓可恢复）", "Archived sessions folder (unchecked by default; sole opt-in .jsonl exception, Trash-only & recoverable)")
+        case .codexArchivedSessions: tr("已归档会话目录（默认不选，唯一允许 .jsonl 的手动确认项，仅移至废纸篓可恢复，受 48 小时写入保护；.db/.sqlite 永远禁止清理）", "Archived sessions folder (unchecked by default; sole opt-in .jsonl exception, Trash-only & recoverable, 48h write guard; .db/.sqlite remain forbidden everywhere)")
         case .agentScratch: tr("代理会话临时目录（超过 48 小时无写入，且不含数据库或会话日志），移至废纸篓", "Agent scratch directory (idle > 48h, no database or session files) — moves to Trash")
         case .agentOversizedLog: tr("超过 50 MB 且 48 小时未写入的工具输出日志，移至废纸篓", "Oversized tool output log (> 50 MB, idle > 48h) — moves to Trash")
         case .codexPastYearLog: tr("往年 Codex 日志目录（即使 Codex 运行中也可移至废纸篓）", "Past-year Codex log directory (moves to Trash even while Codex is running)")

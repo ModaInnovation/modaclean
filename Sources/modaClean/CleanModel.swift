@@ -543,6 +543,7 @@ final class CleanModel {
     // MARK: - Selection
 
     func isSelected(_ item: Item) -> Bool {
+        if item.isReadOnlyAdvisory { return false }
         // Same caches as System Junk, but nothing here is picked for you.
         if page == .apps { return canSelect(item) && appsIncluded.contains(item.path) }
         // Custom Folder items are never auto-selected (including nested safe artifacts/worktrees).

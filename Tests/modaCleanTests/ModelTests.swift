@@ -2123,6 +2123,27 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(m.isSelected(advisory))
         XCTAssertTrue(m.isSelected(scratch))
         XCTAssertEqual(m.selection.map(\.path), [scratch.path])
+
+        // Defense-in-depth: even a forged `.safe` advisory item must return false from `isSelected`.
+        var forgedAdvisory = advisory
+        forgedAdvisory.verdict = .safe
+        XCTAssertFalse(m.isSelected(forgedAdvisory))
+
+        // Verify Chinese localization of updater residual and agent junk display titles.
+        defer { ModaLocale.shared.preference = .system }
+        let dockerItem = Item(id: 4, path: "/Users/demo/Library/Application Support/com.docker.install/in_progress", kind: .updaterResidual, label: "Docker Installer Residual", verdict: .safe, reasons: [.updaterResidual])
+        let larkShellItem = Item(id: 5, path: "/Users/demo/Library/Application Support/LarkShell/update/update.noindex", kind: .updaterResidual, label: "Feishu / LarkShell Update Cache", verdict: .safe, reasons: [.updaterResidual])
+        let larkIntlItem = Item(id: 6, path: "/Users/demo/Library/Application Support/LarkInternational/update/update_downloading", kind: .updaterResidual, label: "Lark International Downloading Update", verdict: .safe, reasons: [.updaterResidual])
+        ModaLocale.shared.preference = .chinese
+        XCTAssertEqual(Wording.title(dockerItem), "Docker 安装器残留")
+        XCTAssertEqual(Wording.title(larkShellItem), "飞书更新缓存")
+        XCTAssertEqual(Wording.title(larkIntlItem), "Lark 国际版下载中更新")
+        XCTAssertEqual(Wording.title(archived), "Codex 已归档会话")
+        XCTAssertEqual(Wording.title(scratch), "Orca 临时目录 (conv-01)")
+        ModaLocale.shared.preference = .english
+        XCTAssertEqual(Wording.title(dockerItem), "Docker Installer Residual")
+        XCTAssertEqual(Wording.title(larkShellItem), "Feishu / LarkShell Update Cache")
+        XCTAssertEqual(Wording.title(larkIntlItem), "Lark International Downloading Update")
     }
 
     /// Renders 4 sanitized Batch A acceptance screenshots when `MODACLEAN_BATCH_A_RENDER=<dir>` is set.

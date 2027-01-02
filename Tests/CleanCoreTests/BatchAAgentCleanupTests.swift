@@ -29,10 +29,12 @@ final class BatchAAgentCleanupTests: Fixture {
     }
 
     private func setMtimeRecursive(_ target: URL, to date: Date) throws {
-        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: target.path)
+        let sec = Int(date.timeIntervalSince1970)
+        var times = [timespec(tv_sec: sec, tv_nsec: 0), timespec(tv_sec: sec, tv_nsec: 0)]
+        utimensat(AT_FDCWD, target.path, &times, AT_SYMLINK_NOFOLLOW)
         guard let enumerator = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil) else { return }
         for case let child as URL in enumerator {
-            try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: child.path)
+            utimensat(AT_FDCWD, child.path, &times, AT_SYMLINK_NOFOLLOW)
         }
     }
 
@@ -403,9 +405,12 @@ final class BatchAAgentCleanupTests: Fixture {
         forgedAdvisory.verdict = .safe
         XCTAssertEqual(makeCleaner().clean([forgedAdvisory]), [.skipped(.notAllowed)])
 
-        // LargeFileScanner must never leak thread_history_*.sqlite or .jsonl under ~/.codex.
+        // LargeFileScanner must never leak thread_history_*.sqlite, .jsonl, archived_sessions, or daemon releases under ~/.codex.
+        try writeDated("home/.codex/archived_sessions/old-payload.bin", big, hoursAgo: 200)
         let large = try XCTUnwrap(LargeFileScanner(options: opts, support: support).run())
         XCTAssertFalse(large.items.contains { $0.path.contains("/.codex/") && $0.label.hasSuffix(".sqlite") })
+        XCTAssertFalse(large.items.contains { $0.path.contains("/.codex/packages/app-server-daemon/releases/") })
+        XCTAssertFalse(large.items.contains { $0.path.contains("/.codex/archived_sessions/") })
 
         // MacJunkScanner deduplicates Codex Sparkle cache & past-year logs cleanly.
         let macJunk = try XCTUnwrap(MacJunkScanner(options: opts, support: support).run()).result
@@ -424,6 +429,62 @@ final class BatchAAgentCleanupTests: Fixture {
         try FileManager.default.removeItem(at: url("home/.codex/packages/app-server-daemon/releases/0.10.0"))
         try FileManager.default.removeItem(at: url("home/.codex/packages/app-server-daemon/releases/0.2.0"))
         XCTAssertEqual(makeCleaner().clean([oldRelease]), [.skipped(.changed)])
+    }
+
+    func testInternalFrameworkSymlinksInsideUpdaterSparkleAndScratchAreScannedAndTrashed() throws {
+        let fm = FileManager.default
+        let payload = Data(repeating: 0x5A, count: 16_384)
+
+        // 1. LarkShell/update/update.noindex with standard macOS .framework relative symlinks.
+        let larkRoot = "home/Library/Application Support/LarkShell/update/update.noindex"
+        let larkFw = url("\(larkRoot)/Demo.app/Contents/Frameworks/Electron Framework.framework")
+        try writeDated("\(larkRoot)/Demo.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/info.bin", payload, hoursAgo: 72)
+        try fm.createSymbolicLink(atPath: larkFw.appendingPathComponent("Versions/Current").path, withDestinationPath: "A")
+        try fm.createSymbolicLink(atPath: larkFw.appendingPathComponent("Resources").path, withDestinationPath: "Versions/Current/Resources")
+        try setMtimeRecursive(url(larkRoot), to: Date(timeIntervalSinceNow: -72 * 3600))
+
+        // 2. Codex org.sparkle-project.Sparkle with standard .framework relative symlinks + dangling internal symlink.
+        let sparkleRoot = "home/Library/Caches/com.openai.codex/org.sparkle-project.Sparkle"
+        let sparkleFw = url("\(sparkleRoot)/Codex.app/Contents/Frameworks/Sparkle.framework")
+        try writeDated("\(sparkleRoot)/Codex.app/Contents/Frameworks/Sparkle.framework/Versions/A/Resources/Sparkle.bin", payload, hoursAgo: 72)
+        try fm.createSymbolicLink(atPath: sparkleFw.appendingPathComponent("Versions/Current").path, withDestinationPath: "A")
+        try fm.createSymbolicLink(atPath: sparkleFw.appendingPathComponent("Resources").path, withDestinationPath: "Versions/Current/Resources")
+        try fm.createSymbolicLink(atPath: sparkleFw.appendingPathComponent("BrokenRef").path, withDestinationPath: "Versions/Missing/Ref")
+        try setMtimeRecursive(url(sparkleRoot), to: Date(timeIntervalSinceNow: -72 * 3600))
+
+        // 3. Orca scratch directory with benign node_modules/.bin symlink.
+        let scratchRoot = "home/Library/Application Support/orca/agy-sessions/s1/brain/c1/scratch"
+        try writeDated("\(scratchRoot)/node_modules/tool/bin.js", payload, hoursAgo: 72)
+        try fm.createDirectory(at: url("\(scratchRoot)/node_modules/.bin"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: url("\(scratchRoot)/node_modules/.bin/tool").path, withDestinationPath: "../tool/bin.js")
+        try setMtimeRecursive(url(scratchRoot), to: Date(timeIntervalSinceNow: -72 * 3600))
+
+        // 4. Ancestor/target-root symlink remains strictly blocked.
+        let external = root.appendingPathComponent("outside-fw")
+        try fm.createDirectory(at: external, withIntermediateDirectories: true)
+        let intlUpdate = url("home/Library/Application Support/LarkInternational/update")
+        try fm.createDirectory(at: intlUpdate, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: intlUpdate.appendingPathComponent("update.noindex"), withDestinationURL: external)
+
+        var opts = options
+        opts.runningAppsOverride = []
+        let macJunk = try XCTUnwrap(MacJunkScanner(options: opts, support: support).run()).result
+        let larkItem = try XCTUnwrap(macJunk.items.first { $0.path == url(larkRoot).path })
+        let sparkleItem = try XCTUnwrap(macJunk.items.first { $0.path == url(sparkleRoot).path })
+        let scratchItem = try XCTUnwrap(macJunk.items.first { $0.path == url(scratchRoot).path })
+        XCTAssertEqual(larkItem.verdict, .safe)
+        XCTAssertEqual(sparkleItem.verdict, .safe)
+        XCTAssertEqual(scratchItem.verdict, .safe)
+        XCTAssertFalse(macJunk.items.contains { $0.path.hasSuffix("LarkInternational/update/update.noindex") })
+
+        let c = makeCleaner(runningApps: [])
+        for item in [larkItem, sparkleItem, scratchItem] {
+            guard case .done(let rec)? = c.clean([item]).first else {
+                return XCTFail("expected Trash move for \(item.path)")
+            }
+            XCTAssertEqual(rec.method, .trashed)
+            XCTAssertFalse(fm.fileExists(atPath: item.path))
+        }
     }
 
     func testCodexSingleDaemonReleaseEmitsNothing() throws {

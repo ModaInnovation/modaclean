@@ -137,6 +137,10 @@ public final class LargeFileScanner: @unchecked Sendable {
                     if SafetyPolicy.isPackageName(name) { return }
                     let childPath = current.path + "/" + name
                     if childPath == support || childPath == rescuedPath { return }
+                    if childPath == home + "/.codex/archived_sessions"
+                        || childPath == home + "/.codex/packages/app-server-daemon/releases" {
+                        return
+                    }
                     if SafetyPolicy.isDeniedPath(childPath, home: home, support: support) { return }
                     nextDirs.append((childPath, false, entry.children))
                 case .file:

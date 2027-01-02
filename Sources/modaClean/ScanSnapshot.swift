@@ -164,7 +164,12 @@ enum ScanSnapshot {
         let junkSummary = Summary(count: junkList.count, freed: junkList.reduce(0) { $0 + $1.freed })
         let largeSummary = Summary(count: largeItems.count, freed: largeItems.reduce(0) { $0 + $1.size })
         let text = query.trimmingCharacters(in: .whitespaces)
-        let filtered = junkList.filter { text.isEmpty || $0.path.localizedCaseInsensitiveContains(text) || $0.label.localizedCaseInsensitiveContains(text) }
+        let filtered = junkList.filter {
+            text.isEmpty
+                || $0.path.localizedCaseInsensitiveContains(text)
+                || $0.label.localizedCaseInsensitiveContains(text)
+                || Wording.title($0).localizedCaseInsensitiveContains(text)
+        }
         let grouped = Dictionary(grouping: filtered, by: \.kind)
         let kindOrder: [Kind] = [.agentJunk, .updaterResidual, .appCache, .browserCache, .appLog, .oldInstaller, .trashItem]
         let groups = kindOrder.compactMap { kind -> Group? in
