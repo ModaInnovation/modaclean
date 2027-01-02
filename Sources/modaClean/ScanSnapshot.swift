@@ -9,6 +9,9 @@ struct DevViewSnapshot: Sendable {
     var overview: [MapBlock]
     var map: [MapBlock]
     var summaries: [Verdict: Summary]
+    var sectionZombieCount: Int = 0
+    var totalZombieCount: Int = 0
+    var totalZombieFreed: Int64 = 0
 }
 
 /// Immutable Mac junk view state produced off the main thread.
@@ -63,6 +66,8 @@ enum ScanSnapshot {
         result: ScanResult?,
         query: String,
         section: Verdict,
+        filter: DevItemFilter = .all,
+        sort: DevItemSort = .largest,
         smallSize: Int64 = smallSize,
         includeItems: Bool = true
     ) -> DevViewSnapshot {
@@ -77,6 +82,8 @@ enum ScanSnapshot {
         shown.reserveCapacity(items.count)
         var byVerdict: [Verdict: [Item]] = [:]
         byVerdict.reserveCapacity(Verdict.allCases.count)
+        var totalZombieCount = 0
+        var totalZombieItems: [Item] = []
         for item in items.values {
             if let parent = item.parent, byID[parent]?.verdict == .safe {
                 covered.insert(item.path)
@@ -85,6 +92,10 @@ enum ScanSnapshot {
             guard let verdict = item.verdict else { continue }
             shown.append(item)
             byVerdict[verdict, default: []].append(item)
+            if item.isZombieWorktree {
+                totalZombieCount += 1
+                totalZombieItems.append(item)
+            }
         }
 
         var summaries: [Verdict: Summary] = [:]
@@ -95,14 +106,17 @@ enum ScanSnapshot {
 
         let text = query.trimmingCharacters(in: .whitespaces)
         let sectionItems = byVerdict[section] ?? []
+        let sectionZombieCount = sectionItems.reduce(0) { $0 + ($1.isZombieWorktree ? 1 : 0) }
+        let modeFiltered: [Item] = filter == .zombieWorktrees ? sectionItems.filter(\.isZombieWorktree) : sectionItems
         let filtered: [Item]
         if text.isEmpty {
-            filtered = sectionItems
+            filtered = modeFiltered
         } else {
-            filtered = sectionItems.filter {
+            filtered = modeFiltered.filter {
                 $0.path.localizedCaseInsensitiveContains(text)
                     || $0.label.localizedCaseInsensitiveContains(text)
                     || Wording.title($0).localizedCaseInsensitiveContains(text)
+                    || ($0.zombieWorktree.map { Wording.zombieBadge(compact: false).localizedCaseInsensitiveContains(text) || Wording.zombieShortReason($0).localizedCaseInsensitiveContains(text) } ?? false)
             }
         }
 
@@ -112,15 +126,20 @@ enum ScanSnapshot {
         let groups = byKind.map { kind, list in
             let order = list.indices.sorted { left, right in
                 let a = list[left], b = list[right]
+                if sort == .zombieFirst, a.isZombieWorktree != b.isZombieWorktree {
+                    return a.isZombieWorktree
+                }
                 let am = a.isReadOnlyAdvisory ? a.size : a.freed
                 let bm = b.isReadOnlyAdvisory ? b.size : b.freed
                 return am == bm ? a.path > b.path : am > bm
             }
+            let hasZombie = list.contains(where: \.isZombieWorktree)
             let small = order.firstIndex {
                 let item = list[$0]
                 return (item.isReadOnlyAdvisory ? item.size : item.freed) < smallSize
             } ?? order.count
-            let cut = order.count - max(small, 3) < 3 || !text.isEmpty ? order.count : max(small, 3)
+            let unfold = !text.isEmpty || filter == .zombieWorktrees || (sort == .zombieFirst && hasZombie)
+            let cut = order.count - max(small, 3) < 3 || unfold ? order.count : max(small, 3)
             var main: [Item] = []
             var smallItems: [Item] = []
             main.reserveCapacity(cut)
@@ -134,6 +153,11 @@ enum ScanSnapshot {
                 freed: reclaimableDev(list, result: result, simple: simple)
             )
         }.sorted { lhs, rhs in
+            if sort == .zombieFirst {
+                let lZombie = (lhs.main + lhs.small).contains(where: \.isZombieWorktree)
+                let rZombie = (rhs.main + rhs.small).contains(where: \.isZombieWorktree)
+                if lZombie != rZombie { return lZombie }
+            }
             if lhs.freed != rhs.freed { return lhs.freed > rhs.freed }
             let lSize = (lhs.main + lhs.small).reduce(Int64(0)) { $0 + ($1.isReadOnlyAdvisory ? $1.size : $1.freed) }
             let rSize = (rhs.main + rhs.small).reduce(Int64(0)) { $0 + ($1.isReadOnlyAdvisory ? $1.size : $1.freed) }
@@ -150,7 +174,10 @@ enum ScanSnapshot {
             groups: groups,
             overview: overview,
             map: map,
-            summaries: summaries
+            summaries: summaries,
+            sectionZombieCount: sectionZombieCount,
+            totalZombieCount: totalZombieCount,
+            totalZombieFreed: reclaimableDev(totalZombieItems, result: result, simple: simple)
         )
     }
 
@@ -306,7 +333,7 @@ actor DevItemIndex {
         for item in incoming { items[item.path] = item }
     }
 
-    func snapshot(result: ScanResult?, query: String, section: Verdict) -> DevViewSnapshot {
-        ScanSnapshot.dev(items: items, result: result, query: query, section: section)
+    func snapshot(result: ScanResult?, query: String, section: Verdict, filter: DevItemFilter = .all, sort: DevItemSort = .largest) -> DevViewSnapshot {
+        ScanSnapshot.dev(items: items, result: result, query: query, section: section, filter: filter, sort: sort)
     }
 }

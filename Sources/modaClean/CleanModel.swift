@@ -64,6 +64,8 @@ final class CleanModel {
     }
 
     var query = "" { didSet { if query != oldValue { rebuildDev() } } }
+    var devFilter: DevItemFilter = .all { didSet { if devFilter != oldValue { rebuildDev() } } }
+    var devSort: DevItemSort = .largest { didSet { if devSort != oldValue { rebuildDev() } } }
     var macJunkQuery = "" { didSet { if macJunkQuery != oldValue { rebuildMac() } } }
     var largeQuery = "" { didSet { if largeQuery != oldValue { rebuildLargeFiles() } } }
     var largeSizeFilter: LargeSizeFilter = .mb100 { didSet { if largeSizeFilter != oldValue { rebuildLargeFiles() } } }
@@ -102,6 +104,9 @@ final class CleanModel {
     var devStats = ScanStats()
     var devScanning = false
     var devScannedAt: Date?
+    var devZombieCount = 0
+    var devTotalZombieCount = 0
+    var devTotalZombieFreed: Int64 = 0
 
     // MARK: - Mac Mode State
 
@@ -661,6 +666,19 @@ final class CleanModel {
         let left = space.current
         guard space.leave() else { return }
         focused = left
+    }
+
+    func openZombieWorktrees() {
+        let zombies = devItems.values.filter { $0.isZombieWorktree && !devCovered.contains($0.path) }
+        guard let target = Verdict.allCases.first(where: { verdict in zombies.contains { $0.verdict == verdict } }) else {
+            return
+        }
+        mode = .devAI
+        section = target
+        devFilter = .zombieWorktrees
+        devSort = .zombieFirst
+        query = ""
+        expanded.insert(.worktree)
     }
 
     func open(_ tile: MapTile) {

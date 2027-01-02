@@ -137,6 +137,53 @@ enum Wording {
         }
     }
 
+    static func devSort(_ sort: DevItemSort) -> String {
+        switch sort {
+        case .largest: tr("最大优先", "Largest")
+        case .zombieFirst: tr("僵尸工作树优先", "Zombie worktrees first")
+        }
+    }
+
+    static func zombieBadge(compact: Bool = true) -> String {
+        if compact {
+            return tr("已合入 / 僵尸工作树", "Merged / Zombie")
+        }
+        return tr("已合入 / 僵尸工作树", "Merged / Zombie Worktree")
+    }
+
+    static func zombieShortReason(_ reason: ZombieWorktreeReason) -> String {
+        switch reason {
+        case .upstreamGone:
+            tr("干净 · 上游分支已删除 [gone]", "Clean · upstream [gone]")
+        case .staleDetachedHead(let days):
+            tr("干净 · 游离 HEAD 已闲置 \(days) 天", "Clean · detached HEAD stale \(days)d")
+        }
+    }
+
+    static func zombieStatusFact(_ reason: ZombieWorktreeReason) -> String {
+        switch reason {
+        case .upstreamGone:
+            tr("上游分支 [gone]", "Upstream [gone]")
+        case .staleDetachedHead(let days):
+            tr("游离 HEAD（\(days) 天未动）", "Detached HEAD (\(days)d stale)")
+        }
+    }
+
+    static func zombieDetailExplanation(_ reason: ZombieWorktreeReason) -> String {
+        switch reason {
+        case .upstreamGone:
+            tr(
+                "工作区干净（无未提交改动、未跟踪文件、未推送提交或暂存），且上游追踪分支已删除（[gone]）。可安全解除工作树关联并移至废纸篓。",
+                "Clean working tree (no uncommitted changes, untracked files, unpushed commits, or stashes) and upstream tracking branch is [gone]. Safe to detach and move to Trash."
+            )
+        case .staleDetachedHead(let days):
+            tr(
+                "工作区干净（无未提交改动、未跟踪文件、未推送提交或暂存），且处于游离 HEAD 状态已闲置 \(days) 天（超过 14 天）。可安全解除工作树关联并移至废纸篓。",
+                "Clean working tree (no uncommitted changes, untracked files, unpushed commits, or stashes) with detached HEAD untouched for \(days) days (> 14 days). Safe to detach and move to Trash."
+            )
+        }
+    }
+
     static func title(_ item: Item) -> String { title(item.kind, item.path, item.label) }
     static func title(_ record: CleanRecord) -> String { title(record.kind, record.path, record.label) }
     static func customTitle(_ item: Item) -> String {
@@ -241,7 +288,11 @@ enum Wording {
                     item.modified.map { tr("\(ago($0))改过", "changed \(ago($0))") }].compactMap { $0 }.joined(separator: " · ")
         case .temporary, .worktree:
             let source = item.repositories.first?.remote?.split(separator: "/").last.map(String.init)
-            let why = item.reasons.first.map(reason)
+            let why: String? = if item.kind == .worktree, let zombie = item.zombieWorktree {
+                zombieShortReason(zombie)
+            } else {
+                item.reasons.first.map(reason)
+            }
             return [source == item.label ? nil : source, why].compactMap { $0 }.joined(separator: " · ")
         }
     }
@@ -539,6 +590,21 @@ enum Wording {
         case .volumes: tr("数据卷", "Local Volumes")
         case .buildCache: tr("构建缓存", "Build Cache")
         }
+    }
+
+    static func dockerVolumeSize(_ bytes: Int64?, complete: Bool = true) -> String {
+        guard let bytes else { return tr("体积未知", "Size unknown") }
+        let formatted = size(bytes)
+        return complete ? formatted : "≈ \(formatted)"
+    }
+
+    static func dockerNamedVolumePreview(_ volumes: [DockerDanglingVolume], limit: Int = 6) -> String {
+        let head = volumes.prefix(limit).map(\.name).joined(separator: ", ")
+        let remaining = volumes.count - min(volumes.count, limit)
+        if remaining > 0 {
+            return head + tr(" 等 \(volumes.count) 个", " and \(remaining) more")
+        }
+        return head
     }
 
     static func dockerStatusTitle(_ status: DockerInventory.Status) -> String {

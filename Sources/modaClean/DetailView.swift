@@ -74,6 +74,10 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 5) {
             SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? .inUse, size: 44).padding(.bottom, 5)
             Text(Wording.title(item)).font(.system(size: 16, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            if item.isZombieWorktree {
+                ZombieWorktreeBadge(compact: false)
+                    .padding(.vertical, 1)
+            }
             Text(Wording.kind(item.kind)).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet)
             Text(Wording.path(item.path)).font(.system(size: 11, design: .monospaced)).foregroundStyle(ModaTheme.quiet).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
@@ -86,6 +90,19 @@ struct DetailView: View {
             : (item.kind == .trashItem && verdict == .keep ? Wording.subtitle(item) : verdict.title)
         return VStack(alignment: .leading, spacing: 9) {
             Label(title, systemImage: item.isReadOnlyAdvisory ? "info.circle" : verdict.symbol).font(.system(size: 13, weight: .semibold)).foregroundStyle(verdict.color)
+            if let zombie = item.zombieWorktree {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Image(systemName: zombie == .upstreamGone ? "arrow.triangle.merge" : "clock.badge.exclamationmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Verdict.review.color)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    Text(Wording.zombieDetailExplanation(zombie))
+                        .font(ModaTypography.caption)
+                        .foregroundStyle(ModaTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             unsaved(item)
             ForEach(item.reasons.filter { !Self.counted($0) }, id: \.self) { reason in
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -173,7 +190,14 @@ struct DetailView: View {
             if let agent = item.agent { fact(tr("来自", "From"), Wording.agent(agent)) }
             if let fileKind = item.fileKind { fact(tr("类型", "Kind"), Wording.category(fileKind)) }
             if let remote = item.repositories.first?.remote { fact(tr("仓库", "Repository"), remote.hasPrefix("github.com/") ? String(remote.dropFirst(11)) : remote) }
-            if let branch = item.repositories.first?.branch { fact(tr("分支", "Branch"), branch) }
+            if let branch = item.repositories.first?.branch {
+                fact(tr("分支", "Branch"), branch)
+            } else if item.repositories.first?.detachedHead == true {
+                fact(tr("分支", "Branch"), tr("游离 HEAD", "Detached HEAD"))
+            }
+            if let zombie = item.zombieWorktree {
+                fact(tr("工作树状态", "Worktree status"), Wording.zombieStatusFact(zombie))
+            }
             if let date = item.modified { fact(tr("最后改动", "Last modified"), Wording.date(date)) }
             if let accessed = item.accessed { fact(tr("上次打开", "Last accessed"), Wording.date(accessed)) }
             fact(tr("文件数", "Files"), item.files.formatted())
@@ -202,6 +226,25 @@ struct DetailView: View {
 
     @ViewBuilder private func actions(_ item: Item) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            if item.isZombieWorktree, model.canSelect(item) {
+                let selected = model.isSelected(item)
+                Button {
+                    model.toggle(item)
+                } label: {
+                    Label(
+                        selected ? tr("移出清理清单", "Remove from Cleanup") : tr("加入安全清理", "Select for Safe Cleanup"),
+                        systemImage: selected ? "minus.circle" : "checkmark.circle"
+                    )
+                }
+                .buttonStyle(ActionStyle(prominent: !selected))
+                .disabled(model.scanning)
+                if selected {
+                    Text(tr("已加入清理清单 · 安全解除关联并移至废纸篓（可在清理记录放回）", "Selected for cleanup · safely detaches worktree and moves to Trash (reversible in History)"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(ModaTheme.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             if canRescue(item) {
                 Button(tr("先保全，再清理…", "Save the work, then clean…")) { rescue(item) }.buttonStyle(ActionStyle(prominent: true))
                     .disabled(model.scanning)

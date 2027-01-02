@@ -92,6 +92,16 @@ enum LargeSort: String, CaseIterable, Hashable {
     case name
 }
 
+enum DevItemFilter: String, CaseIterable, Hashable {
+    case all
+    case zombieWorktrees
+}
+
+enum DevItemSort: String, CaseIterable, Hashable {
+    case largest
+    case zombieFirst
+}
+
 enum CustomFilter: String, CaseIterable, Hashable {
     case all
     case devGit
@@ -114,8 +124,8 @@ struct Group: Identifiable, Equatable, Sendable {
 
     static func == (a: Group, b: Group) -> Bool {
         guard a.kind == b.kind, a.freed == b.freed, a.main.count == b.main.count, a.small.count == b.small.count else { return false }
-        // A Trash entry can be replaced without changing its path or allocated size.
-        if a.kind == .trashItem { return a.main == b.main && a.small == b.small }
+        // A Trash entry or worktree zombie tag can update without changing its path or allocated size.
+        if a.kind == .trashItem || a.kind == .worktree { return a.main == b.main && a.small == b.small }
         for index in a.main.indices where a.main[index].path != b.main[index].path { return false }
         return true
     }

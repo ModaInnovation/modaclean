@@ -232,7 +232,7 @@ struct SystemInventorySheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 540)
+            .frame(maxHeight: 640)
             .scrollBounceBehavior(.basedOnSize)
 
             Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
@@ -270,7 +270,7 @@ struct SystemInventorySheet: View {
             }
         }
         .padding(20)
-        .frame(width: 650)
+        .frame(width: 680)
         .foregroundStyle(ModaTheme.textPrimary)
         .background(ModaTheme.surfaceWindow)
         .tint(ModaTheme.accentFill)
@@ -296,6 +296,14 @@ struct SystemInventorySheet: View {
             }
         } else if let docker = model.inventory.inventory?.docker {
             dockerStatusCard(docker)
+
+            if docker.status == .available, let volumeBreakdown = docker.volumeBreakdown {
+                dockerVolumeGuardCard(volumeBreakdown)
+            }
+
+            if docker.status == .available, let imageBreakdown = docker.imageBreakdown {
+                dockerImageBreakdownCard(imageBreakdown)
+            }
 
             if docker.status == .available && !docker.entries.isEmpty {
                 dockerEntriesCard(docker.entries)
@@ -356,6 +364,215 @@ struct SystemInventorySheet: View {
                 }
             }
         }
+    }
+
+    private func dockerVolumeGuardCard(_ breakdown: DockerVolumeBreakdown) -> some View {
+        let warningShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(tr("悬空数据卷安全护栏（docker volume ls -f dangling=true）", "Dangling Volume Safety Guard (docker volume ls -f dangling=true)"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.textSecondary)
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        SymbolTile(symbol: "checkmark.shield", color: ModaTheme.accentText, size: 28)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tr("匿名临时卷（64 位十六进制，安全可删）", "Anonymous Temporary Volumes (64-char hex, safe to remove)"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text(tr("严格匹配 ^[0-9a-f]{64}$，不含具名持久化卷。", "Matches ^[0-9a-f]{64}$ strictly; excludes named volumes."))
+                                .font(.system(size: 11))
+                                .foregroundStyle(ModaTheme.quiet)
+                        }
+                        Spacer(minLength: 8)
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(tr("\(breakdown.anonymousCount) 个", "\(breakdown.anonymousCount)"))
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(breakdown.anonymousCount > 0 ? ModaTheme.accentText : ModaTheme.quiet)
+                            if breakdown.anonymousCount > 0 {
+                                Text(Wording.dockerVolumeSize(breakdown.anonymousKnownSizeBytes, complete: breakdown.hasCompleteAnonymousSizes))
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(ModaTheme.quiet)
+                            }
+                        }
+                    }
+
+                    if let command = breakdown.safeAnonymousCleanupCommand {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(tr("仅删除匿名悬空卷（兼容 macOS）", "Remove anonymous dangling volumes only (macOS-portable)"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(ModaTheme.textSecondary)
+                                Text(command)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(ModaTheme.textPrimary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 6)
+                            Button(tr("拷贝", "Copy")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(command, forType: .string)
+                                ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已拷贝命令", "Command copied"), tone: .success)
+                            }
+                            .buttonStyle(ActionStyle(size: .small))
+                            .fixedSize()
+                        }
+                        .padding(9)
+                        .background(ModaTheme.surfaceWell, in: warningShape)
+                        .overlay(warningShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+                    } else {
+                        Text(tr("当前没有可清理的匿名悬空卷。", "No anonymous dangling volumes to remove."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(ModaTheme.quiet)
+                    }
+                }
+                .padding(.vertical, 2)
+
+                ModaSettingsDivider()
+                    .padding(.vertical, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        SymbolTile(
+                            symbol: "shield.lefthalf.filled",
+                            color: breakdown.namedProtectedCount > 0 ? Verdict.keep.color : ModaTheme.quiet,
+                            size: 28
+                        )
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tr("具名数据卷（强制保护，已排除）", "Named Data Volumes (Force-Protected)"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text(
+                                breakdown.namedProtectedCount > 0
+                                    ? tr("未匹配 64 位十六进制，已自动排除。", "Does not match 64-char hex; excluded from cleanup.")
+                                    : tr("当前没有具名悬空卷，规则始终强制保护具名卷。", "No named dangling volumes found; named volumes stay protected.")
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(ModaTheme.quiet)
+                        }
+                        Spacer(minLength: 8)
+                        VStack(alignment: .trailing, spacing: 1) {
+                            Text(tr("\(breakdown.namedProtectedCount) 个", "\(breakdown.namedProtectedCount)"))
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(breakdown.namedProtectedCount > 0 ? Verdict.keep.color : ModaTheme.quiet)
+                            if breakdown.namedProtectedCount > 0 {
+                                Text(Wording.dockerVolumeSize(breakdown.namedProtectedKnownSizeBytes, complete: breakdown.hasCompleteNamedSizes))
+                                    .font(.system(size: 10.5).monospacedDigit())
+                                    .foregroundStyle(ModaTheme.quiet)
+                            }
+                        }
+                    }
+
+                    if breakdown.namedProtectedCount > 0 {
+                        Text(Wording.dockerNamedVolumePreview(breakdown.namedProtected))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(ModaTheme.textPrimary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(ModaTheme.surfaceWell, in: warningShape)
+                            .overlay(warningShape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
+
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "exclamationmark.shield")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Verdict.keep.color)
+                                .accessibilityHidden(true)
+                            Text(
+                                tr(
+                                    "具名数据卷已从匿名清理命令中强制排除。请勿直接执行 docker volume prune，否则可能误删本地数据库等持久化数据卷。",
+                                    "Named data volumes are excluded from anonymous cleanup. Never run bare docker volume prune, which can destroy local databases and persistent volumes."
+                                )
+                            )
+                            .font(.system(size: 11))
+                            .foregroundStyle(ModaTheme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Verdict.keep.glow.opacity(0.12), in: warningShape)
+                        .overlay(warningShape.strokeBorder(Verdict.keep.color.opacity(0.32), lineWidth: 0.75))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func dockerImageBreakdownCard(_ images: DockerImageBreakdown) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(tr("镜像使用分类（docker system df -v）", "Image Usage Breakdown (docker system df -v)"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.textSecondary)
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 6) {
+                imageRow(
+                    title: tr("活跃镜像", "Active images"),
+                    detail: tr("正被现有容器使用", "Used by existing containers"),
+                    count: images.activeCount,
+                    bytes: images.activeSizeBytes,
+                    color: ModaTheme.textSecondary
+                )
+                ModaSettingsDivider()
+                imageRow(
+                    title: tr("悬空无标签镜像 (<none>:<none>)", "Dangling untagged (<none>:<none>)"),
+                    detail: tr("可由 docker image prune 清理", "Cleaned by docker image prune"),
+                    count: images.danglingCount,
+                    bytes: images.danglingSizeBytes,
+                    color: images.danglingCount > 0 ? ModaTheme.accentText : ModaTheme.quiet
+                )
+                ModaSettingsDivider()
+                imageRow(
+                    title: tr("未使用带标签镜像", "Unused non-dangling tagged"),
+                    detail: images.unusedTaggedSamples.isEmpty
+                        ? tr("未被容器引用，清理前请先确认", "Not referenced by any container; review before removing")
+                        : images.unusedTaggedSamples.joined(separator: ", "),
+                    count: images.unusedTaggedCount,
+                    bytes: images.unusedTaggedSizeBytes,
+                    color: images.unusedTaggedCount > 0 ? Verdict.review.color : ModaTheme.quiet
+                )
+                ModaSettingsDivider()
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ModaTheme.quiet)
+                        .accessibilityHidden(true)
+                    Text(
+                        tr(
+                            "docker image prune 仅清理 <none>:<none> 悬空镜像；未使用的带标签镜像不会被其删除，请先确认不再需要后再执行 docker image rm <镜像> 或 docker image prune -a。",
+                            "docker image prune only removes dangling <none>:<none> images. Review unused tagged images before running docker image rm <image> or docker image prune -a."
+                        )
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(ModaTheme.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 5)
+            }
+        }
+    }
+
+    private func imageRow(title: String, detail: String, count: Int, bytes: Int64, color: Color) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .medium))
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(ModaTheme.quiet)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            Text(tr("\(count) 个", "\(count)"))
+                .font(.system(size: 11.5).monospacedDigit())
+                .foregroundStyle(color)
+                .frame(width: 52, alignment: .trailing)
+            Text(Wording.size(bytes))
+                .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                .frame(width: 82, alignment: .trailing)
+        }
+        .frame(minHeight: 34)
     }
 
     private func dockerEntriesCard(_ entries: [DockerDFEntry]) -> some View {

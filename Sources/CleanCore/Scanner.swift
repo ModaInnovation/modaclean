@@ -619,6 +619,7 @@ public final class Scanner: @unchecked Sendable {
             guard !extra.isEmpty else { continue }
             outer.reasons = Judge.merge(outer.reasons + extra)
             outer.verdict = Judge.verdict(outer.reasons)
+            outer.zombieWorktree = nil
             parent.item = outer
             onEvent(.item(outer))
         }
@@ -644,6 +645,7 @@ public final class Scanner: @unchecked Sendable {
                       held.insert(node.id).inserted else { continue }
                 item.reasons = [.lendsObjects] + item.reasons.filter { $0.verdict != .safe }
                 if item.verdict != .inUse { item.verdict = .keep }
+                item.zombieWorktree = nil
                 node.item = item
                 onEvent(.item(item))
             }
@@ -718,6 +720,7 @@ public final class Scanner: @unchecked Sendable {
         item.agent = agent(of: node.path)
         item.reasons = Judge.reasons(facts)
         item.verdict = Judge.verdict(item.reasons)
+        item.zombieWorktree = Judge.zombieWorktree(facts, modified: item.modified)
         node.item = item
         onEvent(.item(item))
     }

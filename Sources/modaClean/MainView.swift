@@ -71,6 +71,9 @@ struct MainView: View {
                 case .verdict:
                     VStack(spacing: 0) {
                         header
+                        if model.devZombieCount > 0 || model.devFilter != .all {
+                            devFilterBar
+                        }
                         map
                         list
                     }
@@ -213,6 +216,35 @@ struct MainView: View {
         .padding(.bottom, 14)
     }
 
+    private var devFilterBar: some View {
+        HStack(spacing: 8) {
+            ModaSegmentedPicker(
+                tr("工作树筛选", "Worktree filter"),
+                selection: $model.devFilter,
+                options: DevItemFilter.allCases,
+                label: { filter in
+                    switch filter {
+                    case .all:
+                        tr("全部项目", "All items")
+                    case .zombieWorktrees:
+                        tr("已合入 / 僵尸工作树 (\(model.devZombieCount))", "Merged / Zombie (\(model.devZombieCount))")
+                    }
+                }
+            )
+            .controlSize(.small)
+            Spacer(minLength: 8)
+            ModaMenuPicker(
+                tr("排序", "Sort"),
+                selection: $model.devSort,
+                options: DevItemSort.allCases,
+                maxLabelWidth: 168,
+                label: Wording.devSort
+            )
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 10)
+    }
+
     private var list: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -318,9 +350,9 @@ struct MainView: View {
                 onAction: { model.rescan() }
             )
             .padding(.top, 60)
-        } else if !model.query.isEmpty {
+        } else if !model.query.isEmpty || model.devFilter != .all {
             ModaEmptyState(symbol: "magnifyingglass", title: tr("没有匹配的项目", "No matches"), message: nil,
-                           actionTitle: tr("清除筛选", "Clear filter"), onAction: { model.query = "" })
+                           actionTitle: tr("清除筛选", "Clear filter"), onAction: { model.query = ""; model.devFilter = .all })
                 .padding(.top, 60)
         } else {
             ModaEmptyState(symbol: model.section.symbol, title: model.section == .safe ? tr("很干净，没有可清理的", "All clean") : tr("这里没有项目", "Nothing here"))
@@ -901,6 +933,28 @@ struct GroupHeader: View {
     }
 }
 
+struct ZombieWorktreeBadge: View {
+    var compact = true
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.merge")
+                .font(.system(size: compact ? 9 : 10, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(Wording.zombieBadge(compact: compact))
+                .font(.system(size: compact ? 10 : 10.5, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Verdict.review.color)
+        .padding(.horizontal, compact ? 5.5 : 7)
+        .padding(.vertical, compact ? 1.5 : 2.5)
+        .background(Verdict.review.glow.opacity(0.16), in: shape)
+        .overlay(shape.strokeBorder(Verdict.review.color.opacity(0.32), lineWidth: 0.75))
+        .fixedSize()
+    }
+}
+
 struct ItemRow: View, Equatable {
     let item: Item
     let share: Double
@@ -943,7 +997,12 @@ struct ItemRow: View, Equatable {
             }
             SymbolTile(symbol: Wording.symbol(item), verdict: item.verdict ?? (viewOnly && !uncounted ? .safe : .inUse), size: 28).padding(.leading, 2)
             VStack(alignment: .leading, spacing: 1) {
-                Text(displayTitle).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(displayTitle).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    if item.isZombieWorktree {
+                        ZombieWorktreeBadge(compact: true)
+                    }
+                }
                 Text(Wording.subtitle(item))
                     .font(.system(size: 11.5))
                     .foregroundStyle(item.isPermanentTrashDelete ? ModaTheme.danger : ModaTheme.quiet)

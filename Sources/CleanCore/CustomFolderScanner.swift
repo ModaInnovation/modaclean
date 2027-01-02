@@ -861,7 +861,8 @@ public final class CustomFolderScanner: @unchecked Sendable {
                     modified: modified,
                     repositories: allRepos,
                     verdict: verdict,
-                    reasons: reasons
+                    reasons: reasons,
+                    zombieWorktree: propagatedReasons.isEmpty ? Judge.zombieWorktree(facts, modified: modified) : nil
                 )
             } else {
                 var facts = Judge.Facts(kind: .temporary)
@@ -974,6 +975,7 @@ public final class CustomFolderScanner: @unchecked Sendable {
     private static func applyLenderHold(_ item: inout Item) {
         item.reasons = Judge.merge([.lendsObjects] + item.reasons.filter { $0.verdict != .safe && $0 != .customFolderEntry })
         if item.verdict != .inUse { item.verdict = .keep }
+        item.zombieWorktree = nil
     }
 
     private func holdLenders(

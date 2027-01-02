@@ -2249,6 +2249,204 @@ final class ModelTests: XCTestCase {
         try await render(PlanSheet(plan: .clean, model: demo), false, "\(directory)/04-plan-confirmation-en-light.png", nil)
     }
 
+    func testZombieWorktreeFilterSortAndWording() {
+        defer { ModaLocale.shared.preference = .system }
+
+        let now = Date()
+        var goneRepo = Repository(path: "/Users/demo/trees/webapp-merged-pr")
+        goneRepo.linked = true
+        goneRepo.remote = "github.com/demo/webapp"
+        goneRepo.branch = "feat/webapp-merged-pr"
+        goneRepo.upstreamGone = true
+        goneRepo.hasObservedStashes = false
+        goneRepo.hasUnpushedCommits = false
+
+        var detachedRepo = Repository(path: "/Users/demo/trees/api-detached-exp")
+        detachedRepo.linked = true
+        detachedRepo.remote = "github.com/demo/api"
+        detachedRepo.detachedHead = true
+        detachedRepo.headModified = now.addingTimeInterval(-23 * 86_400)
+        detachedRepo.hasObservedStashes = false
+        detachedRepo.hasUnpushedCommits = false
+
+        let bigArtifact = Item(id: 0, path: "/Users/demo/projects/webapp/node_modules", kind: .artifact, label: "node_modules", freed: 2_400_000_000, size: 2_400_000_000, files: 18_400, modified: now.addingTimeInterval(-5 * 86_400), verdict: .safe, reasons: [.regenerable])
+        let activeWorktree = Item(id: 1, path: "/Users/demo/trees/webapp-active", kind: .worktree, label: "webapp-active", freed: 900_000_000, size: 900_000_000, files: 920, modified: now.addingTimeInterval(-3 * 86_400), verdict: .safe, reasons: [.everythingPushed])
+        let goneZombie = Item(id: 2, path: "/Users/demo/trees/webapp-merged-pr", kind: .worktree, label: "webapp-merged-pr", freed: 420_000_000, size: 420_000_000, files: 610, modified: now.addingTimeInterval(-19 * 86_400), repositories: [goneRepo], verdict: .safe, reasons: [.everythingPushed], zombieWorktree: .upstreamGone)
+        let detachedZombie = Item(id: 3, path: "/Users/demo/trees/api-detached-exp", kind: .worktree, label: "api-detached-exp", freed: 310_000_000, size: 310_000_000, files: 410, modified: now.addingTimeInterval(-23 * 86_400), repositories: [detachedRepo], verdict: .safe, reasons: [.everythingPushed], zombieWorktree: .staleDetachedHead(days: 23))
+
+        let demo = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        demo.mode = .devAI
+        demo.page = .overview
+        demo.show(ScanResult(items: [bigArtifact, activeWorktree, goneZombie, detachedZombie], bundles: [], stats: ScanStats(), skippedFolders: []), date: now)
+
+        XCTAssertEqual(demo.devZombieCount, 2)
+        XCTAssertEqual(demo.devTotalZombieCount, 2)
+        XCTAssertEqual(demo.devTotalZombieFreed, 730_000_000)
+
+        // Default sort places largest artifact group first and active worktree ahead of zombie worktrees.
+        XCTAssertEqual(demo.groups.map(\.kind), [.artifact, .worktree])
+        XCTAssertEqual(demo.groups[1].main.map(\.label), ["webapp-active", "webapp-merged-pr", "api-detached-exp"])
+
+        // Zombie-first sort elevates worktree group and zombie entries ahead of active worktrees.
+        demo.devSort = .zombieFirst
+        XCTAssertEqual(demo.groups.map(\.kind), [.worktree, .artifact])
+        XCTAssertEqual(demo.groups[0].main.map(\.label), ["webapp-merged-pr", "api-detached-exp", "webapp-active"])
+
+        // Filter isolates only zombie worktrees.
+        demo.devFilter = .zombieWorktrees
+        XCTAssertEqual(demo.visible.map(\.label), ["webapp-merged-pr", "api-detached-exp"])
+
+        // Helper jumps straight from Overview into zombie worktrees list.
+        demo.devFilter = .all
+        demo.devSort = .largest
+        demo.page = .overview
+        demo.openZombieWorktrees()
+        XCTAssertEqual(demo.page, .verdict(.safe))
+        XCTAssertEqual(demo.devFilter, .zombieWorktrees)
+        XCTAssertEqual(demo.devSort, .zombieFirst)
+
+        // Group equality detects zombie badge transitions even when path/size stay equal.
+        let groupBefore = Group(kind: .worktree, main: [activeWorktree], small: [], freed: 900_000_000)
+        var tagged = activeWorktree
+        tagged.zombieWorktree = .upstreamGone
+        let groupAfter = Group(kind: .worktree, main: [tagged], small: [], freed: 900_000_000)
+        XCTAssertNotEqual(groupBefore, groupAfter)
+
+        ModaLocale.shared.preference = .chinese
+        XCTAssertEqual(Wording.zombieBadge(compact: true), "已合入 / 僵尸工作树")
+        XCTAssertTrue(Wording.zombieShortReason(.upstreamGone).contains("[gone]"))
+        XCTAssertTrue(Wording.zombieDetailExplanation(.staleDetachedHead(days: 23)).contains("23"))
+        ModaLocale.shared.preference = .english
+        XCTAssertEqual(Wording.zombieBadge(compact: true), "Merged / Zombie")
+        XCTAssertEqual(Wording.zombieBadge(compact: false), "Merged / Zombie Worktree")
+        XCTAssertTrue(Wording.zombieDetailExplanation(.upstreamGone).contains("[gone]"))
+    }
+
+    /// Renders exactly 4 sanitized Batch B acceptance screenshots when `MODACLEAN_BATCH_B_RENDER=<dir>` is set.
+    func testRenderBatchBShots() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_BATCH_B_RENDER"] else {
+            throw XCTSkip("MODACLEAN_BATCH_B_RENDER not set")
+        }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        let previousIcon = NSApplication.shared.applicationIconImage
+        defer { NSApplication.shared.applicationIconImage = previousIcon }
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            let iconURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/modaClean.png")
+            if let icon = NSImage(contentsOf: iconURL) {
+                NSApplication.shared.applicationIconImage = icon
+            }
+        }
+        ModaTheme.registerBrandFont()
+        defer { ModaLocale.shared.preference = .system }
+
+        let now = Date()
+        let anon1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let anon2 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let anon3 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let inventory = SystemInventory(
+            docker: DockerInventory(
+                status: .available,
+                entries: [
+                    DockerDFEntry(category: .images, totalCount: 11, activeCount: 4, sizeBytes: 12_800_000_000, reclaimableBytes: 7_400_000_000, reclaimablePercent: 58),
+                    DockerDFEntry(category: .containers, totalCount: 5, activeCount: 3, sizeBytes: 420_000_000, reclaimableBytes: 180_000_000, reclaimablePercent: 43),
+                    DockerDFEntry(category: .volumes, totalCount: 8, activeCount: 3, sizeBytes: 3_600_000_000, reclaimableBytes: 1_900_000_000, reclaimablePercent: 53),
+                    DockerDFEntry(category: .buildCache, totalCount: 24, activeCount: 0, sizeBytes: 6_200_000_000, reclaimableBytes: 6_200_000_000, reclaimablePercent: 100),
+                ],
+                vmDisks: [
+                    DockerVMDisk(runtime: .dockerDesktop, label: "Docker Desktop", path: "/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", allocatedBytes: 24_100_000_000, logicalBytes: 64_000_000_000),
+                ],
+                volumeBreakdown: DockerVolumeBreakdown(
+                    anonymous: [
+                        DockerDanglingVolume(name: anon1, sizeBytes: 310_000_000),
+                        DockerDanglingVolume(name: anon2, sizeBytes: 180_000_000),
+                        DockerDanglingVolume(name: anon3, sizeBytes: 95_000_000),
+                    ],
+                    namedProtected: [
+                        DockerDanglingVolume(name: "demo_postgres_data", sizeBytes: 860_000_000),
+                        DockerDanglingVolume(name: "api_redis_data", sizeBytes: 455_000_000),
+                    ]
+                ),
+                imageBreakdown: DockerImageBreakdown(
+                    activeCount: 4,
+                    activeSizeBytes: 5_400_000_000,
+                    danglingCount: 3,
+                    danglingSizeBytes: 1_920_000_000,
+                    danglingUniqueSizeBytes: 1_610_000_000,
+                    unusedTaggedCount: 4,
+                    unusedTaggedSizeBytes: 5_480_000_000,
+                    unusedTaggedUniqueSizeBytes: 4_850_000_000,
+                    unusedTaggedSamples: ["node:22-bookworm", "python:3.12-slim", "redis:7-alpine", "nginx:1.27"]
+                )
+            ),
+            apfs: APFSSnapshotsInventory(status: .available, snapshots: []),
+            scannedAt: now
+        )
+
+        let invModel = CleanModel(store: ScanStore(url: nil), access: access(Switch(), nil), allowLiveHostSubsystems: false)
+        invModel.inventory.show(inventory)
+
+        // 1. Docker Inventory (EN Dark)
+        ModaLocale.shared.preference = .english
+        try await render(SystemInventorySheet(model: invModel, initialTab: .docker), true, "\(directory)/01-docker-inventory-en-dark.png", nil)
+
+        // 2. Docker Inventory (ZH Light)
+        ModaLocale.shared.preference = .chinese
+        try await render(SystemInventorySheet(model: invModel, initialTab: .docker), false, "\(directory)/02-docker-inventory-zh-light.png", nil)
+
+        // Prepare sanitized zombie worktree list
+        var goneRepo = Repository(path: "/Users/demo/worktrees/webapp-merged-pr")
+        goneRepo.linked = true
+        goneRepo.remote = "github.com/demo/webapp"
+        goneRepo.branch = "feat/webapp-merged-pr"
+        goneRepo.upstreamGone = true
+        goneRepo.hasObservedStashes = false
+        goneRepo.hasUnpushedCommits = false
+
+        var detachedRepo = Repository(path: "/Users/demo/worktrees/api-detached-exp")
+        detachedRepo.linked = true
+        detachedRepo.remote = "github.com/demo/api-service"
+        detachedRepo.detachedHead = true
+        detachedRepo.headModified = now.addingTimeInterval(-23 * 86_400)
+        detachedRepo.hasObservedStashes = false
+        detachedRepo.hasUnpushedCommits = false
+
+        let items: [Item] = [
+            Item(id: 0, path: "/Users/demo/worktrees/webapp-merged-pr", kind: .worktree, label: "webapp-merged-pr", freed: 1_240_000_000, size: 1_240_000_000, files: 1_420, modified: now.addingTimeInterval(-18 * 86_400), repositories: [goneRepo], verdict: .safe, reasons: [.everythingPushed], zombieWorktree: .upstreamGone),
+            Item(id: 1, path: "/Users/demo/worktrees/api-detached-exp", kind: .worktree, label: "api-detached-exp", freed: 860_000_000, size: 860_000_000, files: 910, modified: now.addingTimeInterval(-23 * 86_400), repositories: [detachedRepo], verdict: .safe, reasons: [.everythingPushed], zombieWorktree: .staleDetachedHead(days: 23)),
+            Item(id: 2, path: "/Users/demo/worktrees/docs-active", kind: .worktree, label: "docs-active", freed: 540_000_000, size: 540_000_000, files: 380, modified: now.addingTimeInterval(-4 * 86_400), verdict: .safe, reasons: [.everythingPushed]),
+            Item(id: 3, path: "/Users/demo/projects/webapp/node_modules", kind: .artifact, label: "node_modules", freed: 2_380_000_000, size: 2_380_000_000, files: 19_200, modified: now.addingTimeInterval(-6 * 86_400), verdict: .safe, reasons: [.regenerable]),
+        ]
+        var stats = ScanStats()
+        stats.files = 21_910
+        stats.directories = 1_120
+        stats.seconds = 1.9
+
+        let devModel = CleanModel(store: ScanStore(url: nil), access: access(Switch(), nil), allowLiveHostSubsystems: false)
+        devModel.disk = Disk(total: 1_000_000_000_000, free: 210_000_000_000, importantFree: 242_000_000_000)
+        devModel.mode = .devAI
+        devModel.show(ScanResult(items: items, bundles: [], stats: stats, skippedFolders: []), date: now)
+
+        // 3. Dev & AI list with zombie badges + filter/sort active (ZH Light)
+        ModaLocale.shared.preference = .chinese
+        devModel.page = .verdict(.safe)
+        devModel.devFilter = .all
+        devModel.devSort = .zombieFirst
+        devModel.focused = items[0].path
+        try await render(MainView(model: devModel), false, "\(directory)/03-zombie-worktrees-list-zh-light.png", AppController.windowSize)
+
+        // 4. Zombie worktree Detail Inspector (EN Dark)
+        ModaLocale.shared.preference = .english
+        devModel.devFilter = .zombieWorktrees
+        devModel.devSort = .zombieFirst
+        devModel.focused = items[1].path
+        try await render(MainView(model: devModel), true, "\(directory)/04-zombie-worktree-detail-en-dark.png", AppController.windowSize)
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

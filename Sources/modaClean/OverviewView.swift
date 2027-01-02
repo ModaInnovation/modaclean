@@ -153,6 +153,18 @@ struct OverviewView: View {
             }
             SystemInventoryStrip(model: model) { inventoryTab = $0 }
                 .padding(.top, 12)
+            if model.devTotalZombieCount > 0 {
+                ModaInlineBanner(
+                    tone: .warning,
+                    message: tr(
+                        "发现 \(model.devTotalZombieCount) 个已合入 / 僵尸工作树（\(Wording.size(model.devTotalZombieFreed))），工作区干净可安全清理。",
+                        "\(model.devTotalZombieCount) clean merged / zombie worktree\(model.devTotalZombieCount == 1 ? "" : "s") (\(Wording.size(model.devTotalZombieFreed))) ready to review."
+                    ),
+                    actionTitle: tr("查看工作树", "View Worktrees"),
+                    onAction: { model.openZombieWorktrees() }
+                )
+                .padding(.top, 10)
+            }
             if model.overview.isEmpty {
                 ModaEmptyState(symbol: "checkmark.circle", title: tr("很干净，没有发现可清理内容", "All clean"), message: tr("可以切换模式或扫描指定目录。", "Switch modes or scan a custom folder."))
                     .frame(maxHeight: .infinity)

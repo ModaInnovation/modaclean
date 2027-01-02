@@ -177,6 +177,307 @@ public struct DockerVMDisk: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct DockerDanglingVolume: Codable, Equatable, Identifiable, Sendable {
+    public var name: String
+    public var isAnonymous: Bool
+    public var sizeBytes: Int64?
+
+    public var id: String { name }
+
+    public init(name: String, isAnonymous: Bool? = nil, sizeBytes: Int64? = nil) {
+        self.name = name
+        self.isAnonymous = isAnonymous ?? DockerVolumeBreakdown.isAnonymousVolumeName(name)
+        self.sizeBytes = sizeBytes
+    }
+}
+
+public struct DockerVolumeBreakdown: Codable, Equatable, Sendable {
+    public static let anonymousNameRegex = "^[0-9a-f]{64}$"
+    public static let safeAnonymousVolumeCleanupCommand = #"docker volume ls -qf dangling=true | grep -E '^[0-9a-f]{64}$' | while IFS= read -r v; do docker volume rm "$v"; done"#
+
+    public var anonymous: [DockerDanglingVolume]
+    public var namedProtected: [DockerDanglingVolume]
+
+    public init(anonymous: [DockerDanglingVolume] = [], namedProtected: [DockerDanglingVolume] = []) {
+        self.anonymous = anonymous
+        self.namedProtected = namedProtected
+    }
+
+    public var anonymousCount: Int { anonymous.count }
+    public var namedProtectedCount: Int { namedProtected.count }
+    public var totalDanglingCount: Int { anonymous.count + namedProtected.count }
+
+    public var anonymousKnownSizeBytes: Int64? {
+        Self.knownSizeTotal(anonymous)
+    }
+
+    public var namedProtectedKnownSizeBytes: Int64? {
+        Self.knownSizeTotal(namedProtected)
+    }
+
+    public var hasCompleteAnonymousSizes: Bool {
+        anonymous.isEmpty || anonymous.allSatisfy { $0.sizeBytes != nil }
+    }
+
+    public var hasCompleteNamedSizes: Bool {
+        namedProtected.isEmpty || namedProtected.allSatisfy { $0.sizeBytes != nil }
+    }
+
+    /// Returns the macOS-portable anonymous-only cleanup command, or `nil` when there are 0 anonymous volumes.
+    public var safeAnonymousCleanupCommand: String? {
+        anonymous.isEmpty ? nil : Self.safeAnonymousVolumeCleanupCommand
+    }
+
+    private static func knownSizeTotal(_ volumes: [DockerDanglingVolume]) -> Int64? {
+        guard !volumes.isEmpty else { return 0 }
+        let known = volumes.compactMap(\.sizeBytes)
+        guard !known.isEmpty else { return nil }
+        return known.reduce(0, +)
+    }
+
+    /// Exact `^[0-9a-f]{64}$` check with no trailing-newline loophole.
+    public static func isAnonymousVolumeName(_ name: String) -> Bool {
+        guard name.utf8.count == 64 else { return false }
+        return name.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
+    public static func classify(danglingVolumeNames: [String], sizesByName: [String: Int64] = [:]) -> DockerVolumeBreakdown {
+        var seen: Set<String> = []
+        var anonymous: [DockerDanglingVolume] = []
+        var named: [DockerDanglingVolume] = []
+
+        for raw in danglingVolumeNames {
+            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name).inserted else { continue }
+            let volume = DockerDanglingVolume(
+                name: name,
+                isAnonymous: isAnonymousVolumeName(name),
+                sizeBytes: sizesByName[name]
+            )
+            if volume.isAnonymous {
+                anonymous.append(volume)
+            } else {
+                named.append(volume)
+            }
+        }
+
+        let order: (DockerDanglingVolume, DockerDanglingVolume) -> Bool = { lhs, rhs in
+            switch (lhs.sizeBytes, rhs.sizeBytes) {
+            case let (l?, r?) where l != r: return l > r
+            case (.some, .none): return true
+            case (.none, .some): return false
+            default: return lhs.name < rhs.name
+            }
+        }
+        return DockerVolumeBreakdown(
+            anonymous: anonymous.sorted(by: order),
+            namedProtected: named.sorted(by: order)
+        )
+    }
+
+    private struct RawVolumeLine: Decodable {
+        let name: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name = "Name"
+        }
+    }
+
+    /// Parses `docker volume ls --filter dangling=true` output (quiet names, `--format '{{.Name}}'`, JSON lines, or tabular output).
+    /// JSON lines without a `"Name"` field are ignored so unrelated mock payloads are never treated as volume names.
+    public static func parseDanglingVolumeNames(_ output: String) -> [String] {
+        let lines = output
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return [] }
+
+        let decoder = JSONDecoder()
+        let separator = try? NSRegularExpression(pattern: "\\s{2,}")
+        var volumeColumnIndex: Int?
+        var names: [String] = []
+
+        for line in lines {
+            if line.hasPrefix("{") {
+                guard let data = line.data(using: .utf8),
+                      let raw = try? decoder.decode(RawVolumeLine.self, from: data),
+                      let name = raw.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !name.isEmpty else { continue }
+                names.append(name)
+                continue
+            }
+
+            if let separator {
+                let range = NSRange(line.startIndex..., in: line)
+                let replaced = separator.stringByReplacingMatches(in: line, range: range, withTemplate: "\t")
+                let columns = replaced.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+                if columns.count >= 2 {
+                    let upper = columns.map { $0.uppercased() }
+                    if volumeColumnIndex == nil,
+                       upper.contains("DRIVER"),
+                       let idx = upper.firstIndex(of: "VOLUME NAME") {
+                        volumeColumnIndex = idx
+                        continue
+                    }
+                    if let idx = volumeColumnIndex, idx < columns.count {
+                        if !columns[idx].isEmpty { names.append(columns[idx]) }
+                        continue
+                    }
+                }
+            }
+
+            names.append(line)
+        }
+        return names
+    }
+}
+
+public struct DockerImageEntry: Codable, Equatable, Identifiable, Sendable {
+    public enum Classification: String, Codable, Sendable {
+        case active
+        case dangling
+        case unusedTagged
+    }
+
+    public var repository: String
+    public var tag: String
+    public var imageID: String
+    public var sizeBytes: Int64
+    public var sharedSizeBytes: Int64
+    public var uniqueSizeBytes: Int64
+    public var containerCount: Int
+
+    public var id: String {
+        imageID.isEmpty ? "\(repository):\(tag)" : "\(imageID):\(repository):\(tag)"
+    }
+
+    public var isDangling: Bool {
+        repository == "<none>" && tag == "<none>"
+    }
+
+    public var classification: Classification {
+        if containerCount > 0 { return .active }
+        return isDangling ? .dangling : .unusedTagged
+    }
+
+    public var displayName: String {
+        if isDangling { return "<none>:<none>" }
+        if tag.isEmpty || tag == "<none>" { return repository }
+        return "\(repository):\(tag)"
+    }
+
+    public init(
+        repository: String,
+        tag: String,
+        imageID: String,
+        sizeBytes: Int64,
+        sharedSizeBytes: Int64 = 0,
+        uniqueSizeBytes: Int64 = 0,
+        containerCount: Int = 0
+    ) {
+        self.repository = repository
+        self.tag = tag
+        self.imageID = imageID
+        self.sizeBytes = sizeBytes
+        self.sharedSizeBytes = sharedSizeBytes
+        self.uniqueSizeBytes = uniqueSizeBytes
+        self.containerCount = containerCount
+    }
+}
+
+public struct DockerImageBreakdown: Codable, Equatable, Sendable {
+    public var activeCount: Int
+    public var activeSizeBytes: Int64
+    public var danglingCount: Int
+    public var danglingSizeBytes: Int64
+    public var danglingUniqueSizeBytes: Int64
+    public var unusedTaggedCount: Int
+    public var unusedTaggedSizeBytes: Int64
+    public var unusedTaggedUniqueSizeBytes: Int64
+    public var unusedTaggedSamples: [String]
+
+    public var totalCount: Int {
+        activeCount + danglingCount + unusedTaggedCount
+    }
+
+    public init(
+        activeCount: Int = 0,
+        activeSizeBytes: Int64 = 0,
+        danglingCount: Int = 0,
+        danglingSizeBytes: Int64 = 0,
+        danglingUniqueSizeBytes: Int64 = 0,
+        unusedTaggedCount: Int = 0,
+        unusedTaggedSizeBytes: Int64 = 0,
+        unusedTaggedUniqueSizeBytes: Int64 = 0,
+        unusedTaggedSamples: [String] = []
+    ) {
+        self.activeCount = activeCount
+        self.activeSizeBytes = activeSizeBytes
+        self.danglingCount = danglingCount
+        self.danglingSizeBytes = danglingSizeBytes
+        self.danglingUniqueSizeBytes = danglingUniqueSizeBytes
+        self.unusedTaggedCount = unusedTaggedCount
+        self.unusedTaggedSizeBytes = unusedTaggedSizeBytes
+        self.unusedTaggedUniqueSizeBytes = unusedTaggedUniqueSizeBytes
+        self.unusedTaggedSamples = unusedTaggedSamples
+    }
+
+    public static func from(entries: [DockerImageEntry]) -> DockerImageBreakdown {
+        var breakdown = DockerImageBreakdown()
+        var unusedTagged: [DockerImageEntry] = []
+
+        for entry in entries {
+            switch entry.classification {
+            case .active:
+                breakdown.activeCount += 1
+                breakdown.activeSizeBytes += entry.sizeBytes
+            case .dangling:
+                breakdown.danglingCount += 1
+                breakdown.danglingSizeBytes += entry.sizeBytes
+                breakdown.danglingUniqueSizeBytes += entry.uniqueSizeBytes
+            case .unusedTagged:
+                breakdown.unusedTaggedCount += 1
+                breakdown.unusedTaggedSizeBytes += entry.sizeBytes
+                breakdown.unusedTaggedUniqueSizeBytes += entry.uniqueSizeBytes
+                unusedTagged.append(entry)
+            }
+        }
+
+        let sortedUnused = unusedTagged.sorted {
+            if $0.sizeBytes != $1.sizeBytes { return $0.sizeBytes > $1.sizeBytes }
+            return $0.displayName < $1.displayName
+        }
+        var seen: Set<String> = []
+        breakdown.unusedTaggedSamples = sortedUnused.compactMap { entry in
+            let name = entry.displayName
+            return seen.insert(name).inserted ? name : nil
+        }.prefix(5).map { $0 }
+        return breakdown
+    }
+}
+
+public struct DockerVerboseDF: Equatable, Sendable {
+    public var images: [DockerImageEntry]
+    public var hasImagesSection: Bool
+    public var volumeSizesByName: [String: Int64]
+    public var unlinkedVolumeNames: [String]
+    public var hasVolumesSection: Bool
+
+    public init(
+        images: [DockerImageEntry] = [],
+        hasImagesSection: Bool = false,
+        volumeSizesByName: [String: Int64] = [:],
+        unlinkedVolumeNames: [String] = [],
+        hasVolumesSection: Bool = false
+    ) {
+        self.images = images
+        self.hasImagesSection = hasImagesSection
+        self.volumeSizesByName = volumeSizesByName
+        self.unlinkedVolumeNames = unlinkedVolumeNames
+        self.hasVolumesSection = hasVolumesSection
+    }
+}
+
 public struct DockerInventory: Codable, Equatable, Sendable {
     public enum Status: Codable, Equatable, Sendable {
         case available
@@ -190,17 +491,23 @@ public struct DockerInventory: Codable, Equatable, Sendable {
     public var entries: [DockerDFEntry]
     public var vmDisks: [DockerVMDisk]
     public var vmDisksNeedFullDiskAccess: Bool
+    public var volumeBreakdown: DockerVolumeBreakdown?
+    public var imageBreakdown: DockerImageBreakdown?
 
     public init(
         status: Status,
         entries: [DockerDFEntry] = [],
         vmDisks: [DockerVMDisk] = [],
-        vmDisksNeedFullDiskAccess: Bool = false
+        vmDisksNeedFullDiskAccess: Bool = false,
+        volumeBreakdown: DockerVolumeBreakdown? = nil,
+        imageBreakdown: DockerImageBreakdown? = nil
     ) {
         self.status = status
         self.entries = entries
         self.vmDisks = vmDisks
         self.vmDisksNeedFullDiskAccess = vmDisksNeedFullDiskAccess
+        self.volumeBreakdown = volumeBreakdown
+        self.imageBreakdown = imageBreakdown
     }
 
     public var totalSizeBytes: Int64 { entries.reduce(0) { $0 + $1.sizeBytes } }
@@ -334,6 +641,119 @@ public struct DockerInventory: Codable, Equatable, Sendable {
         let scaled = value * multiplier
         guard scaled.isFinite, scaled <= Double(Int64.max) else { return nil }
         return (Int64(scaled.rounded()), percent)
+    }
+
+    /// Parses `docker system df -v` output into image usage entries and local volume sizes/links.
+    public static func parseVerboseDF(_ output: String) -> DockerVerboseDF {
+        enum Section { case none, images, containers, volumes, buildCache }
+        guard let separator = try? NSRegularExpression(pattern: "\\s{2,}") else {
+            return DockerVerboseDF()
+        }
+
+        func splitColumns(_ line: String) -> [String] {
+            let range = NSRange(line.startIndex..., in: line)
+            let replaced = separator.stringByReplacingMatches(in: line, range: range, withTemplate: "\t")
+            return replaced.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+
+        var result = DockerVerboseDF()
+        var section: Section = .none
+        var imageColumns: [String: Int]?
+        var volumeColumns: [String: Int]?
+
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+
+            if lower.hasPrefix("images space usage:") {
+                section = .images
+                imageColumns = nil
+                result.hasImagesSection = true
+                continue
+            }
+            if lower.hasPrefix("containers space usage:") {
+                section = .containers
+                continue
+            }
+            if lower.hasPrefix("local volumes space usage:") {
+                section = .volumes
+                volumeColumns = nil
+                result.hasVolumesSection = true
+                continue
+            }
+            if lower.hasPrefix("build cache usage:") {
+                section = .buildCache
+                continue
+            }
+
+            switch section {
+            case .images:
+                let columns = splitColumns(line)
+                if imageColumns == nil {
+                    let upper = columns.map { $0.uppercased() }
+                    if upper.contains("REPOSITORY") && upper.contains("SIZE") {
+                        var map: [String: Int] = [:]
+                        for (idx, title) in upper.enumerated() { map[title] = idx }
+                        imageColumns = map
+                    }
+                    continue
+                }
+                guard let map = imageColumns,
+                      let repoIdx = map["REPOSITORY"],
+                      let tagIdx = map["TAG"],
+                      let sizeIdx = map["SIZE"],
+                      let containersIdx = map["CONTAINERS"],
+                      repoIdx < columns.count,
+                      tagIdx < columns.count,
+                      sizeIdx < columns.count,
+                      containersIdx < columns.count,
+                      let size = parseSize(columns[sizeIdx])?.bytes,
+                      let containerCount = Int(columns[containersIdx]) else { continue }
+
+                let imageID = map["IMAGE ID"].flatMap { $0 < columns.count ? columns[$0] : nil } ?? ""
+                let shared = map["SHARED SIZE"].flatMap { $0 < columns.count ? parseSize(columns[$0])?.bytes : nil } ?? 0
+                let unique = map["UNIQUE SIZE"].flatMap { $0 < columns.count ? parseSize(columns[$0])?.bytes : nil } ?? 0
+                result.images.append(DockerImageEntry(
+                    repository: columns[repoIdx],
+                    tag: columns[tagIdx],
+                    imageID: imageID,
+                    sizeBytes: max(0, size),
+                    sharedSizeBytes: max(0, shared),
+                    uniqueSizeBytes: max(0, unique),
+                    containerCount: max(0, containerCount)
+                ))
+
+            case .volumes:
+                let columns = splitColumns(line)
+                if volumeColumns == nil {
+                    let upper = columns.map { $0.uppercased() }
+                    if upper.contains("VOLUME NAME") && upper.contains("SIZE") {
+                        var map: [String: Int] = [:]
+                        for (idx, title) in upper.enumerated() { map[title] = idx }
+                        volumeColumns = map
+                    }
+                    continue
+                }
+                guard let map = volumeColumns,
+                      let nameIdx = map["VOLUME NAME"],
+                      let sizeIdx = map["SIZE"],
+                      nameIdx < columns.count,
+                      sizeIdx < columns.count else { continue }
+                let name = columns[nameIdx]
+                guard !name.isEmpty else { continue }
+                if let size = parseSize(columns[sizeIdx])?.bytes {
+                    result.volumeSizesByName[name] = max(0, size)
+                }
+                if let linksIdx = map["LINKS"], linksIdx < columns.count, Int(columns[linksIdx]) == 0 {
+                    result.unlinkedVolumeNames.append(name)
+                }
+
+            case .none, .containers, .buildCache:
+                continue
+            }
+        }
+        return result
     }
 
     public static func isDaemonStoppedError(_ stderr: String) -> Bool {
@@ -575,11 +995,75 @@ public struct SystemInventoryScanner: Sendable {
         }
 
         let entries = DockerInventory.parseSystemDF(output.stdout)
+
+        final class OutputBox: @unchecked Sendable {
+            var output: CommandOutput?
+        }
+        let volumesBox = OutputBox()
+        let verboseBox = OutputBox()
+        let detailGroup = DispatchGroup()
+        let runner = commandRunner
+        let cmdTimeout = timeout
+
+        detailGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            volumesBox.output = runner(dockerPath, ["volume", "ls", "--filter", "dangling=true", "--format", "{{.Name}}"], cmdTimeout)
+            detailGroup.leave()
+        }
+        detailGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            verboseBox.output = runner(dockerPath, ["system", "df", "-v"], cmdTimeout)
+            detailGroup.leave()
+        }
+        detailGroup.wait()
+
+        let verbose: DockerVerboseDF? = {
+            guard let out = verboseBox.output, out.exitCode == 0, !out.timedOut, !out.notFound else { return nil }
+            return DockerInventory.parseVerboseDF(out.stdout)
+        }()
+        let imageBreakdown: DockerImageBreakdown? = {
+            guard let verbose, verbose.hasImagesSection else { return nil }
+            return DockerImageBreakdown.from(entries: verbose.images)
+        }()
+        let volumeBreakdown: DockerVolumeBreakdown? = {
+            let sizesByName = verbose?.volumeSizesByName ?? [:]
+            if let volOut = volumesBox.output, volOut.exitCode == 0, !volOut.timedOut, !volOut.notFound {
+                let parsedNames = DockerVolumeBreakdown.parseDanglingVolumeNames(volOut.stdout)
+                let nonEmptyLines = volOut.stdout
+                    .split(whereSeparator: \.isNewline)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let unrelatedJSON = !nonEmptyLines.isEmpty
+                    && nonEmptyLines.allSatisfy { $0.hasPrefix("{") }
+                    && parsedNames.isEmpty
+                if unrelatedJSON {
+                    guard let verbose, verbose.hasVolumesSection else { return nil }
+                    return DockerVolumeBreakdown.classify(
+                        danglingVolumeNames: verbose.unlinkedVolumeNames,
+                        sizesByName: sizesByName
+                    )
+                }
+                return DockerVolumeBreakdown.classify(
+                    danglingVolumeNames: parsedNames,
+                    sizesByName: sizesByName
+                )
+            }
+            if let verbose, verbose.hasVolumesSection {
+                return DockerVolumeBreakdown.classify(
+                    danglingVolumeNames: verbose.unlinkedVolumeNames,
+                    sizesByName: sizesByName
+                )
+            }
+            return nil
+        }()
+
         return DockerInventory(
             status: .available,
             entries: entries,
             vmDisks: vmResult.disks,
-            vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess
+            vmDisksNeedFullDiskAccess: vmResult.needsFullDiskAccess,
+            volumeBreakdown: volumeBreakdown,
+            imageBreakdown: imageBreakdown
         )
     }
 
