@@ -114,6 +114,11 @@ enum CustomSort: String, CaseIterable, Hashable {
     case newest
 }
 
+enum AppsFilter: String, CaseIterable, Hashable {
+    case all
+    case multiVersion
+}
+
 /// A grouped list section. Tiny items fold under a toggle row so large items stay visible.
 struct Group: Identifiable, Equatable, Sendable {
     var kind: Kind

@@ -2447,6 +2447,254 @@ final class ModelTests: XCTestCase {
         try await render(MainView(model: devModel), true, "\(directory)/04-zombie-worktree-detail-en-dark.png", AppController.windowSize)
     }
 
+    func testBatchCAppsModelAndSpaceAdvisorWording() {
+        defer { ModaLocale.shared.preference = .system }
+
+        let now = Date()
+        let yesterday = now.addingTimeInterval(-86_400)
+        let ps2026 = InstalledApp(
+            path: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app",
+            name: "Adobe Photoshop 2026",
+            bundleID: "com.adobe.Photoshop",
+            version: "27.1.0",
+            lastUsed: yesterday,
+            officialUninstaller: OfficialUninstallerAdvice(kind: .adobeCreativeCloud, uninstallerPath: "/Applications/Adobe Photoshop 2026/Uninstall Adobe Photoshop 2026.app", managerName: "Adobe Creative Cloud"),
+            body: Item(id: 0, path: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app", kind: .folderItem, label: "Adobe Photoshop 2026", size: 4_800_000_000)
+        )
+        let ps2027 = InstalledApp(
+            path: "/Applications/Adobe Photoshop 2027/Adobe Photoshop 2027.app",
+            name: "Adobe Photoshop 2027",
+            bundleID: "com.adobe.Photoshop",
+            version: "28.0.0",
+            lastUsed: nil,
+            officialUninstaller: OfficialUninstallerAdvice(kind: .adobeCreativeCloud, uninstallerPath: "/Applications/Adobe Photoshop 2027/Uninstall Adobe Photoshop 2027.app", managerName: "Adobe Creative Cloud"),
+            body: Item(id: 1, path: "/Applications/Adobe Photoshop 2027/Adobe Photoshop 2027.app", kind: .folderItem, label: "Adobe Photoshop 2027", size: 5_200_000_000)
+        )
+        let notes = InstalledApp(
+            path: "/Applications/Notes.app",
+            name: "Notes",
+            bundleID: "com.acme.notes",
+            version: "1.0",
+            lastUsed: yesterday,
+            body: Item(id: 2, path: "/Applications/Notes.app", kind: .folderItem, label: "Notes", size: 200_000_000)
+        )
+
+        let model = CleanModel(store: ScanStore(url: nil), allowLiveHostSubsystems: false)
+        model.apps.show(AppsResult(apps: [ps2027, ps2026, notes]), date: now)
+        XCTAssertEqual(model.apps.duplicateFamilyCount, 1)
+        XCTAssertEqual(model.apps.duplicateAppCount, 2)
+        XCTAssertTrue(model.apps.isMostRecentlyUsedInDuplicateFamily(ps2026))
+        XCTAssertFalse(model.apps.isMostRecentlyUsedInDuplicateFamily(ps2027))
+
+        model.apps.filter = .multiVersion
+        XCTAssertEqual(model.apps.visible.map(\.name), ["Adobe Photoshop 2026", "Adobe Photoshop 2027"])
+        XCTAssertFalse(model.apps.showsUnclaimed)
+
+        XCTAssertEqual(SystemInventoryTab.allCases, [.docker, .apfs, .spaceAdvisor])
+        let highSwap = SwapAdvisory(source: .both, usedBytes: 22_400_000_000, allocatedBytes: 24_000_000_000, freeBytes: 1_600_000_000, swapfileCount: 22, swapfileBytes: 24_000_000_000)
+        let okSwap = SwapAdvisory(source: .sysctl, usedBytes: 6_200_000_000, allocatedBytes: 8_000_000_000)
+        XCTAssertTrue(highSwap.needsRestartReminder)
+        XCTAssertFalse(okSwap.needsRestartReminder)
+
+        ModaLocale.shared.preference = .chinese
+        XCTAssertEqual(SystemInventoryTab.spaceAdvisor.title, "空间顾问")
+        XCTAssertTrue(Wording.swapOverviewNotice(highSwap).contains("15 GB"))
+        XCTAssertTrue(Wording.imBuiltinPath(.wechat).contains("存储空间管理"))
+        XCTAssertTrue(Wording.imBuiltinPath(.feishuLark).contains("清理缓存"))
+        XCTAssertTrue(Wording.officialUninstallerTitle(ps2026.officialUninstaller!).contains("Adobe Creative Cloud"))
+
+        ModaLocale.shared.preference = .english
+        XCTAssertEqual(SystemInventoryTab.spaceAdvisor.title, "Space Advisor")
+        XCTAssertTrue(Wording.swapOverviewNotice(highSwap).contains("15 GB"))
+        XCTAssertTrue(Wording.lastUsedSummary(nil, neverOpened: true).contains("Never opened"))
+    }
+
+    /// Renders exactly 4 sanitized Batch C acceptance screenshots when `MODACLEAN_BATCH_C_RENDER=<dir>` is set.
+    func testRenderBatchCShots() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MODACLEAN_BATCH_C_RENDER"] else {
+            throw XCTSkip("MODACLEAN_BATCH_C_RENDER not set")
+        }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        _ = NSApplication.shared
+        let previousIcon = NSApplication.shared.applicationIconImage
+        defer { NSApplication.shared.applicationIconImage = previousIcon }
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            let iconURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/modaClean.png")
+            if let icon = NSImage(contentsOf: iconURL) {
+                NSApplication.shared.applicationIconImage = icon
+            }
+        }
+        ModaTheme.registerBrandFont()
+        defer { ModaLocale.shared.preference = .system }
+
+        let now = Date()
+        let advisor = SpaceAdvisorInventory(
+            icloudDrive: ICloudDriveAdvisory(
+                status: .available,
+                rootPath: "/Users/demo/Library/Mobile Documents/com~apple~CloudDocs",
+                totalLocalBytes: 18_400_000_000,
+                topDirectories: [
+                    ICloudDriveDirectory(name: "Design Assets", path: "/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/Design Assets", localBytes: 9_800_000_000, localFiles: 412, modified: now.addingTimeInterval(-3 * 86_400)),
+                    ICloudDriveDirectory(name: "Project Archive", path: "/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/Project Archive", localBytes: 5_400_000_000, localFiles: 189, modified: now.addingTimeInterval(-19 * 86_400)),
+                    ICloudDriveDirectory(name: "Video Drafts", path: "/Users/demo/Library/Mobile Documents/com~apple~CloudDocs/Video Drafts", localBytes: 3_200_000_000, localFiles: 28, modified: now.addingTimeInterval(-42 * 86_400)),
+                ],
+                skippedDatalessCount: 148
+            ),
+            swap: SwapAdvisory(
+                source: .both,
+                usedBytes: 22_400_000_000,
+                allocatedBytes: 25_769_803_776,
+                freeBytes: 3_369_803_776,
+                swapfileCount: 24,
+                swapfileBytes: 25_769_803_776,
+                encrypted: true
+            ),
+            tartVMs: TartVMAdvisory(
+                status: .available,
+                rootPath: "/Users/demo/.tart/vms",
+                vms: [
+                    TartVMInfo(
+                        name: "macos-test-vm",
+                        path: "/Users/demo/.tart/vms/macos-test-vm",
+                        logicalBytes: 50_000_000_000,
+                        allocatedBytes: 28_600_000_000,
+                        privateBytes: 7_200_000_000,
+                        sharesBlocks: true,
+                        lastModified: now.addingTimeInterval(-47 * 86_400),
+                        idleDays: 47,
+                        deleteCommand: "tart delete macos-test-vm"
+                    ),
+                    TartVMInfo(
+                        name: "ubuntu-ci-base",
+                        path: "/Users/demo/.tart/vms/ubuntu-ci-base",
+                        logicalBytes: 30_000_000_000,
+                        allocatedBytes: 14_800_000_000,
+                        privateBytes: 14_800_000_000,
+                        sharesBlocks: false,
+                        lastModified: now.addingTimeInterval(-6 * 86_400),
+                        idleDays: 6,
+                        deleteCommand: "tart delete ubuntu-ci-base"
+                    ),
+                ]
+            ),
+            imMedia: IMMediaAdvisory(apps: [
+                IMMediaAppFootprint(kind: .wechat, paths: ["/Users/demo/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"], totalBytes: 19_200_000_000, permissionRequired: false, present: true),
+                IMMediaAppFootprint(kind: .feishuLark, paths: ["/Users/demo/Library/Application Support/LarkShell"], totalBytes: 8_600_000_000, permissionRequired: false, present: true),
+            ])
+        )
+
+        let inventory = SystemInventory(
+            docker: DockerInventory(
+                status: .available,
+                entries: [
+                    DockerDFEntry(category: .images, totalCount: 9, activeCount: 3, sizeBytes: 11_400_000_000, reclaimableBytes: 6_200_000_000, reclaimablePercent: 54),
+                    DockerDFEntry(category: .buildCache, totalCount: 18, activeCount: 0, sizeBytes: 4_800_000_000, reclaimableBytes: 4_800_000_000, reclaimablePercent: 100),
+                ],
+                vmDisks: [
+                    DockerVMDisk(runtime: .dockerDesktop, label: "Docker Desktop", path: "/Users/demo/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw", allocatedBytes: 19_600_000_000, logicalBytes: 64_000_000_000),
+                ]
+            ),
+            apfs: APFSSnapshotsInventory(
+                status: .available,
+                snapshots: [
+                    APFSSnapshot(name: "com.apple.TimeMachine.2027-01-01-090000.local", dateToken: "2027-01-01-090000", date: now.addingTimeInterval(-86_400), isTimeMachine: true),
+                ]
+            ),
+            advisor: advisor,
+            scannedAt: now
+        )
+
+        let invModel = CleanModel(store: ScanStore(url: nil), access: access(Switch(), nil), allowLiveHostSubsystems: false)
+        invModel.disk = Disk(total: 1_000_000_000_000, free: 186_000_000_000, importantFree: 224_000_000_000)
+        invModel.inventory.show(inventory)
+
+        // 1. Space Advisor tab (EN, dark)
+        ModaLocale.shared.preference = .english
+        try await render(SystemInventorySheet(model: invModel, initialTab: .spaceAdvisor), true, "\(directory)/01-space-advisor-en-dark.png", nil)
+
+        // 2. Space Advisor tab (ZH, light)
+        ModaLocale.shared.preference = .chinese
+        try await render(SystemInventorySheet(model: invModel, initialTab: .spaceAdvisor), false, "\(directory)/02-space-advisor-zh-light.png", nil)
+
+        // 3. Overview (ZH, light): subtle Swap > 15 GB notice + Space Advisor entry card alongside Docker & APFS cards
+        let devItems: [Item] = [
+            Item(id: 0, path: "/Users/demo/projects/web/node_modules", kind: .artifact, label: "node_modules", freed: 2_840_000_000, size: 2_840_000_000, files: 19_200, modified: now.addingTimeInterval(-5 * 86_400), verdict: .safe, reasons: [.regenerable]),
+            Item(id: 1, path: "/Users/demo/projects/core/.build", kind: .artifact, label: ".build", freed: 4_120_000_000, size: 4_120_000_000, files: 6_400, modified: now.addingTimeInterval(-9 * 86_400), verdict: .safe, reasons: [.regenerable]),
+            Item(id: 2, path: "/Users/demo/worktrees/feature-archive", kind: .worktree, label: "feature-archive", freed: 1_320_000_000, size: 1_320_000_000, files: 810, modified: now.addingTimeInterval(-19 * 86_400), verdict: .review, reasons: [.notGit]),
+        ]
+        var devStats = ScanStats()
+        devStats.files = 26_410
+        devStats.directories = 1_480
+        devStats.seconds = 1.7
+        invModel.mode = .devAI
+        invModel.page = .overview
+        invModel.show(ScanResult(items: devItems, bundles: [], stats: devStats, skippedFolders: []), date: now)
+        invModel.disk = Disk(total: 1_000_000_000_000, free: 186_000_000_000, importantFree: 224_000_000_000)
+        try await render(MainView(model: invModel), false, "\(directory)/03-overview-swap-advisor-zh-light.png", AppController.windowSize)
+
+        // 4. Apps view (EN, dark): multi-version duplicate grouping + lastUsed + Adobe Creative Cloud official uninstaller notice
+        ModaLocale.shared.preference = .english
+        let appsModel = CleanModel(store: ScanStore(url: nil), access: access(Switch(), nil), allowLiveHostSubsystems: false)
+        let ps2026 = InstalledApp(
+            path: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app",
+            name: "Adobe Photoshop 2026",
+            bundleID: "com.adobe.Photoshop",
+            version: "27.1.0",
+            lastUsed: now.addingTimeInterval(-22 * 3_600),
+            officialUninstaller: OfficialUninstallerAdvice(kind: .adobeCreativeCloud, uninstallerPath: "/Applications/Adobe Photoshop 2026/Uninstall Adobe Photoshop 2026.app", managerName: "Adobe Creative Cloud"),
+            body: Item(id: 0, path: "/Applications/Adobe Photoshop 2026/Adobe Photoshop 2026.app", kind: .folderItem, label: "Adobe Photoshop 2026", size: 4_850_000_000),
+            caches: [Item(id: 1, path: "/Users/demo/Library/Caches/com.adobe.Photoshop", kind: .appCache, label: "com.adobe.Photoshop", freed: 420_000_000, size: 420_000_000, verdict: .safe, reasons: [.appCache])],
+            data: [Item(id: 2, path: "/Users/demo/Library/Application Support/Adobe/Photoshop 2026", kind: .appData, label: "Photoshop 2026", freed: 0, size: 1_120_000_000)],
+            shared: ["/Users/demo/Library/Caches/com.adobe.Photoshop"]
+        )
+        let ps2027 = InstalledApp(
+            path: "/Applications/Adobe Photoshop 2027/Adobe Photoshop 2027.app",
+            name: "Adobe Photoshop 2027",
+            bundleID: "com.adobe.Photoshop",
+            version: "28.0.0",
+            lastUsed: nil,
+            officialUninstaller: OfficialUninstallerAdvice(kind: .adobeCreativeCloud, uninstallerPath: "/Applications/Adobe Photoshop 2027/Uninstall Adobe Photoshop 2027.app", managerName: "Adobe Creative Cloud"),
+            body: Item(id: 3, path: "/Applications/Adobe Photoshop 2027/Adobe Photoshop 2027.app", kind: .folderItem, label: "Adobe Photoshop 2027", size: 5_240_000_000),
+            caches: [Item(id: 4, path: "/Users/demo/Library/Caches/com.adobe.Photoshop", kind: .appCache, label: "com.adobe.Photoshop", freed: 420_000_000, size: 420_000_000, verdict: .safe, reasons: [.appCache])],
+            shared: ["/Users/demo/Library/Caches/com.adobe.Photoshop"]
+        )
+        let blender42 = InstalledApp(
+            path: "/Applications/Blender 4.2/Blender 4.2.app",
+            name: "Blender 4.2",
+            bundleID: "org.blenderfoundation.blender",
+            version: "4.2.3",
+            lastUsed: now.addingTimeInterval(-3 * 86_400),
+            body: Item(id: 5, path: "/Applications/Blender 4.2/Blender 4.2.app", kind: .folderItem, label: "Blender 4.2", size: 1_180_000_000)
+        )
+        let blender43 = InstalledApp(
+            path: "/Applications/Blender 4.3/Blender 4.3.app",
+            name: "Blender 4.3",
+            bundleID: "org.blenderfoundation.blender",
+            version: "4.3.0",
+            lastUsed: now.addingTimeInterval(-45 * 86_400),
+            body: Item(id: 6, path: "/Applications/Blender 4.3/Blender 4.3.app", kind: .folderItem, label: "Blender 4.3", size: 1_310_000_000)
+        )
+        let illustrator = InstalledApp(
+            path: "/Applications/Adobe Illustrator 2026/Adobe Illustrator 2026.app",
+            name: "Adobe Illustrator 2026",
+            bundleID: "com.adobe.illustrator",
+            version: "30.0.0",
+            lastUsed: now.addingTimeInterval(-12 * 86_400),
+            officialUninstaller: OfficialUninstallerAdvice(kind: .adobeCreativeCloud, uninstallerPath: "/Applications/Adobe Illustrator 2026/Uninstall Adobe Illustrator 2026.app", managerName: "Adobe Creative Cloud"),
+            body: Item(id: 7, path: "/Applications/Adobe Illustrator 2026/Adobe Illustrator 2026.app", kind: .folderItem, label: "Adobe Illustrator 2026", size: 3_420_000_000)
+        )
+        appsModel.mode = .mac
+        appsModel.page = .apps
+        appsModel.apps.show(AppsResult(apps: [ps2026, ps2027, illustrator, blender43, blender42]), date: now)
+        appsModel.apps.filter = .multiVersion
+        appsModel.focused = ps2026.path
+        try await render(MainView(model: appsModel), true, "\(directory)/04-apps-multiversion-uninstaller-en-dark.png", AppController.windowSize)
+    }
+
     private func render(_ view: some View, _ dark: Bool, _ path: String, _ size: CGSize? = nil) async throws {
         let host = NSHostingView(rootView: view.appLocale())
         host.safeAreaRegions = []

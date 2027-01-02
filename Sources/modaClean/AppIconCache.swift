@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// Path-keyed app icon cache with a hard capacity so scrolling a long Apps list
 /// does not keep asking Launch Services or grow without bound.
@@ -20,7 +21,12 @@ final class AppIconCache {
 
     init(capacity: Int = AppIconCache.defaultCapacity, loader: Loader? = nil) {
         self.capacity = max(1, capacity)
-        self.loader = loader ?? { NSWorkspace.shared.icon(forFile: $0) }
+        self.loader = loader ?? { path in
+            if !FileManager.default.fileExists(atPath: path), path.lowercased().hasSuffix(".app") {
+                return NSWorkspace.shared.icon(for: .applicationBundle)
+            }
+            return NSWorkspace.shared.icon(forFile: path)
+        }
     }
 
     var count: Int { images.count }
