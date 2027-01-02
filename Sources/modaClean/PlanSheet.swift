@@ -430,8 +430,24 @@ struct PlanSheet: View {
                 .scrollBounceBehavior(.basedOnSize)
             }
         }
+        if let advice = app.officialUninstaller {
+            ModaInlineBanner(
+                tone: .warning,
+                message: Wording.officialUninstallerDetail(advice),
+                title: Wording.officialUninstallerTitle(advice),
+                symbol: "wrench.and.screwdriver",
+                actionTitle: advice.uninstallerPath != nil ? tr("在访达中显示卸载器", "Show Uninstaller") : nil,
+                onAction: advice.uninstallerPath.map { path in
+                    { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+                }
+            )
+        }
         let missing = app.data.filter { $0.reasons == [.notCounted] }.count
         VStack(alignment: .leading, spacing: 6) {
+            if model.apps.isMostRecentlyUsedInDuplicateFamily(app) {
+                Text(tr("这是多版本应用中最近使用的一份，卸载前请确认是否要改用其他版本。", "This is the most recently used copy in its multi-version family. Confirm before removing it."))
+                    .foregroundStyle(ModaTheme.warning)
+            }
             Text(tr("这些文件里可能有设置、登录状态和聊天记录。想以后重装接着用，就取消勾选。", "These can hold settings, sign-ins, and messages. Uncheck anything you’d want if you install the app again."))
             if missing > 0 { Text(tr("另有 \(missing) 个位置没有读取权限，会留在原处。打开「完全磁盘访问权限」并重新扫描后可以一起移走。", "\(missing) more location\(missing == 1 ? "" : "s") can’t be read and will stay. Turn on Full Disk Access and scan again to include \(missing == 1 ? "it" : "them").")) }
             if !app.shared.isEmpty { Text(tr("与其他应用共用的文件会保留。", "Files shared with another app stay.")) }

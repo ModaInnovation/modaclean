@@ -356,7 +356,8 @@ final class CleanModel {
         // macOS 可能在启动之后才确认权限，此时也要恢复尚未打开的页面。
         restoreFolderAndAppScans()
         refreshTrashMonitor()
-        if inventory.inventory?.docker.vmDisksNeedFullDiskAccess == true {
+        if inventory.inventory?.docker.vmDisksNeedFullDiskAccess == true
+            || inventory.inventory?.advisor?.needsFullDiskAccess == true {
             inventory.refresh(fullDiskAccess: true)
         }
         // macOS can take a moment after launch to apply the switch, so this may still be the way back.

@@ -159,4 +159,121 @@ final class AppsScannerTests: Fixture {
         scanner.cancel()
         XCTAssertNil(scanner.run())
     }
+
+    // MARK: - Batch C: Spotlight Last Used, Multi-Version Grouping & Official Uninstaller
+
+    func testLastUsedDateExtractionAndInjection() throws {
+        let expected = Date(timeIntervalSince1970: 1_798_000_000)
+        try install("apps/Tool.app", "com.acme.tool")
+        var scanOptions = options
+        scanOptions.runningAppsOverride = []
+        let toolPath = url("apps/Tool.app").path
+        let result = try XCTUnwrap(AppsScanner(
+            options: scanOptions,
+            support: url("support"),
+            fullDiskAccess: true,
+            lastUsedLookup: { path in path == toolPath ? expected : nil }
+        ).run())
+        XCTAssertEqual(try app(result, "com.acme.tool").lastUsed, expected)
+        XCTAssertNil(AppsScanner.spotlightLastUsedDate(atPath: url("apps/Nonexistent.app").path))
+    }
+
+    func testMultiVersionGroupingPositiveNegativeAndLastUsedFirstRanking() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let yesterday = now.addingTimeInterval(-86_400)
+        let twoMonthsAgo = now.addingTimeInterval(-60 * 86_400)
+
+        func makeApp(_ name: String, _ id: String, version: String, lastUsed: Date?, size: Int64 = 1_000_000_000) -> InstalledApp {
+            let path = "/Applications/\(name)/\(name).app"
+            return InstalledApp(
+                path: path,
+                name: name,
+                bundleID: id,
+                version: version,
+                lastUsed: lastUsed,
+                body: Item(id: 0, path: path, kind: .folderItem, label: name, size: size)
+            )
+        }
+
+        // Older Photoshop 2026 used yesterday MUST outrank unopened newer Photoshop 2027.
+        let ps2026 = makeApp("Adobe Photoshop 2026", "com.adobe.Photoshop", version: "27.1", lastUsed: yesterday, size: 4_200_000_000)
+        let ps2027 = makeApp("Adobe Photoshop 2027", "com.adobe.Photoshop", version: "28.0", lastUsed: nil, size: 4_600_000_000)
+        let ai2026 = makeApp("Adobe Illustrator 2026", "com.adobe.illustrator", version: "30.0", lastUsed: twoMonthsAgo, size: 3_100_000_000)
+        let blender42 = makeApp("Blender 4.2", "org.blenderfoundation.blender", version: "4.2", lastUsed: yesterday)
+        let blender43 = makeApp("Blender 4.3", "org.blenderfoundation.blender", version: "4.3", lastUsed: twoMonthsAgo)
+        let xcode16 = makeApp("Xcode 16", "com.apple.dt.Xcode", version: "16.4", lastUsed: twoMonthsAgo)
+        let xcode26 = makeApp("Xcode 26", "com.apple.dt.Xcode", version: "26.0", lastUsed: yesterday)
+        let chrome = makeApp("Google Chrome", "com.google.Chrome", version: "130", lastUsed: yesterday)
+        let canary = makeApp("Google Chrome Canary", "com.google.Chrome.canary", version: "132", lastUsed: yesterday)
+        let cinema4D = makeApp("Cinema 4D", "net.maxon.cinema4d", version: "2026", lastUsed: yesterday)
+        let studioA = makeApp("Studio 1", "com.alpha.studio", version: "1.0", lastUsed: yesterday)
+        let studioB = makeApp("Studio 2", "com.beta.studio", version: "2.0", lastUsed: twoMonthsAgo)
+
+        let all = [ps2027, ps2026, ai2026, blender43, blender42, xcode16, xcode26, chrome, canary, cinema4D, studioA, studioB]
+        let families = AppsScanner.multiVersionFamilies(in: all)
+
+        XCTAssertEqual(Set(families.map(\.displayName)), ["Adobe Photoshop", "Blender", "Xcode"])
+
+        let photoshop = families.first { $0.displayName == "Adobe Photoshop" }!
+        XCTAssertEqual(photoshop.apps.map(\.name), ["Adobe Photoshop 2026", "Adobe Photoshop 2027"])
+        XCTAssertEqual(photoshop.mostRecentlyUsedPath, ps2026.path)
+
+        let blender = families.first { $0.displayName == "Blender" }!
+        XCTAssertEqual(blender.apps.map(\.name), ["Blender 4.2", "Blender 4.3"])
+        XCTAssertEqual(blender.mostRecentlyUsedPath, blender42.path)
+
+        let xcode = families.first { $0.displayName == "Xcode" }!
+        XCTAssertEqual(xcode.apps.map(\.name), ["Xcode 26", "Xcode 16"])
+        XCTAssertEqual(xcode.mostRecentlyUsedPath, xcode26.path)
+
+        // Negative non-collision checks
+        XCTAssertEqual(AppsScanner.normalizedProductFamily(name: "Adobe Photoshop 2026").key, "adobe photoshop")
+        XCTAssertEqual(AppsScanner.normalizedProductFamily(name: "Adobe Illustrator 2026").key, "adobe illustrator")
+        XCTAssertEqual(AppsScanner.normalizedProductFamily(name: "Cinema 4D").key, "cinema 4d")
+        XCTAssertEqual(AppsScanner.normalizedProductFamily(name: "Google Chrome Canary").key, "google chrome canary")
+    }
+
+    func testOfficialUninstallerDetectionAndLegacyCodableDecoding() throws {
+        try install("apps/Adobe Photoshop 2027/Adobe Photoshop 2027.app", "com.adobe.Photoshop")
+        try install("apps/Adobe Photoshop 2027/Uninstall Adobe Photoshop 2027.app", "com.adobe.uninstall")
+        try install("apps/Audio Suite/SynthApp.app", "com.acme.synth")
+        try install("apps/Audio Suite/Uninstaller.app", "com.acme.synth.uninstaller")
+        try install("apps/Uninstall OtherTool.app", "com.acme.other.uninstaller")
+        try install("apps/PlainApp.app", "com.acme.plain")
+
+        var scanOptions = options
+        scanOptions.runningAppsOverride = []
+        let result = try XCTUnwrap(AppsScanner(options: scanOptions, support: url("support"), fullDiskAccess: true).run())
+
+        let photoshop = try app(result, "com.adobe.Photoshop")
+        XCTAssertEqual(photoshop.officialUninstaller?.kind, .adobeCreativeCloud)
+        XCTAssertEqual(photoshop.officialUninstaller?.managerName, "Adobe Creative Cloud")
+        XCTAssertTrue(photoshop.officialUninstaller?.uninstallerPath?.hasSuffix("Uninstall Adobe Photoshop 2027.app") == true)
+
+        let synth = try app(result, "com.acme.synth")
+        XCTAssertEqual(synth.officialUninstaller?.kind, .bundledUninstaller)
+        XCTAssertTrue(synth.officialUninstaller?.uninstallerPath?.hasSuffix("Uninstaller.app") == true)
+
+        let plain = try app(result, "com.acme.plain")
+        XCTAssertNil(plain.officialUninstaller, "Unrelated root uninstaller must not attach to ordinary apps")
+
+        // Backward-compatible decoding without `lastUsed` or `officialUninstaller`.
+        let legacyJSON = """
+        {
+          "path": "/Applications/Legacy.app",
+          "name": "Legacy",
+          "bundleID": "com.acme.legacy",
+          "body": { "id": 0, "path": "/Applications/Legacy.app", "kind": "folderItem", "label": "Legacy", "freed": 0, "size": 1024, "files": 1, "inode": 1, "repositories": [], "reasons": [] },
+          "caches": [],
+          "data": [],
+          "shared": [],
+          "guessed": [],
+          "systemParts": [],
+          "needsAdmin": false
+        }
+        """
+        let decoded = try JSONDecoder().decode(InstalledApp.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decoded.lastUsed)
+        XCTAssertNil(decoded.officialUninstaller)
+    }
 }

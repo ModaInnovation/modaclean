@@ -98,13 +98,16 @@ struct AppsView: View {
 
     private func results(_ result: AppsResult) -> some View {
         VStack(spacing: 0) {
+            if apps.duplicateFamilyCount > 0 || apps.filter != .all {
+                filterBar
+            }
             VStack(alignment: .leading, spacing: 8) {
                 if !result.fullDiskAccess && model.access.granted {
                     ModaInlineBanner(message: tr("上次扫描时权限有限，重新扫描可统计更多应用数据。", "The last scan had limited access. Rescan to include more app data."))
                 } else if !result.fullDiskAccess, !hideAccessHint {
                     ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 2) { DiskAccessGuide(model: model) { hideAccessHint = true } }
                 }
-                if !guiding, apps.map.first.map({ $0.tiles.count > 1 }) == true {
+                if !guiding, apps.filter == .all, apps.map.first.map({ $0.tiles.count > 1 }) == true {
                     VStack(alignment: .leading, spacing: 0) {
                         SpaceMap(blocks: apps.map, model: model, hovered: $hovered) { tile in
                             model.open(tile)
@@ -122,28 +125,60 @@ struct AppsView: View {
         }
     }
 
+    private var filterBar: some View {
+        HStack(spacing: 8) {
+            ModaSegmentedPicker(
+                tr("应用筛选", "App filter"),
+                selection: $apps.filter,
+                options: AppsFilter.allCases,
+                label: { filter in
+                    switch filter {
+                    case .all:
+                        tr("全部应用", "All Apps")
+                    case .multiVersion:
+                        tr("多版本重复 (\(apps.duplicateFamilyCount))", "Multi-Version (\(apps.duplicateFamilyCount))")
+                    }
+                }
+            )
+            .controlSize(.small)
+            if apps.filter == .multiVersion {
+                Text(tr("按最近使用时间排序（保护在用旧版）", "Ranked by last used date (protects active older copies)"))
+                    .font(ModaTypography.caption)
+                    .foregroundStyle(ModaTheme.quiet)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 8)
+    }
+
     private func list(_ result: AppsResult) -> some View {
-        let largest = max(1, apps.visible.first?.size ?? 1)
+        let largest = max(1, apps.visible.map(\.size).max() ?? 1)
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(apps.visible) { app in
-                        AppRow(
-                            app: app,
-                            share: Double(app.size) / Double(largest),
-                            check: check(app),
-                            focused: model.focused == app.path,
-                            toggle: { toggle(app) },
-                            focus: { model.focused = app.path; focus = .list }
-                        )
-                        .id(app.path)
-                    }
-                    if apps.showsUnclaimed {
-                        UnclaimedRow(count: result.unclaimed.count, bytes: apps.unclaimedSize, focused: model.focused == AppsModel.unclaimed) {
-                            model.focused = AppsModel.unclaimed
-                            focus = .list
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: apps.filter == .multiVersion ? .sectionHeaders : []) {
+                    if apps.filter == .multiVersion {
+                        ForEach(apps.visibleFamilies) { family in
+                            Section {
+                                ForEach(family.apps) { app in
+                                    appRow(app, largest: largest, family: family)
+                                }
+                            } header: {
+                                FamilyGroupHeader(family: family)
+                            }
                         }
-                        .id(AppsModel.unclaimed)
+                    } else {
+                        ForEach(apps.visible) { app in
+                            appRow(app, largest: largest, family: apps.family(for: app))
+                        }
+                        if apps.showsUnclaimed {
+                            UnclaimedRow(count: result.unclaimed.count, bytes: apps.unclaimedSize, focused: model.focused == AppsModel.unclaimed) {
+                                model.focused = AppsModel.unclaimed
+                                focus = .list
+                            }
+                            .id(AppsModel.unclaimed)
+                        }
                     }
                 }
                 .padding(.vertical, 6)
@@ -181,8 +216,60 @@ struct AppsView: View {
         return picked.isEmpty ? .off : safe.allSatisfy(model.isSelected) ? .on : .mixed
     }
 
+    private func appRow(_ app: InstalledApp, largest: Int64, family: AppVersionFamily?) -> some View {
+        let badge: AppRow.Badge? = {
+            guard let family else { return nil }
+            if family.mostRecentlyUsedPath == app.path {
+                return .mostRecentlyUsed
+            }
+            if family.hasActiveUsageLeader {
+                return app.lastUsed == nil ? .duplicateUnused : .duplicateOlder
+            }
+            return .multiVersion
+        }()
+        return AppRow(
+            app: app,
+            share: Double(app.size) / Double(largest),
+            check: check(app),
+            badge: badge,
+            focused: model.focused == app.path,
+            toggle: { toggle(app) },
+            focus: { model.focused = app.path; focus = .list }
+        )
+        .id(app.path)
+    }
+
     private func toggle(_ app: InstalledApp) {
         if check(app) == .on { model.set(app.caches, false) } else { model.set(app.caches.filter { $0.verdict == .safe }, true) }
+    }
+}
+
+private struct FamilyGroupHeader: View {
+    let family: AppVersionFamily
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ModaTheme.accentText)
+                .accessibilityHidden(true)
+            Text(family.displayName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.textPrimary)
+            Text(tr("\(family.apps.count) 个版本", "\(family.apps.count) versions"))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(ModaTheme.quiet)
+            Spacer()
+            Text(Wording.size(family.totalBytes))
+                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(ModaTheme.textSecondary)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .background(ModaTheme.surfaceWindow.opacity(0.96))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(ModaTheme.separator).frame(height: 0.5)
+        }
     }
 }
 
@@ -209,9 +296,17 @@ struct AppIcon: View {
 }
 
 private struct AppRow: View {
+    enum Badge {
+        case mostRecentlyUsed
+        case duplicateUnused
+        case duplicateOlder
+        case multiVersion
+    }
+
     let app: InstalledApp
     let share: Double
     let check: CheckMark.State?
+    let badge: Badge?
     let focused: Bool
     let toggle: () -> Void
     let focus: () -> Void
@@ -219,12 +314,48 @@ private struct AppRow: View {
 
     private var parts: String {
         let common = app.caches.reduce(Int64(0)) { app.shared.contains($1.path) ? $0 + $1.size : $0 }
+        let lastUsedText: String? = {
+            if let lastUsed = app.lastUsed {
+                return Wording.lastUsedSummary(lastUsed)
+            }
+            if badge == .duplicateUnused {
+                return Wording.lastUsedSummary(nil, neverOpened: true)
+            }
+            return nil
+        }()
         return [
             tr("本体 \(Wording.size(app.body.size))", "App \(Wording.size(app.body.size))"),
             app.cacheSize > 0 ? tr("缓存 \(Wording.size(app.cacheSize))", "Caches \(Wording.size(app.cacheSize))") : nil,
-            common > 0 ? tr("共用缓存 \(Wording.size(common))", "Shared caches \(Wording.size(common))") : nil,
+            common > 0 ? tr("共用 \(Wording.size(common))", "Shared \(Wording.size(common))") : nil,
             app.dataSize > 0 ? tr("数据 \(Wording.size(app.dataSize))", "Data \(Wording.size(app.dataSize))") : nil,
+            lastUsedText,
         ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private var badgePill: some View {
+        switch badge {
+        case .mostRecentlyUsed:
+            pill(tr("最近使用", "Most recently used"), color: Verdict.safe.color, glow: Verdict.safe.glow)
+        case .duplicateUnused:
+            pill(tr("多版本 · 未打开", "Duplicate · Never opened"), color: Verdict.review.color, glow: Verdict.review.glow)
+        case .duplicateOlder:
+            pill(tr("多版本 · 较少使用", "Duplicate · Older use"), color: Verdict.review.color, glow: Verdict.review.glow)
+        case .multiVersion:
+            pill(tr("多版本", "Multi-version"), color: ModaTheme.textSecondary, glow: ModaTheme.textTertiary)
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func pill(_ text: String, color: Color, glow: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(glow.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .lineLimit(1)
+            .fixedSize()
     }
 
     var body: some View {
@@ -236,9 +367,18 @@ private struct AppRow: View {
                 Color.clear.frame(width: 16, height: 16)
             }
             AppIcon(path: app.path, size: 30).padding(.leading, 2)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(app.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                Text(parts).font(.system(size: 11.5).monospacedDigit()).foregroundStyle(ModaTheme.quiet).lineLimit(1)
+            VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 6) {
+                    Text(app.name).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    badgePill
+                    if app.officialUninstaller != nil {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Verdict.review.color)
+                            .accessibilityLabel(tr("建议使用官方卸载器", "Official uninstaller recommended"))
+                    }
+                }
+                Text(parts).font(.system(size: 11).monospacedDigit()).foregroundStyle(ModaTheme.quiet).lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 5) {
@@ -248,7 +388,7 @@ private struct AppRow: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 46)
+        .frame(height: 48)
         .background(focused ? ModaTheme.selectedFill : hovered ? ModaTheme.well : .clear, in: shape)
         .contentShape(shape)
         .padding(.horizontal, 8)
@@ -344,7 +484,19 @@ struct AppDetail: View {
             AppIcon(path: app.path, size: 52).padding(.bottom, 4)
             Text(app.name).font(.system(size: 16, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
             if let version = app.version { Text(tr("版本 \(version)", "Version \(version)")).font(.system(size: 11.5)).foregroundStyle(ModaTheme.quiet) }
+            Text(Wording.lastUsedSummary(app.lastUsed, neverOpened: model.apps.family(for: app)?.hasActiveUsageLeader == true && app.lastUsed == nil))
+                .font(.system(size: 11.5))
+                .foregroundStyle(app.lastUsed != nil ? ModaTheme.textSecondary : ModaTheme.quiet)
             Text(app.bundleID).font(.system(size: 11, design: .monospaced)).foregroundStyle(ModaTheme.quiet).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+        if let family = model.apps.family(for: app) {
+            multiVersionCard(family, current: app)
+        }
+        if let advice = app.officialUninstaller {
+            officialUninstallerCard(advice)
+        }
+        if app.showsIMMediaGuidance, let imKind = app.imMediaKind {
+            imGuidanceCard(imKind)
         }
         section(tr("本体", "App"), app.body.size, [app.body])
         if !app.caches.isEmpty {
@@ -382,6 +534,112 @@ struct AppDetail: View {
             }
             .buttonStyle(ActionStyle(size: .small))
         }
+    }
+
+    private func multiVersionCard(_ family: AppVersionFamily, current: InstalledApp) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: 7) {
+            Label(
+                tr("检测到 \(family.apps.count) 个版本（按最近使用排序）", "\(family.apps.count) versions installed (ranked by last used)"),
+                systemImage: "square.stack.3d.up"
+            )
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(ModaTheme.accentText)
+
+            ForEach(family.apps) { member in
+                let isLeader = family.mostRecentlyUsedPath == member.path
+                let isCurrent = member.path == current.path
+                Button {
+                    model.focused = member.path
+                } label: {
+                    HStack(alignment: .center, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 5) {
+                                Text(member.name)
+                                    .font(.system(size: 11.5, weight: isCurrent ? .semibold : .medium))
+                                    .foregroundStyle(ModaTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 2)
+                                if isLeader {
+                                    Text(tr("最近使用", "Most recent"))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(Verdict.safe.color)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Verdict.safe.glow.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .fixedSize()
+                                } else if family.hasActiveUsageLeader {
+                                    Text(member.lastUsed == nil ? tr("未打开", "Unused") : tr("较旧", "Older"))
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(Verdict.review.color)
+                                        .padding(.horizontal, 4.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Verdict.review.glow.opacity(0.16), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .fixedSize()
+                                }
+                            }
+                            Text(Wording.lastUsedSummary(member.lastUsed, neverOpened: family.hasActiveUsageLeader && member.lastUsed == nil))
+                                .font(.system(size: 10))
+                                .foregroundStyle(isLeader ? Verdict.safe.color : ModaTheme.quiet)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(isCurrent ? ModaTheme.selectedFill : ModaTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ModaTheme.accentSubtle.opacity(0.45), in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.accentText.opacity(0.25), lineWidth: 0.75))
+    }
+
+    private func officialUninstallerCard(_ advice: OfficialUninstallerAdvice) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: 6) {
+            Label(Wording.officialUninstallerTitle(advice), systemImage: "wrench.and.screwdriver")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Verdict.review.color)
+            Text(Wording.officialUninstallerDetail(advice))
+                .font(.system(size: 11))
+                .foregroundStyle(ModaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let uninstallerPath = advice.uninstallerPath {
+                Button(tr("在访达中显示卸载器", "Show Uninstaller in Finder")) {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: uninstallerPath)])
+                }
+                .buttonStyle(ActionStyle(size: .small))
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Verdict.review.glow.opacity(0.12), in: shape)
+        .overlay(shape.strokeBorder(Verdict.review.color.opacity(0.32), lineWidth: 0.75))
+    }
+
+    private func imGuidanceCard(_ kind: IMMediaAppKind) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: 5) {
+            Label(tr("内置媒体缓存清理引导", "Built-in Media Cleanup Guide"), systemImage: "bubble.left.and.bubble.right")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(ModaTheme.accentText)
+            Text(Wording.imBuiltinPath(kind))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ModaTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(Wording.imGuidanceNote(kind))
+                .font(.system(size: 10.5))
+                .foregroundStyle(ModaTheme.quiet)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ModaTheme.surfaceElevated, in: shape)
+        .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
     }
 
     private func hint(_ text: String) -> some View {

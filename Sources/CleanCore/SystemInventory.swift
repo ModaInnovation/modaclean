@@ -863,16 +863,23 @@ public struct APFSSnapshotsInventory: Codable, Equatable, Sendable {
 public struct SystemInventory: Codable, Equatable, Sendable {
     public var docker: DockerInventory
     public var apfs: APFSSnapshotsInventory
+    public var advisor: SpaceAdvisorInventory? = nil
     public var scannedAt: Date
 
-    public init(docker: DockerInventory, apfs: APFSSnapshotsInventory, scannedAt: Date = Date()) {
+    public init(
+        docker: DockerInventory,
+        apfs: APFSSnapshotsInventory,
+        advisor: SpaceAdvisorInventory? = nil,
+        scannedAt: Date = Date()
+    ) {
         self.docker = docker
         self.apfs = apfs
+        self.advisor = advisor
         self.scannedAt = scannedAt
     }
 }
 
-/// Strictly read-only inspector for Docker storage/VM disks and APFS local snapshots.
+/// Strictly read-only inspector for Docker storage/VM disks, APFS local snapshots, and Space Advisor diagnostics.
 public struct SystemInventoryScanner: Sendable {
     private let home: String
     private let timeout: TimeInterval
@@ -880,6 +887,7 @@ public struct SystemInventoryScanner: Sendable {
     private let tmutilPath: String
     private let dockerBinaryLookup: @Sendable () -> String?
     private let commandRunner: CommandRunner
+    private let spaceAdvisorScanner: SpaceAdvisorScanner
 
     public init(
         home: String = NSHomeDirectory(),
@@ -887,7 +895,8 @@ public struct SystemInventoryScanner: Sendable {
         fullDiskAccess: Bool? = nil,
         tmutilPath: String = "/usr/bin/tmutil",
         dockerBinaryLookup: (@Sendable () -> String?)? = nil,
-        commandRunner: CommandRunner? = nil
+        commandRunner: CommandRunner? = nil,
+        spaceAdvisorScanner: SpaceAdvisorScanner? = nil
     ) {
         self.home = Scanner.canonical(home)
         self.timeout = max(0.05, timeout)
@@ -896,6 +905,7 @@ public struct SystemInventoryScanner: Sendable {
         let resolvedHome = self.home
         self.dockerBinaryLookup = dockerBinaryLookup ?? { Self.defaultDockerBinary(home: resolvedHome) }
         self.commandRunner = commandRunner ?? { ProcessCommandRunner.run(executable: $0, arguments: $1, timeout: $2) }
+        self.spaceAdvisorScanner = spaceAdvisorScanner ?? SpaceAdvisorScanner(home: resolvedHome, fullDiskAccess: fullDiskAccess)
     }
 
     public static func defaultDockerBinary(home: String = NSHomeDirectory(), environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
@@ -926,6 +936,7 @@ public struct SystemInventoryScanner: Sendable {
         }
         let dockerBox = ResultBox<DockerInventory>()
         let apfsBox = ResultBox<APFSSnapshotsInventory>()
+        let advisorBox = ResultBox<SpaceAdvisorInventory>()
         let group = DispatchGroup()
 
         group.enter()
@@ -938,11 +949,17 @@ public struct SystemInventoryScanner: Sendable {
             apfsBox.value = inspectAPFSSnapshots()
             group.leave()
         }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            advisorBox.value = spaceAdvisorScanner.inspect()
+            group.leave()
+        }
         group.wait()
 
         return SystemInventory(
             docker: dockerBox.value ?? DockerInventory(status: .error("Unavailable")),
             apfs: apfsBox.value ?? APFSSnapshotsInventory(status: .unavailable("Unavailable")),
+            advisor: advisorBox.value,
             scannedAt: Date()
         )
     }

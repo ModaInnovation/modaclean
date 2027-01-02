@@ -638,6 +638,143 @@ enum Wording {
             return message
         }
     }
+
+    // MARK: - Space Advisor (Read-Only)
+
+    static func swapStatusTitle(_ swap: SwapAdvisory) -> String {
+        guard swap.source != .unavailable else {
+            return tr("无法读取交换空间占用", "Swap usage unavailable")
+        }
+        if swap.needsRestartReminder {
+            return tr("交换空间已超过 15 GB，建议适时重启", "Swap exceeds 15 GB — restart recommended")
+        }
+        return tr("交换空间占用正常", "Swap usage is healthy")
+    }
+
+    static func swapStatusDetail(_ swap: SwapAdvisory) -> String {
+        guard swap.source != .unavailable else {
+            return tr("无法从 vm.swapusage 或 /System/Volumes/VM 读取交换空间。", "Could not read swap usage from vm.swapusage or /System/Volumes/VM.")
+        }
+        let usedText = size(swap.effectiveBytes)
+        let allocText = swap.allocatedBytes > 0 ? size(swap.allocatedBytes) : usedText
+        let base: String = if swap.swapfileCount > 0 {
+            tr(
+                "已用 \(usedText) · 已分配 \(allocText)（\(swap.swapfileCount) 个 swapfile）",
+                "Used \(usedText) · Allocated \(allocText) (\(swap.swapfileCount) swapfile\(swap.swapfileCount == 1 ? "" : "s"))"
+            )
+        } else {
+            tr("已用 \(usedText) · 已分配 \(allocText)", "Used \(usedText) · Allocated \(allocText)")
+        }
+        if swap.needsRestartReminder {
+            return base + tr("。重启 macOS 可安全释放交换空间。", ". Restart macOS to safely reclaim swap space.")
+        }
+        return base + tr("。无需操作，未读取 APFS 容器总差值。", ". Healthy. Measured via vm.swapusage, not APFS container totals.")
+    }
+
+    static func swapOverviewNotice(_ swap: SwapAdvisory) -> String {
+        tr(
+            "交换空间已用 \(size(swap.effectiveBytes))（超过 15 GB），适时重启 macOS 可安全回收空间。",
+            "Swap usage is \(size(swap.effectiveBytes)) (> 15 GB). Restarting macOS safely reclaims swap space."
+        )
+    }
+
+    static func icloudStatusDetail(_ icloud: ICloudDriveAdvisory) -> String {
+        switch icloud.status {
+        case .available:
+            if icloud.topDirectories.isEmpty && icloud.totalLocalBytes == 0 {
+                return tr("未发现本机已下载的 iCloud 云盘目录（仅云端占位文件未触发下载）。", "No locally downloaded iCloud Drive directories found (cloud-only files untouched).")
+            }
+            let skippedNote = icloud.skippedDatalessCount > 0
+                ? tr(" · 已跳过 \(icloud.skippedDatalessCount) 个仅云端项", " · Skipped \(icloud.skippedDatalessCount) cloud-only")
+                : ""
+            return tr(
+                "仅统计本机物理占用，绝不触发下载\(skippedNote)。在访达中右键 →「移除下载项」即可释放。",
+                "Local physical bytes only; never triggers downloads\(skippedNote). Right-click in Finder → Remove Download."
+            )
+        case .permissionRequired:
+            return tr(
+                "需要「完全磁盘访问权限」才能读取 iCloud 云盘本机占用，不会误报为 0。",
+                "Full Disk Access is required to inspect local iCloud Drive downloads (never reported as 0)."
+            )
+        case .notConfigured:
+            return tr("未检测到 iCloud 云盘目录（~/Library/Mobile Documents/com~apple~CloudDocs）。", "iCloud Drive folder not found on this Mac.")
+        case .error:
+            return tr("读取 iCloud 云盘目录失败，未触发任何下载。", "Could not inspect iCloud Drive without triggering downloads.")
+        }
+    }
+
+    static func tartIdleBadge(_ days: Int) -> String {
+        tr("闲置 \(days) 天", "Idle \(days)d")
+    }
+
+    static var tartSharedBlockWarning: String {
+        tr(
+            "检测到 APFS 共享块：删除单个克隆虚拟机仅释放「独占可回收」体积，底座共享块会继续保留。",
+            "APFS shared blocks detected: deleting this VM frees only its exclusive private size while shared base blocks stay."
+        )
+    }
+
+    static func imAppName(_ kind: IMMediaAppKind) -> String {
+        switch kind {
+        case .wechat: tr("微信", "WeChat")
+        case .feishuLark: tr("飞书 / Lark", "Feishu / Lark")
+        }
+    }
+
+    static func imBuiltinPath(_ kind: IMMediaAppKind) -> String {
+        switch kind {
+        case .wechat: tr("微信 → 设置 → 通用 → 存储空间管理", "WeChat → Settings → General → Storage")
+        case .feishuLark: tr("飞书 / Lark → 设置 → 存储空间 → 清理缓存", "Feishu / Lark → Settings → Storage → Clear Cache")
+        }
+    }
+
+    static func imGuidanceNote(_ kind: IMMediaAppKind) -> String {
+        switch kind {
+        case .wechat:
+            tr("系统垃圾仅清理更新残留；聊天图片、视频与文件请在微信内置存储管理中清理。", "System Junk only cleans updater residuals. Clear chat media inside WeChat Storage.")
+        case .feishuLark:
+            tr("系统垃圾仅清理更新残留；聊天缓存与媒体文件请在飞书 / Lark 设置中清理。", "System Junk only cleans updater residuals. Clear chat media inside Feishu / Lark.")
+        }
+    }
+
+    // MARK: - Apps Smart Enhancement
+
+    static func lastUsedSummary(_ date: Date?, neverOpened: Bool = false) -> String {
+        guard let date else {
+            return neverOpened
+                ? tr("尚未使用", "Never opened")
+                : tr("暂无使用记录", "No usage record")
+        }
+        return tr("上次使用 \(ago(date))", "Last used \(ago(date))")
+    }
+
+    static func officialUninstallerTitle(_ advice: OfficialUninstallerAdvice) -> String {
+        switch advice.kind {
+        case .adobeCreativeCloud:
+            tr("建议使用 Adobe Creative Cloud 卸载", "Use Adobe Creative Cloud to uninstall")
+        case .bundledUninstaller:
+            if let name = advice.managerName, !name.isEmpty {
+                tr("检测到官方卸载器（\(name)）", "Official uninstaller detected (\(name))")
+            } else {
+                tr("建议使用官方卸载器", "Use the official uninstaller")
+            }
+        }
+    }
+
+    static func officialUninstallerDetail(_ advice: OfficialUninstallerAdvice) -> String {
+        switch advice.kind {
+        case .adobeCreativeCloud:
+            tr(
+                "仅将 .app 移到废纸篓可能会留下 Creative Cloud 许可、插件与系统级组件。建议优先通过 Adobe Creative Cloud 或官方卸载程序移除。",
+                "Moving only the .app to Trash leaves Creative Cloud helpers, plugins, and system components behind. Use Adobe Creative Cloud or the official uninstaller instead."
+            )
+        case .bundledUninstaller:
+            tr(
+                "检测到同目录自带官方卸载程序。为完整移除辅助组件与注册项，建议优先运行官方卸载器。",
+                "An official uninstaller sits alongside this app. Prefer running it to remove helper tools and system registrations cleanly."
+            )
+        }
+    }
 }
 
 extension MapBlock {

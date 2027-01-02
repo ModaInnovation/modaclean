@@ -28,6 +28,8 @@ final class DirectoryReader {
     private let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
     /// 仅记录目录本身的系统调用错误，单个条目被跳过时仍用返回值表示读取不完整。
     private(set) var readError: Int32?
+    /// 本次读取中跳过的 SF_DATALESS（仅云端占位）条目数。
+    private(set) var skippedDataless = 0
 
     deinit { buffer.deallocate() }
 
@@ -36,6 +38,7 @@ final class DirectoryReader {
               isStopped: () -> Bool = { false }, _ body: (UnsafePointer<CChar>, Entry) -> Void) -> Bool {
         ScanMetrics.noteDirectoryRead()
         readError = nil
+        skippedDataless = 0
         let fd = open(path, O_RDONLY | O_DIRECTORY | (verifying ? O_NOFOLLOW_ANY : O_NOFOLLOW) | O_CLOEXEC)
         guard fd >= 0 else {
             readError = errno
@@ -105,8 +108,9 @@ final class DirectoryReader {
             entry.modifiedNS = modified.tv_nsec
         }
         if has(returned.commonattr, ATTR_CMN_CHGTIME) { entry.changed = take(timespec.self) }
-        if has(returned.commonattr, ATTR_CMN_FLAGS), take(UInt32.self) & UInt32(SF_DATALESS) != 0 {
+        if has(returned.commonattr, ATTR_CMN_FLAGS), Self.isDatalessFlags(take(UInt32.self)) {
             // 只在云端的内容不占本机空间，进入目录还会触发下载。但删掉它云端也会没，所以算作没读完整。
+            skippedDataless += 1
             return false
         }
         if has(returned.commonattr, ATTR_CMN_GEN_COUNT) { entry.generation = take(UInt32.self) }
@@ -163,5 +167,24 @@ final class DirectoryReader {
         }
         guard status == 0 else { return nil }
         return withUnsafeBytes(of: reply) { $0.loadUnaligned(fromByteOffset: 4, as: Int64.self) }
+    }
+
+    /// Queries APFS `EF_MAY_SHARE_BLOCKS` without following symlinks.
+    static func mayShareBlocks(_ path: String) -> Bool {
+        var wanted = attrlist()
+        wanted.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        wanted.forkattr = attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+        var reply = (UInt32(0), UInt32(0), UInt32(0), UInt32(0))
+        let status = withUnsafeMutableBytes(of: &reply) {
+            getattrlist(path, &wanted, $0.baseAddress!, $0.count, UInt32(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+        }
+        guard status == 0 else { return false }
+        let extFlags = withUnsafeBytes(of: reply) { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self) }
+        return (extFlags & UInt64(EF_MAY_SHARE_BLOCKS)) != 0
+    }
+
+    /// True when BSD file flags indicate a cloud-only dataless placeholder (`SF_DATALESS`).
+    static func isDatalessFlags(_ flags: UInt32) -> Bool {
+        (flags & UInt32(SF_DATALESS)) != 0
     }
 }

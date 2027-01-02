@@ -1,13 +1,64 @@
+import CoreServices
 import Darwin
 import Foundation
 import Synchronization
 
+public typealias LastUsedDateLookup = @Sendable (_ appPath: String) -> Date?
+
+/// Guidance for apps managed by Creative Cloud or accompanied by an official vendor uninstaller.
+public struct OfficialUninstallerAdvice: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Equatable, Sendable {
+        case adobeCreativeCloud
+        case bundledUninstaller
+    }
+
+    public var kind: Kind
+    public var uninstallerPath: String?
+    public var managerName: String?
+
+    public init(kind: Kind, uninstallerPath: String? = nil, managerName: String? = nil) {
+        self.kind = kind
+        self.uninstallerPath = uninstallerPath
+        self.managerName = managerName
+    }
+}
+
+/// Group of 2+ installed versions of the same product family, ranked strictly by `lastUsed` first.
+public struct AppVersionFamily: Equatable, Identifiable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var apps: [InstalledApp]
+
+    public var mostRecentlyUsedPath: String? {
+        guard let first = apps.first, first.lastUsed != nil else { return nil }
+        return first.path
+    }
+
+    public var hasActiveUsageLeader: Bool {
+        mostRecentlyUsedPath != nil
+    }
+
+    public var totalBytes: Int64 {
+        apps.reduce(0) { $0 + $1.size }
+    }
+
+    public init(id: String, displayName: String, apps: [InstalledApp]) {
+        self.id = id
+        self.displayName = displayName
+        self.apps = apps
+    }
+}
+
 /// An installed app with everything in the user’s Library that belongs to it.
-public struct InstalledApp: Codable, Identifiable, Sendable {
+public struct InstalledApp: Codable, Equatable, Identifiable, Sendable {
     public var path: String
     public var name: String
     public var bundleID: String
     public var version: String?
+    /// Last opened date read from Spotlight `kMDItemLastUsedDate` (nil when unavailable).
+    public var lastUsed: Date? = nil
+    /// Official uninstaller / Creative Cloud guidance when detected for this app.
+    public var officialUninstaller: OfficialUninstallerAdvice? = nil
     /// The app itself. No verdict, so it can’t be selected.
     public var body: Item
     /// Caches and logs. Only the ones System Junk also allows carry a verdict.
@@ -23,11 +74,27 @@ public struct InstalledApp: Codable, Identifiable, Sendable {
     /// Owned by another user, usually root, so moving it takes an administrator.
     public var needsAdmin: Bool
 
-    public init(path: String, name: String, bundleID: String, version: String? = nil, body: Item, caches: [Item] = [], data: [Item] = [], shared: Set<String> = [], guessed: Set<String> = [], systemParts: [String] = [], needsAdmin: Bool = false) {
+    public init(
+        path: String,
+        name: String,
+        bundleID: String,
+        version: String? = nil,
+        lastUsed: Date? = nil,
+        officialUninstaller: OfficialUninstallerAdvice? = nil,
+        body: Item,
+        caches: [Item] = [],
+        data: [Item] = [],
+        shared: Set<String> = [],
+        guessed: Set<String> = [],
+        systemParts: [String] = [],
+        needsAdmin: Bool = false
+    ) {
         self.path = path
         self.name = name
         self.bundleID = bundleID
         self.version = version
+        self.lastUsed = lastUsed
+        self.officialUninstaller = officialUninstaller
         self.body = body
         self.caches = caches
         self.data = data
@@ -43,6 +110,10 @@ public struct InstalledApp: Codable, Identifiable, Sendable {
     public var size: Int64 { body.size + cacheSize + dataSize }
     /// Part of this app couldn’t be read, so the real total is larger.
     public var incomplete: Bool { (caches + data).contains { $0.reasons == [.notCounted] } }
+    public var imMediaKind: IMMediaAppKind? { SpaceAdvisorScanner.imMediaKind(forBundleID: bundleID) }
+    public var showsIMMediaGuidance: Bool {
+        imMediaKind != nil && (dataSize >= 500_000_000 || incomplete)
+    }
 
     /// Apple’s own apps and modaClean itself are never offered for removal.
     public var canUninstall: Bool { !needsAdmin && !Cleaner.isProtectedApp(bundleID) }
@@ -80,6 +151,11 @@ public struct AppsResult: Codable, Sendable {
         self.unclaimed = unclaimed
         self.stats = stats
         self.fullDiskAccess = fullDiskAccess
+    }
+
+    /// Multi-version product families (2+ installed copies), with each family ranked strictly by `lastUsed` first.
+    public var multiVersionFamilies: [AppVersionFamily] {
+        AppsScanner.multiVersionFamilies(in: apps)
     }
 
     public mutating func remove(_ paths: Set<String>) {
@@ -122,6 +198,7 @@ public final class AppsScanner: @unchecked Sendable {
 
     private let options: ScanOptions
     private let fullDiskAccess: Bool
+    private let lastUsedLookup: LastUsedDateLookup
     private let onEvent: @Sendable (ScanEvent) -> Void
     private let junk: MacJunkScanner
     private let cancelled = Atomic(false)
@@ -133,10 +210,12 @@ public final class AppsScanner: @unchecked Sendable {
         options: ScanOptions = ScanOptions(),
         support: URL = Cleaner.defaultSupport,
         fullDiskAccess: Bool? = nil,
+        lastUsedLookup: @escaping LastUsedDateLookup = { AppsScanner.spotlightLastUsedDate(atPath: $0) },
         onEvent: @escaping @Sendable (ScanEvent) -> Void = { _ in }
     ) {
         self.options = options
         self.fullDiskAccess = fullDiskAccess ?? SpaceScanner.hasFullDiskAccess(home: options.home)
+        self.lastUsedLookup = lastUsedLookup
         self.onEvent = onEvent
         junk = MacJunkScanner(options: options, support: support)
     }
@@ -148,10 +227,18 @@ public final class AppsScanner: @unchecked Sendable {
 
     private var isCancelled: Bool { cancelled.load(ordering: .relaxed) }
 
+    /// Reads Spotlight `kMDItemLastUsedDate` safely, returning `nil` when unavailable or unindexed.
+    public static func spotlightLastUsedDate(atPath path: String) -> Date? {
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let item = MDItemCreateWithURL(kCFAllocatorDefault, url),
+              let value = MDItemCopyAttribute(item, kMDItemLastUsedDate) else { return nil }
+        return value as? Date
+    }
+
     /// Returns nil when cancelled.
     public func run() -> AppsResult? {
         setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
-        var apps = Self.installed(options)
+        var apps = Self.installed(options, lastUsedLookup: lastUsedLookup)
         let matcher = Self.matcher(apps)
         let library = Scanner.canonical(options.home) + "/Library"
 
@@ -247,16 +334,21 @@ public final class AppsScanner: @unchecked Sendable {
     // MARK: - Finding apps
 
     /// Apps directly in the folder or one level down, like `/Applications/Setapp`. Symlinks such as Safari are skipped.
-    static func installed(_ options: ScanOptions) -> [(app: InstalledApp, names: [String])] {
+    static func installed(
+        _ options: ScanOptions,
+        lastUsedLookup: @escaping LastUsedDateLookup = { AppsScanner.spotlightLastUsedDate(atPath: $0) }
+    ) -> [(app: InstalledApp, names: [String])] {
+        let roots = (options.applicationFolders + [options.home + "/Applications"]).map(Scanner.canonical)
+        let rootSet = Set(roots)
         var found: [(app: InstalledApp, names: [String])] = []
-        for folder in (options.applicationFolders + [options.home + "/Applications"]).map(Scanner.canonical) {
+        for folder in roots {
             for name in names(in: folder) {
                 let path = folder + "/" + name
                 if name.lowercased().hasSuffix(".app") {
-                    if let app = readBundle(path) { found.append(app) }
+                    if let app = readBundle(path, lastUsedLookup: lastUsedLookup, applicationRoots: rootSet) { found.append(app) }
                 } else {
                     for inner in names(in: path) where inner.lowercased().hasSuffix(".app") {
-                        if let app = readBundle(path + "/" + inner) { found.append(app) }
+                        if let app = readBundle(path + "/" + inner, lastUsedLookup: lastUsedLookup, applicationRoots: rootSet) { found.append(app) }
                     }
                 }
             }
@@ -268,7 +360,12 @@ public final class AppsScanner: @unchecked Sendable {
         AppMatcher(apps.map { .init(bundleID: $0.app.bundleID, names: $0.names) })
     }
 
-    static func readBundle(_ path: String, preferBundleDisplayName: Bool = false) -> (app: InstalledApp, names: [String])? {
+    static func readBundle(
+        _ path: String,
+        preferBundleDisplayName: Bool = false,
+        lastUsedLookup: ((String) -> Date?)? = nil,
+        applicationRoots: Set<String> = []
+    ) -> (app: InstalledApp, names: [String])? {
         guard let id = Identity(path), id.isDirectory,
               let data = try? Data(contentsOf: URL(fileURLWithPath: path + "/Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -283,16 +380,205 @@ public final class AppsScanner: @unchecked Sendable {
             shown = FileManager.default.displayName(atPath: path)
             if shown.lowercased().hasSuffix(".app") { shown.removeLast(4) }
         }
+        let displayName = shown.isEmpty ? file : shown
         let names = [file, info["CFBundleName"], info["CFBundleDisplayName"], info["CFBundleExecutable"]].compactMap { $0 as? String }
+        let lastUsed = lastUsedLookup?(path)
+        let uninstaller = detectOfficialUninstaller(
+            forAppAt: path,
+            bundleID: bundleID,
+            displayName: displayName,
+            applicationRoots: applicationRoots
+        )
         let app = InstalledApp(
             path: path,
-            name: shown.isEmpty ? file : shown,
+            name: displayName,
             bundleID: bundleID,
             version: info["CFBundleShortVersionString"] as? String,
+            lastUsed: lastUsed,
+            officialUninstaller: uninstaller,
             body: Item(id: 0, path: path, kind: .folderItem, label: file),
             needsAdmin: id.owner != getuid()
         )
         return (app, names)
+    }
+
+    // MARK: - Multi-Version Family Grouping & Official Uninstaller Guidance
+
+    /// Normalizes a product name by stripping trailing year (`20xx`) or version suffixes without merging distinct products.
+    public static func normalizedProductFamily(name: String) -> (displayName: String, key: String) {
+        var cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasSuffix(".app") {
+            cleaned.removeLast(4)
+        }
+        cleaned = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return ("", "") }
+
+        let patterns: [(regex: String, isYear: Bool)] = [
+            ("(?i)(?:\\s+|[-_.])v?\\d+(?:\\.\\d+){1,3}$", false),
+            ("(?:\\s+|[-_.])20\\d{2}$", true),
+            ("(?i)(?:\\s+|[-_.])v\\d+$", false),
+            ("\\s+\\d{1,2}$", false),
+        ]
+
+        var strippedYear = false
+        for _ in 0..<2 {
+            var changed = false
+            for (pattern, isYear) in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+                      let range = Range(match.range, in: cleaned) else { continue }
+                let candidate = cleaned[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.contains(where: { $0.isLetter }) {
+                    cleaned = candidate
+                    if isYear { strippedYear = true }
+                    changed = true
+                    break
+                }
+            }
+            if !changed { break }
+        }
+
+        if strippedYear, let ccRegex = try? NSRegularExpression(pattern: "(?i)\\s+CC$"),
+           let match = ccRegex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)),
+           let range = Range(match.range, in: cleaned) {
+            let candidate = cleaned[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.contains(where: { $0.isLetter }) {
+                cleaned = candidate
+            }
+        }
+
+        let display = cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = display.lowercased()
+        return (display, key)
+    }
+
+    public static func vendorPrefix(forBundleID bundleID: String) -> String {
+        let parts = bundleID.lowercased().split(separator: ".")
+        if parts.count >= 2 {
+            return parts.prefix(2).joined(separator: ".")
+        }
+        return bundleID.lowercased()
+    }
+
+    /// Groups families with 2+ installed versions of the same product, ranking copies strictly by `lastUsed` first.
+    public static func multiVersionFamilies(in apps: [InstalledApp]) -> [AppVersionFamily] {
+        var buckets: [String: (displayName: String, members: [InstalledApp])] = [:]
+        for app in apps where !isUninstallerName(app.name) && !isUninstallerName((app.path as NSString).lastPathComponent) {
+            let family = normalizedProductFamily(name: app.name)
+            guard !family.key.isEmpty else { continue }
+            let id = "\(vendorPrefix(forBundleID: app.bundleID))|\(family.key)"
+            if buckets[id] == nil {
+                buckets[id] = (displayName: family.displayName, members: [app])
+            } else {
+                buckets[id]?.members.append(app)
+            }
+        }
+
+        return buckets.compactMap { id, entry -> AppVersionFamily? in
+            guard entry.members.count >= 2 else { return nil }
+            let sorted = entry.members.sorted { lhs, rhs in
+                switch (lhs.lastUsed, rhs.lastUsed) {
+                case let (l?, r?) where l != r:
+                    return l > r
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    let lm = lhs.body.modified ?? .distantPast
+                    let rm = rhs.body.modified ?? .distantPast
+                    if lm != rm { return lm > rm }
+                    if lhs.size != rhs.size { return lhs.size > rhs.size }
+                    return lhs.path < rhs.path
+                }
+            }
+            let displayName = normalizedProductFamily(name: sorted[0].name).displayName
+            return AppVersionFamily(
+                id: id,
+                displayName: displayName.isEmpty ? entry.displayName : displayName,
+                apps: sorted
+            )
+        }
+        .sorted { ($0.totalBytes, $1.displayName) > ($1.totalBytes, $0.displayName) }
+    }
+
+    /// Detects Adobe Creative Cloud managed apps or official sibling `Uninstall*.app` / `Uninstaller.app` helpers.
+    public static func detectOfficialUninstaller(
+        forAppAt appPath: String,
+        bundleID: String,
+        displayName: String,
+        applicationRoots: Set<String>
+    ) -> OfficialUninstallerAdvice? {
+        let appLeaf = (appPath as NSString).lastPathComponent
+        let appFileBase = appLeaf.lowercased().hasSuffix(".app") ? String(appLeaf.dropLast(4)) : appLeaf
+        guard !isUninstallerName(appFileBase), !isUninstallerName(displayName) else { return nil }
+
+        let parentDir = (appPath as NSString).deletingLastPathComponent
+        let parentName = (parentDir as NSString).lastPathComponent
+        let inRootFolder = applicationRoots.contains(parentDir)
+        let normalizedAppBase = compactToken(appFileBase)
+        let normalizedFamilyBase = compactToken(normalizedProductFamily(name: displayName).key)
+
+        var siblingPath: String?
+        var siblingDisplayName: String?
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: parentDir) {
+            for entry in entries.sorted() {
+                let candidatePath = parentDir + "/" + entry
+                guard candidatePath != appPath else { continue }
+                let lower = entry.lowercased()
+                let isUninstallerEntry = isUninstallerName(lower)
+                    && (lower.hasSuffix(".app") || lower == "uninstall \(appFileBase.lowercased())")
+                guard isUninstallerEntry else { continue }
+
+                if inRootFolder {
+                    let entryBase = lower.hasSuffix(".app") ? String(entry.dropLast(4)) : entry
+                    let stripped = compactToken(
+                        entryBase
+                            .replacingOccurrences(of: "uninstaller", with: "", options: .caseInsensitive)
+                            .replacingOccurrences(of: "uninstall", with: "", options: .caseInsensitive)
+                    )
+                    guard !stripped.isEmpty,
+                          (normalizedAppBase.count >= 3 && stripped.contains(normalizedAppBase))
+                          || (normalizedFamilyBase.count >= 3 && stripped.contains(normalizedFamilyBase)) else {
+                        continue
+                    }
+                }
+
+                siblingPath = candidatePath
+                siblingDisplayName = entry.lowercased().hasSuffix(".app") ? String(entry.dropLast(4)) : entry
+                break
+            }
+        }
+
+        let isAdobeManaged = bundleID.lowercased().hasPrefix("com.adobe.")
+            || parentName.lowercased().hasPrefix("adobe ")
+            || appFileBase.lowercased().hasPrefix("adobe ")
+        if isAdobeManaged {
+            return OfficialUninstallerAdvice(
+                kind: .adobeCreativeCloud,
+                uninstallerPath: siblingPath,
+                managerName: "Adobe Creative Cloud"
+            )
+        }
+        if let siblingPath {
+            return OfficialUninstallerAdvice(
+                kind: .bundledUninstaller,
+                uninstallerPath: siblingPath,
+                managerName: siblingDisplayName
+            )
+        }
+        return nil
+    }
+
+    private static func isUninstallerName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("uninstall") || lower.contains("uninstaller")
+    }
+
+    private static func compactToken(_ raw: String) -> String {
+        raw.lowercased().filter { $0.isLetter || $0.isNumber }
     }
 
     /// Real folder and file names, without following symlinks.

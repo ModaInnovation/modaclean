@@ -32,14 +32,23 @@ struct OverviewView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(item: $inventoryTab) { SystemInventorySheet(model: model, initialTab: $0) }
         .onAppear {
-            if model.mode == .devAI {
-                model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
-            }
+            model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
         }
-        .onChange(of: model.mode) { _, nextMode in
-            if nextMode == .devAI {
-                model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
-            }
+        .onChange(of: model.mode) { _, _ in
+            model.inventory.refreshIfNeeded(fullDiskAccess: model.access.granted)
+        }
+    }
+
+    @ViewBuilder private var swapReminderBanner: some View {
+        if let swap = model.inventory.inventory?.advisor?.swap, swap.needsRestartReminder {
+            ModaInlineBanner(
+                tone: .warning,
+                message: Wording.swapOverviewNotice(swap),
+                symbol: "memorychip",
+                actionTitle: tr("空间顾问", "Space Advisor"),
+                onAction: { inventoryTab = .spaceAdvisor }
+            )
+            .padding(.top, 10)
         }
     }
 
@@ -77,6 +86,7 @@ struct OverviewView: View {
                 SystemInventoryStrip(model: model) { inventoryTab = $0 }
                     .padding(.top, 12)
             }
+            swapReminderBanner
 
             Spacer(minLength: 24)
 
@@ -153,6 +163,7 @@ struct OverviewView: View {
             }
             SystemInventoryStrip(model: model) { inventoryTab = $0 }
                 .padding(.top, 12)
+            swapReminderBanner
             if model.devTotalZombieCount > 0 {
                 ModaInlineBanner(
                     tone: .warning,
@@ -185,6 +196,7 @@ struct OverviewView: View {
             if model.disk.total > 0 {
                 DiskBar(disk: model.disk, found: model.found, freeing: model.selected.freed, showPurgeableCaption: true).padding(.top, 14)
             }
+            swapReminderBanner
 
             HStack(spacing: 12) {
                 summaryCard(

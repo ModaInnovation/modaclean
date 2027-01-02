@@ -7,6 +7,7 @@ import SwiftUI
 enum SystemInventoryTab: String, CaseIterable, Identifiable {
     case docker
     case apfs
+    case spaceAdvisor
 
     var id: String { rawValue }
 
@@ -14,34 +15,77 @@ enum SystemInventoryTab: String, CaseIterable, Identifiable {
         switch self {
         case .docker: tr("Docker", "Docker")
         case .apfs: tr("APFS 快照", "APFS Snapshots")
+        case .spaceAdvisor: tr("空间顾问", "Space Advisor")
         }
     }
 }
 
-/// Compact read-only Docker & APFS snapshot overview strip shown in Dev & AI mode.
+/// Compact read-only Docker, APFS snapshot, and Space Advisor overview strip shown in Dev & AI mode.
 struct SystemInventoryStrip: View {
     let model: CleanModel
     let onOpen: (SystemInventoryTab) -> Void
 
     private var inv: SystemInventory? { model.inventory.inventory }
     private var loading: Bool { model.inventory.loading }
+    private var advisor: SpaceAdvisorInventory? { inv?.advisor }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             card(
-                title: tr("Docker 虚拟磁盘", "Docker Virtual Disk"),
+                title: tr("Docker 磁盘", "Docker Disk"),
                 symbol: "shippingbox",
                 primary: dockerPrimary,
+                primaryColor: ModaTheme.accentText,
                 detail: dockerDetail
             ) { onOpen(.docker) }
 
             card(
-                title: tr("APFS 本地快照", "APFS Local Snapshots"),
+                title: tr("APFS 快照", "APFS Snapshots"),
                 symbol: "clock.arrow.circlepath",
                 primary: apfsPrimary,
+                primaryColor: ModaTheme.accentText,
                 detail: apfsDetail
             ) { onOpen(.apfs) }
+
+            card(
+                title: tr("空间顾问", "Space Advisor"),
+                symbol: advisor?.swap.needsRestartReminder == true ? "exclamationmark.triangle" : "lightbulb",
+                primary: advisorPrimary,
+                primaryColor: advisor?.swap.needsRestartReminder == true ? Verdict.review.color : ModaTheme.accentText,
+                detail: advisorDetail
+            ) { onOpen(.spaceAdvisor) }
         }
+    }
+
+    private var advisorPrimary: String {
+        guard let advisor else {
+            return loading ? "…" : "—"
+        }
+        if advisor.swap.needsRestartReminder {
+            return Wording.size(advisor.swap.effectiveBytes)
+        }
+        if advisor.notableCount > 0 {
+            return tr("\(advisor.notableCount) 项", "\(advisor.notableCount)")
+        }
+        return tr("良好", "OK")
+    }
+
+    private var advisorDetail: String {
+        guard let advisor else {
+            return loading
+                ? tr("正在只读检查…", "Inspecting…")
+                : tr("iCloud、Swap、Tart 与 IM 诊断", "iCloud, Swap, Tart & IM")
+        }
+        if advisor.swap.needsRestartReminder {
+            return tr("Swap > 15 GB · 建议重启", "Swap > 15 GB · Restart")
+        }
+        if advisor.needsFullDiskAccess {
+            return tr("需完全磁盘访问权限", "Full Disk Access needed")
+        }
+        if advisor.notableCount > 0 {
+            return tr("发现可优化大项 · 只读", "Notable items · Read-only")
+        }
+        return tr("iCloud、Swap、Tart 健康", "iCloud, Swap, Tart OK")
     }
 
     private var dockerPrimary: String {
@@ -82,17 +126,17 @@ struct SystemInventoryStrip: View {
         case .available:
             if docker.totalReclaimableBytes > 0 {
                 return tr(
-                    "可回收 \(Wording.size(docker.totalReclaimableBytes)) · 查看明细",
+                    "可回收 \(Wording.size(docker.totalReclaimableBytes))",
                     "\(Wording.size(docker.totalReclaimableBytes)) reclaimable"
                 )
             }
             if docker.totalVMDiskBytes > 0 {
                 return tr(
-                    "镜像磁盘 \(Wording.size(docker.totalVMDiskBytes)) · 查看明细",
+                    "镜像磁盘 \(Wording.size(docker.totalVMDiskBytes))",
                     "VM disk \(Wording.size(docker.totalVMDiskBytes))"
                 )
             }
-            return tr("已连接守护进程 · 点击查看明细", "Daemon connected · View details")
+            return tr("已连接守护进程", "Daemon connected")
         case .daemonStopped:
             return docker.vmDisks.isEmpty
                 ? tr("守护进程未运行 · 点击查看引导", "Daemon stopped · View guide")
@@ -134,9 +178,9 @@ struct SystemInventoryStrip: View {
                 return tr("当前没有本地快照", "No local snapshots")
             }
             if let newest = apfs.newestDate {
-                return tr("最新 \(Wording.date(newest)) · 点击查看", "Latest \(Wording.date(newest)) · View")
+                return tr("最新 \(Wording.date(newest))", "Latest \(Wording.date(newest))")
             }
-            return tr("可能计入「系统数据」 · 点击查看", "May count as System Data · View")
+            return tr("可能计入「系统数据」", "May count as System Data")
         case .timedOut:
             return tr("读取超时 · 点击重试", "Timed out · Click to retry")
         case .unavailable:
@@ -148,37 +192,38 @@ struct SystemInventoryStrip: View {
         title: String,
         symbol: String,
         primary: String,
+        primaryColor: Color = ModaTheme.accentText,
         detail: String,
         action: @escaping () -> Void
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
         return Button(action: action) {
-            HStack(spacing: 12) {
-                SymbolTile(symbol: symbol, color: ModaTheme.accentText, size: 34)
-                VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                SymbolTile(symbol: symbol, color: primaryColor, size: 28)
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text(title)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(ModaTheme.textPrimary)
                         .lineLimit(1)
                     Text(detail)
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(ModaTheme.quiet)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                Spacer(minLength: 6)
+                Spacer(minLength: 4)
                 Text(primary)
-                    .font(.system(size: 16, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(ModaTheme.accentText)
+                    .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(primaryColor)
                     .lineLimit(1)
                     .fixedSize()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(ModaTheme.textTertiary)
                     .accessibilityHidden(true)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ModaTheme.surfaceElevated, in: shape)
             .overlay(shape.strokeBorder(ModaTheme.separator, lineWidth: 0.75))
@@ -190,7 +235,7 @@ struct SystemInventoryStrip: View {
     }
 }
 
-/// Read-only detail sheet for Docker storage / VM disks and APFS local snapshots.
+/// Read-only detail sheet for Docker storage / VM disks, APFS local snapshots, and Space Advisor diagnostics.
 struct SystemInventorySheet: View {
     let model: CleanModel
     @State private var tab: SystemInventoryTab
@@ -202,13 +247,13 @@ struct SystemInventorySheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(tr("虚拟磁盘与本地快照", "Virtual Disk & Local Snapshots"))
+                    Text(tr("系统盘点与空间顾问", "System Inventory & Space Advisor"))
                         .font(.system(size: 17, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
-                    Text(tr("仅只读检查，不会自动清理。", "Read-only inspection. Never cleans automatically."))
+                    Text(tr("仅只读诊断与引导，不会自动删除。", "Read-only diagnostics. Never deletes files."))
                         .font(ModaTypography.caption)
                         .foregroundStyle(ModaTheme.quiet)
                         .lineLimit(1)
@@ -223,16 +268,19 @@ struct SystemInventorySheet: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if tab == .docker {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch tab {
+                    case .docker:
                         dockerContent
-                    } else {
+                    case .apfs:
                         apfsContent
+                    case .spaceAdvisor:
+                        spaceAdvisorContent
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: 640)
+            .frame(maxHeight: 680)
             .scrollBounceBehavior(.basedOnSize)
 
             Rectangle().fill(ModaTheme.separator).frame(height: 0.75)
@@ -243,7 +291,7 @@ struct SystemInventorySheet: View {
                         .font(ModaTypography.caption)
                         .foregroundStyle(ModaTheme.quiet)
                 } else {
-                    Text(tr("仅只读检查，不会自动清理 Docker 数据或删除快照。", "Read-only inspection. Never prunes Docker data or deletes snapshots automatically."))
+                    Text(tr("仅只读检查，不会自动清理 Docker 数据、虚拟机或聊天缓存。", "Read-only inspection. Never prunes Docker, VMs, or chat caches automatically."))
                         .font(ModaTypography.caption)
                         .foregroundStyle(ModaTheme.quiet)
                         .lineLimit(1)
@@ -269,8 +317,8 @@ struct SystemInventorySheet: View {
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 680)
+        .padding(18)
+        .frame(width: 720)
         .foregroundStyle(ModaTheme.textPrimary)
         .background(ModaTheme.surfaceWindow)
         .tint(ModaTheme.accentFill)
@@ -790,6 +838,328 @@ struct SystemInventorySheet: View {
                 commandRow("tmutil thinlocalsnapshots / 10000000000 4", tr("请求系统安全回收约 10 GB 的本地快照空间。", "Ask macOS to safely thin up to ~10 GB of local snapshots."))
                 ModaSettingsDivider()
                 commandRow("sudo tmutil deletelocalsnapshots \(token)", tr("仅删除指定时间点的时间机器快照（需要管理员密码）。", "Delete a single Time Machine snapshot by timestamp (requires admin password)."))
+            }
+        }
+    }
+
+    // MARK: - Space Advisor Tab (Strictly Read-Only)
+
+    @ViewBuilder private var spaceAdvisorContent: some View {
+        if model.inventory.loading && model.inventory.inventory == nil {
+            ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 16) {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(tr("正在只读诊断 iCloud 云盘、Swap、Tart 虚拟机与 IM 媒体缓存…", "Running read-only diagnostics for iCloud Drive, Swap, Tart VMs, and IM caches…"))
+                        .font(ModaTypography.body)
+                        .foregroundStyle(ModaTheme.quiet)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else if let advisor = model.inventory.inventory?.advisor {
+            icloudAdvisorCard(advisor.icloudDrive)
+            swapAdvisorCard(advisor.swap)
+            tartAdvisorCard(advisor.tartVMs)
+            imMediaAdvisorCard(advisor.imMedia)
+        } else {
+            ModaSettingsCard(paddingHorizontal: 14, paddingVertical: 16) {
+                Text(tr("点击右下角「重新检查」以只读方式运行空间顾问诊断。", "Click Refresh to run read-only Space Advisor diagnostics."))
+                    .font(ModaTypography.body)
+                    .foregroundStyle(ModaTheme.quiet)
+            }
+        }
+    }
+
+    private func icloudAdvisorCard(_ icloud: ICloudDriveAdvisory) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(tr("iCloud 云盘 · 本机已下载大目录", "iCloud Drive · Local Downloaded Directories"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                Spacer()
+                if icloud.status == .available {
+                    Button(tr("在访达中显示", "Show in Finder")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: icloud.rootPath)])
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 8) {
+                HStack(spacing: 10) {
+                    SymbolTile(symbol: "icloud", color: ModaTheme.accentText, size: 28)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(
+                            icloud.status == .available
+                                ? tr("仅统计本机物理占用（不触发下载）", "Local physical footprint only (no downloads)")
+                                : tr("iCloud 云盘只读状态", "iCloud Drive read-only status")
+                        )
+                        .font(.system(size: 12.5, weight: .semibold))
+                        Text(Wording.icloudStatusDetail(icloud))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(ModaTheme.quiet)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if icloud.status == .available {
+                        Text(Wording.size(icloud.totalLocalBytes))
+                            .font(.system(size: 14.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(ModaTheme.accentText)
+                            .fixedSize()
+                    }
+                }
+
+                if icloud.status == .permissionRequired && !model.access.granted {
+                    ModaSettingsDivider().padding(.vertical, 5)
+                    ModaInlineBanner(
+                        message: tr(
+                            "开启「完全磁盘访问权限」后，可只读查看 iCloud 云盘本机已下载目录。",
+                            "Turn on Full Disk Access to inspect local iCloud Drive downloads safely."
+                        ),
+                        actionTitle: tr("打开权限设置", "Open Permissions"),
+                        onAction: {
+                            dismiss()
+                            model.page = .general
+                        }
+                    )
+                } else if icloud.status == .available && !icloud.topDirectories.isEmpty {
+                    let topShown = Array(icloud.topDirectories.prefix(5))
+                    let maxBytes = max(Int64(1), topShown.first?.localBytes ?? 1)
+                    ModaSettingsDivider().padding(.vertical, 4)
+                    ForEach(Array(topShown.enumerated()), id: \.element.id) { index, dir in
+                        if index > 0 { ModaSettingsDivider() }
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(ModaTheme.accentText)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(dir.name)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(tr("\(dir.localFiles.formatted()) 个本机文件", "\(dir.localFiles.formatted()) local file\(dir.localFiles == 1 ? "" : "s")"))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(ModaTheme.quiet)
+                            }
+                            Spacer(minLength: 8)
+                            SizeBar(share: Double(dir.localBytes) / Double(maxBytes), verdict: .safe)
+                            Text(Wording.size(dir.localBytes))
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .frame(width: 68, alignment: .trailing)
+                            Button(tr("在访达中显示", "Show in Finder")) {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir.path)])
+                            }
+                            .buttonStyle(ActionStyle(size: .small))
+                            .fixedSize()
+                        }
+                        .frame(minHeight: 28)
+                    }
+                }
+            }
+        }
+    }
+
+    private func swapAdvisorCard(_ swap: SwapAdvisory) -> some View {
+        let isHigh = swap.needsRestartReminder
+        let tint = isHigh ? Verdict.review.color : ModaTheme.accentText
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(tr("交换空间（Swap）· /System/Volumes/VM", "Swap Usage · /System/Volumes/VM"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.textSecondary)
+            HStack(spacing: 10) {
+                SymbolTile(
+                    symbol: isHigh ? "exclamationmark.triangle" : "memorychip",
+                    color: tint,
+                    size: 28
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Wording.swapStatusTitle(swap))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(ModaTheme.textPrimary)
+                    Text(Wording.swapStatusDetail(swap))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(isHigh ? ModaTheme.textPrimary : ModaTheme.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if swap.source != .unavailable {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(Wording.size(swap.effectiveBytes))
+                            .font(.system(size: 14.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(tint)
+                        if isHigh {
+                            Text(tr("阈值 15 GB", "Threshold 15 GB"))
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isHigh ? Verdict.review.glow.opacity(0.11) : ModaTheme.surfaceElevated, in: shape)
+            .overlay(shape.strokeBorder(isHigh ? Verdict.review.color.opacity(0.36) : ModaTheme.separator, lineWidth: 0.75))
+        }
+    }
+
+    private func tartAdvisorCard(_ tart: TartVMAdvisory) -> some View {
+        let warnShape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(tr("Tart 虚拟机体检（~/.tart/vms）", "Tart Virtual Machines (~/.tart/vms)"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ModaTheme.textSecondary)
+                Spacer()
+                if tart.status == .available {
+                    Text(
+                        tart.vms.isEmpty
+                            ? tr("0 台", "0 VMs")
+                            : tr("\(tart.vms.count) 台 · 已分配 \(Wording.size(tart.totalAllocatedBytes))", "\(tart.vms.count) VM\(tart.vms.count == 1 ? "" : "s") · \(Wording.size(tart.totalAllocatedBytes)) alloc")
+                    )
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(ModaTheme.quiet)
+                }
+            }
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 8) {
+                switch tart.status {
+                case .notInstalled:
+                    HStack(spacing: 10) {
+                        SymbolTile(symbol: "desktopcomputer", color: ModaTheme.quiet, size: 26)
+                        Text(tr("未检测到 ~/.tart/vms 目录。", "No ~/.tart/vms directory detected on this Mac."))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ModaTheme.quiet)
+                    }
+                case .error:
+                    Text(tr("无法读取 ~/.tart/vms 目录。", "Could not inspect ~/.tart/vms."))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ModaTheme.quiet)
+                case .available:
+                    if tart.vms.isEmpty {
+                        Text(tr("当前没有 Tart 虚拟机镜像。", "No Tart virtual machines found."))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(ModaTheme.quiet)
+                    } else {
+                        ForEach(Array(tart.vms.enumerated()), id: \.element.id) { index, vm in
+                            if index > 0 { ModaSettingsDivider().padding(.vertical, 3) }
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    Image(systemName: "desktopcomputer")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(vm.isLongUnused ? Verdict.review.color : ModaTheme.accentText)
+                                        .accessibilityHidden(true)
+                                    Text(vm.name)
+                                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                    if let days = vm.idleDays {
+                                        Text(Wording.tartIdleBadge(days))
+                                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(vm.isLongUnused ? Verdict.review.color : ModaTheme.textSecondary)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(vm.isLongUnused ? Verdict.review.glow.opacity(0.16) : ModaTheme.surfaceWell, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                            .fixedSize()
+                                    }
+                                    Spacer(minLength: 6)
+                                    Text(
+                                        vm.privateBytes.map { tr("独占可回收 \(Wording.size($0))", "Private \(Wording.size($0))") }
+                                            ?? tr("独占未知", "Private N/A")
+                                    )
+                                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(vm.sharesBlocks ? Verdict.review.color : ModaTheme.accentText)
+                                    .fixedSize()
+                                    Text(tr("/ 分配 \(Wording.size(vm.allocatedBytes))", "/ \(Wording.size(vm.allocatedBytes))"))
+                                        .font(.system(size: 10.5).monospacedDigit())
+                                        .foregroundStyle(ModaTheme.quiet)
+                                        .fixedSize()
+                                }
+                                HStack(spacing: 6) {
+                                    Text(vm.deleteCommand)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(ModaTheme.textSecondary)
+                                        .textSelection(.enabled)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    Button(tr("拷贝命令", "Copy")) {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(vm.deleteCommand, forType: .string)
+                                        ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已拷贝命令", "Command copied"), tone: .success)
+                                    }
+                                    .buttonStyle(ActionStyle(size: .small))
+                                    Button(tr("在访达中显示", "Show in Finder")) {
+                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: vm.path)])
+                                    }
+                                    .buttonStyle(ActionStyle(size: .small))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        if tart.vms.contains(where: \.sharesBlocks) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "shield.lefthalf.filled")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(Verdict.review.color)
+                                    .accessibilityHidden(true)
+                                Text(Wording.tartSharedBlockWarning)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(ModaTheme.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Verdict.review.glow.opacity(0.11), in: warnShape)
+                            .overlay(warnShape.strokeBorder(Verdict.review.color.opacity(0.30), lineWidth: 0.75))
+                            .padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func imMediaAdvisorCard(_ im: IMMediaAdvisory) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(tr("飞书 / Lark 与微信 · 大媒体缓存引导", "Feishu / Lark & WeChat · Built-in Cleanup Guide"))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(ModaTheme.textSecondary)
+            ModaSettingsCard(paddingHorizontal: 12, paddingVertical: 8) {
+                ForEach(Array(im.apps.enumerated()), id: \.element.id) { index, app in
+                    if index > 0 { ModaSettingsDivider().padding(.vertical, 4) }
+                    HStack(alignment: .center, spacing: 10) {
+                        SymbolTile(symbol: "bubble.left.and.bubble.right", color: ModaTheme.accentText, size: 26)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(Wording.imAppName(app.kind))
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text(Wording.imBuiltinPath(app.kind))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(ModaTheme.accentText)
+                            Text(Wording.imGuidanceNote(app.kind))
+                                .font(.system(size: 10))
+                                .foregroundStyle(ModaTheme.quiet)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if app.permissionRequired {
+                            Text(tr("需完全磁盘访问权限", "Full Disk Access"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Verdict.review.color)
+                                .fixedSize()
+                        } else if app.present {
+                            Text(Wording.size(app.totalBytes))
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(ModaTheme.textPrimary)
+                                .fixedSize()
+                        } else {
+                            Text(tr("未检测到", "Not found"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(ModaTheme.quiet)
+                                .fixedSize()
+                        }
+                    }
+                }
             }
         }
     }
